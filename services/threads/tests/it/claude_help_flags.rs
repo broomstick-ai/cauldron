@@ -6,8 +6,12 @@
 //! `claude --help`: a flag a new CLI dropped or renamed, or an argument shape
 //! that changed, fails here instead of in a release's first live call.
 //!
-//! Skipped (and says so) when no `claude` is on `PATH`. `claude --help` makes
-//! no model call and reads no login; it runs with a scratch `HOME`, no
+//! Skipped (and says so) when no `claude` is on `PATH`. **KC2: also skipped,
+//! and says so, when the `claude` on `PATH` is a REAL Claude Code CLI**, unless
+//! `CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1`: even `claude --help` runs the
+//! `security` program it finds on PATH, which is the owner's login keychain
+//! (`threads::keychain_program::claude_program` makes that decision; this file
+//! only asks it). With the opt-in it runs with a scratch `HOME`, no
 //! `CLAUDE_CONFIG_DIR` and no API key.
 
 use std::collections::BTreeMap;
@@ -40,6 +44,19 @@ fn real_help() -> Option<String> {
         eprintln!("SKIPPED: no `claude` on PATH; the argv is not checked against a real --help");
         return None;
     };
+    // KC2: the one resolver decides whether this process may run it.
+    let resolved = threads::keychain_program::claude_program(&bin.to_string_lossy());
+    if resolved == threads::keychain_program::REFUSED_CLAUDE {
+        eprintln!(
+            "NOT RUN: the `claude` on PATH ({}) is a real Claude Code CLI, and running it (even --help) \
+             reads the login keychain through the `security` it finds on PATH. The argv is not checked \
+             against a real --help. Set {}=1 to run it on purpose.",
+            bin.display(),
+            threads::keychain_program::ALLOW_REAL_KEYCHAIN_VAR
+        );
+        return None;
+    }
+    let bin = PathBuf::from(resolved);
     let home = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(&bin)
         .arg("--help")

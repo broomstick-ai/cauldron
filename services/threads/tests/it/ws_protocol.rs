@@ -1967,7 +1967,11 @@ fn the_ws_method_inventory_is_pinned() {
     // verified `claude-accounts` login asks for (`threads accounts recheck`).
     // …and 57 at R10.M3 (r42): `agents/{agent}/policy`, a link's notify
     // policy changed without sending (`MESSAGING-ORCHESTRATION.md` §8).
-    assert_eq!(pinned.len(), 57, "the surface is 57 methods");
+    // …and 59 at #30 (0.1.22): `accounts/login/prepare` and
+    // `accounts/login/{session_id}/settle`, the login the INTERFACE runs and
+    // the daemon guards. `begin` and `complete` stay pinned: they answer
+    // `gone` so an older interface is told at once.
+    assert_eq!(pinned.len(), 59, "the surface is 59 methods");
     // 47 arms until R2.S4, when `handle_connection_method`'s two
     // (`shapes/{shape}/subscribe`, `shapes/{shape}/unsubscribe`) went with the
     // legacy door: the chassis answers both, ahead of the producer, so they are
@@ -1995,7 +1999,10 @@ fn the_ws_method_inventory_is_pinned() {
     // …and 50 at SH-A4: `detach` has its own arm; names 55.
     // …and 51 at R12.10: `recheck` has its own arm; names 56.
     // …and 52 at R10.M3: `policy` has its own arm; names 57.
-    assert_eq!(arms, 52, "57 producer method names: 52 match arms, 2 chassis-answered");
+    // …and 53 at #30: `prepare` and `settle` have arms of their own, and
+    // the retired `begin` and `complete` share one (one answer, `gone`);
+    // names 59.
+    assert_eq!(arms, 53, "59 producer method names: 53 match arms, 2 chassis-answered");
 
     // The citation query (`threads/{thread_id}/query`) and the status query
     // (`threads/status`) LEFT deliberately at R4.S9 — the plugin tool reads

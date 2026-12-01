@@ -839,37 +839,33 @@ async fn the_context_id_appears_without_waiting_for_a_compaction() {
 }
 
 
-/// **THE TUI'S OWN `app_id` IS ONE THE DEFAULT NAMES** (R4.S7, IS-27 ask 1).
-/// The default was `["aui", "tui"]` while cauldron's TUI sends
-/// `"app_id": "harness-tui"`, so no TUI-started thread ever got the context id.
-/// This reads every `"app_id": "<x>"` literal out of the TUI's thread-creating
-/// source and asserts each is one the creator default fires for — and that a
-/// thread created with it gets the context id.
+/// **EVERY FACE APP GETS THE CONTEXT ID BY DEFAULT, AND NO OTHER APP DOES**
+/// The default was once `["aui", "tui"]` while cauldron's
+/// TUI sends `"app_id": "harness-tui"`, so no TUI-started thread got it. The
+/// default is now the one list [`threads::settings::FACE_APPS`]; the TUI's own
+/// contract test asserts that the `app_id` it creates threads with is in that
+/// list, so this daemon test no longer reads any face's source.
 ///
-/// **THE MUTATIONS.** (a) drop `harness-tui` from
-/// `Injection::CONTEXT_ID_BY_DEFAULT_FOR` → red. (b) point the scan at a
-/// file with no `app_id` literal → the sentinel reds ("the scan finds the
-/// TUI's app_id"), so a moved file cannot read green on nothing.
+/// **THE MUTATION.** Point `CONTEXT_ID_BY_DEFAULT_FOR` at a list without
+/// `harness-tui` → red.
 #[test]
-fn the_tuis_own_app_id_gets_the_context_id_by_default() {
-    let acts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/tui/src/acts.rs");
-    let src = std::fs::read_to_string(&acts).unwrap_or_else(|e| panic!("{}: {e}", acts.display()));
-    let needle = "\"app_id\": \"";
-    let ids: Vec<&str> = src
-        .match_indices(needle)
-        .filter_map(|(i, _)| src[i + needle.len()..].split('"').next())
-        .collect();
-    assert!(!ids.is_empty(), "the scan finds the TUI's app_id in {}", acts.display());
-    for id in ids {
-        assert!(
-            threads::settings::Injection::CONTEXT_ID_BY_DEFAULT_FOR.contains(&id),
-            "the TUI creates threads as app_id {id:?}, which the context-id default does not name"
-        );
+fn every_face_app_gets_the_context_id_by_default() {
+    assert!(threads::settings::FACE_APPS.contains(&"harness-tui"), "the TUI's app id is a face app");
+    assert_eq!(
+        threads::settings::Injection::CONTEXT_ID_BY_DEFAULT_FOR,
+        threads::settings::FACE_APPS,
+        "one list, not two"
+    );
+    for id in threads::settings::FACE_APPS {
         let raw = json!({"cwd": "/tmp", "model": "fable", "app_id": id});
         let mut s: ThreadSettings = serde_json::from_value(raw.clone()).unwrap();
         s.apply_creator_defaults(&raw);
-        assert!(s.injection.context_id, "a thread the TUI started ({id}) gets the context id");
+        assert!(s.injection.context_id, "a thread a face started ({id}) gets the context id");
     }
+    let raw = json!({"cwd": "/tmp", "model": "fable", "app_id": "pipeline"});
+    let mut s: ThreadSettings = serde_json::from_value(raw.clone()).unwrap();
+    s.apply_creator_defaults(&raw);
+    assert!(!s.injection.context_id, "a non-face app does not");
 }
 
 // R9.F2: fixture scripts are exec'd once, untimed, before any test times them.

@@ -159,7 +159,7 @@ fn the_shared_helper_is_a_fixture() {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     Ident(String),
     Str(String),
     Punct(char),
@@ -169,7 +169,7 @@ enum Tok {
 /// single punctuation chars. Comments (line, doc, nested block) and char
 /// literals are dropped; numbers and lifetimes are dropped or reduced to
 /// punctuation. Enough to find macro invocations and `#[path]` attributes.
-fn lex(src: &str) -> Vec<Tok> {
+pub(crate) fn lex(src: &str) -> Vec<Tok> {
     let c: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -401,8 +401,16 @@ fn the_census_counts_invocations_not_mentions() {
 #[test]
 fn a_spawned_daemon_runs_no_real_security() {
     let bin = env!("CARGO_BIN_EXE_threads");
-    let direct = Command::new(bin).arg("--keychain-guard").output().expect("run threads");
+    // KC2: without the environment markers, so this proves the ANCESTRY arm.
+    let unmarked = |c: &mut Command| -> std::process::Output {
+        c.env_remove(threads::keychain_program::TEST_SECURITY_VAR)
+            .env_remove(threads::keychain_program::ISOLATED_VAR)
+            .env_remove(threads::keychain_program::ALLOW_REAL_KEYCHAIN_VAR)
+            .output()
+            .expect("run threads")
+    };
+    let direct = unmarked(Command::new(bin).arg("--keychain-guard"));
     assert_eq!(String::from_utf8_lossy(&direct.stdout).trim(), "security: /usr/bin/false", "a child of the harness");
-    let wrapped = Command::new("/bin/sh").args(["-c", "exec /bin/sh -c \"$0 --keychain-guard\"", bin]).output().expect("run threads under sh");
+    let wrapped = unmarked(Command::new("/bin/sh").args(["-c", "exec /bin/sh -c \"$0 --keychain-guard\"", bin]));
     assert_eq!(String::from_utf8_lossy(&wrapped.stdout).trim(), "security: /usr/bin/false", "a grandchild, under a wrapper");
 }

@@ -434,9 +434,12 @@ fn j8_the_top_bar_at_50_columns() {
     let mut a = open_at(&scratch_root());
     // V1-CLEAN1 (V1.1-I §3): the `|| w < 46` arm that excused 40 columns is
     // gone — below the spec's 60-column floor only 50 is held, and held whole.
-    let top = render_to_text(&mut a, 50, 20).unwrap()[1].clone();
-    assert!(top.contains('▾') && top.ends_with("Permissions|Settings"), "50: {top:?}");
-    for w in [56u16, 60, 80, 140] {
+    // Issue #11 added Summary to the environment bar (six tabs, 52 columns
+    // tight): every tab is whole from 58 columns now (it was 50), the name
+    // whole from 62 (it was 56).
+    let top = render_to_text(&mut a, 58, 20).unwrap()[1].clone();
+    assert!(top.contains('▾') && top.ends_with("Settings|Summary"), "58: {top:?}");
+    for w in [62u16, 80, 140] {
         let top = render_to_text(&mut a, w, 20).unwrap()[1].clone();
         assert!(top.contains(" prod  ▾"), "{w}: {top:?}");
         assert!(top.contains("Settings"), "{w}: {top:?}");

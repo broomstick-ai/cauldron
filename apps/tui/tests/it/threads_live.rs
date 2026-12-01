@@ -473,7 +473,7 @@ fn g5_the_daemon_down_keeps_the_rows_blocks_the_send_and_resubscribes_on_return(
 /// old name — refused typed, resolved stored; `cauldron` still opens.
 #[test]
 fn g6_the_tab_is_threads_and_agents_is_its_old_name() {
-    assert_eq!(CTab::ENV.map(CTab::label), ["Cauldron", "Threads", "Status", "Permissions", "Settings"]);
+    assert_eq!(CTab::ENV.map(CTab::label), ["Cauldron", "Threads", "Status", "Permissions", "Settings", "Summary"]);
     assert_eq!(CTab::parse("threads"), Some(CTab::Threads));
     assert_eq!(CTab::parse("agents"), None, "agents is not a tab's name");
     assert_eq!(CTab::renamed("agents"), Some(CTab::Threads));

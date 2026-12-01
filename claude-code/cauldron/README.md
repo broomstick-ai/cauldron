@@ -342,13 +342,26 @@ releases it: see [Clusters and claims](#clusters-and-claims)), and the dump tool
 takes `wait_secs` (0 to 60, with `since`): it answers as soon as something lands after the cursor, or
 when the wait ends with nothing. At most 16 calls wait at once (4 for one session); past that the
 service answers `waited.ended: "not-waited"` with `retry_after_secs`, and the bridge waits that long and
-asks again, backing off, within the call's `wait_secs`. A refusal is a tool
+asks again, backing off, within the call's `wait_secs`. A change's `by` names
+the writer: `mcp:<client>…` for a write through the service. A change marked
+`by_declared_by_caller` was written from the command line, whose `--agent`
+label nothing checks, so it is not proof of who wrote; `--agent` may not take
+a name cauldron's own provenance uses (`ripple`, `ripples`, `owner`, `mcp`,
+`cli`, …), nor an imitation of one (look-alike letters mixed with Latin ones, or
+an invisible character; a word wholly in another script, such as `мир`,
+is allowed), and neither may a door call's `_ctx.client`. A ripple's writes carry no `by`. A refusal is a tool
 result with a
 typed `code` (`not_granted`, `no_cauldron_for_project`, `records_refused`,
 `batch_already_landed`, …) and a message that says what to do.
 
-While the service is not running, the bridge still lists the tools, and every
-call is refused as `service_down` with the command that starts it. A service that stops or crashes
+While the service is not running, the bridge still lists the tools. `soup_put` still lands: the
+bridge writes the batch itself, the way `cauldron soup import` writes offline (all or nothing, the
+soup's writer lock held, a region a ripple holds refused), under the same grant (a cauldron not
+granted `write` is `not_granted`), with this session cited and the call in the audit log. Its answer
+is the service's, plus `offline: {landed_by, why}` and the `cursor` after the write, and a batch that
+landed this way is the same batch to the service later (`batch_already_landed`). `partial: true`
+needs the service and is still refused `service_down`. Every other call is refused as `service_down`
+with the command that starts it. A service that stops or crashes
 while a call is in flight (a wait, a write) is answered the same way, `service_down` with the start
 command; for a write it also says that whether the write landed is not known (it lands whole or not at
 all), and to look for it with `soup_changes` since the session's last cursor before writing it again.

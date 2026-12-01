@@ -608,7 +608,7 @@ fn rel6a4b_every_home_lookup_in_src_is_face_home_or_a_checked_read() {
         ("cauldron/artpage.rs", "tilde", 1, Kind::Display, "a path written from `~` for a notice or tag; every other tilde calls this one"),
         ("mic.rs", "model_path", 1, Kind::Read, "finds the whisper model file, which whisper opens read-only"),
         ("mic.rs", "stt_default", 1, Kind::Read, "the retranscribe tool's path in the default STT command line (it reads only, REL-6a4-I)"),
-        ("mic.rs", "aui_is_capturing", 1, Kind::Read, "lists the AUI's ~/.aui/captures to see whether it is recording"),
+        ("mic.rs", "another_face_is_capturing", 1, Kind::Read, "lists other faces' capture stores (OTHER_CAPTURE_STORES) to see whether one is recording"),
         ("mic.rs", "the_model_default_is_large_and_the_override_still_wins", 1, Kind::Read, "cfg(test): the model candidates the default resolves to"),
         ("store.rs", "the_list_puts_the_newest_thread_at_the_bottom", 1, Kind::Text, "an assertion's message says `$HOME`"),
     ];

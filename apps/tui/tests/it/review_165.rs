@@ -176,7 +176,7 @@ fn four_cauldron_tabs_with_no_numbers() {
     // msg 186: "Let's change the work tab to be called contents".
     // msg 235, renamed by 8e4fca10 msg 457; V1.1: two bars, Config the
     // global one over the environment's.
-    assert!(top.ends_with("Cauldron | Threads | Status | Permissions | Settings"), "{top}");
+    assert!(top.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{top}");
     assert!(rows[0].ends_with("TUI | Devices | Providers | Accounts"), "{}", rows[0]);
     let tabs = &top[top.find("Cauldron |").unwrap()..];
     assert!(!tabs.chars().any(|c| c.is_ascii_digit()) && !rows[0].chars().any(|c| c.is_ascii_digit()), "{tabs}");
@@ -255,7 +255,7 @@ fn status_shows_the_mesh_with_services_nested_token_sources_as_bands_and_running
 #[test]
 fn there_is_no_system_tab_and_no_dreaming() {
     let (mut a, _r) = open();
-    assert_eq!(CTab::ALL.len(), 9, "V1.1: five on the environment bar, four on the global");
+    assert_eq!(CTab::ALL.len(), 10, "V1.1: five on the environment bar, four on the global; issue #11: Summary, the environment bar's sixth");
     for t in CTab::ALL {
         a.set_ctab(t);
         let s = screen(&mut a);

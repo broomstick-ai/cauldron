@@ -1334,7 +1334,7 @@ fn s16_a_marker_is_reported_and_a_tracked_marker_cannot_aim_a_write() {
     let input = write_json(&s, "example.json", &example());
     let git = |dir: &Path, args: &[&str]| {
         let o = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-C"])
             .arg(dir)
             .args(args)
             .env("HOME", s.0.join("home"))

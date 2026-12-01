@@ -4466,87 +4466,33 @@ pub fn read_credential_facts(service: &str, _account: &str) -> CredentialFacts {
 /// binary, which cargo writes as `<target>/<profile>/deps/<name>-<16 hex>`?
 /// The daemon never runs from there (`target/<profile>/threads`, or a copy in
 /// the build store), so in production this is `false` and the real reader is
-/// untouched. Decided once per process.
+/// untouched. Decided once per process ([`crate::keychain_program`]).
 #[doc(hidden)]
 pub fn real_keychain_tripwire_armed() -> bool {
-    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARMED.get_or_init(|| {
-        std::env::current_exe()
-            .map(|p| is_cargo_test_harness_exe(&p))
-            .unwrap_or(false)
-    })
+    crate::keychain_program::this_process_is_a_test_harness()
 }
 
-/// **EVERY `security` THE THREADS CODE RUNS** (round 2): `/usr/bin/security`,
-/// except in a process a cargo test harness started — the harness itself, or
-/// a throwaway daemon a test spawned, or one started under a wrapper the
-/// test ran ([`under_test_harness`]) — where it is `/usr/bin/false`, so the
-/// call fails as an absent item or a refused write does and the owner's
-/// real keychain is never reached by a test. (The CON-28 tripwire aborts a
-/// harness process first where it is consulted; a spawned daemon is not a
-/// harness executable, so before this it reached the keychain through
-/// absolute `/usr/bin/security` paths no PATH fake could intercept.)
+/// **EVERY `security` THE THREADS CODE RUNS**: [`crate::keychain_program`]
+/// decides it, once, for the whole process (KC2): `/usr/bin/security` in
+/// production; under test (a cargo harness as this process or a near
+/// ancestor, or a test marker in the environment) the fake the test names
+/// (`CAULDRON_TEST_SECURITY`), else `/usr/bin/false`, so the call fails as an
+/// absent item or a refused write does and the owner's real keychain is never
+/// reached by a test.
 pub fn security_command() -> std::process::Command {
-    if under_test_harness() {
-        return std::process::Command::new("/usr/bin/false");
-    }
-    std::process::Command::new("/usr/bin/security")
+    crate::keychain_program::security_command()
 }
 
 /// Whether this process, or one of its nearest ancestors (up to six), is a
 /// cargo test harness executable ([`is_cargo_test_harness_exe`]). Read once.
 pub fn under_test_harness() -> bool {
-    static UNDER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *UNDER.get_or_init(|| real_keychain_tripwire_armed() || ancestors_hold_a_test_harness())
-}
-
-#[cfg(target_os = "macos")]
-fn ancestors_hold_a_test_harness() -> bool {
-    // SAFETY: getppid has no preconditions.
-    let mut pid = unsafe { libc::getppid() };
-    for _ in 0..6 {
-        if pid <= 1 {
-            return false;
-        }
-        let mut buf = vec![0u8; 4096];
-        // SAFETY: the buffer is valid for its length; a failure returns <= 0.
-        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        if n > 0 {
-            let path = std::path::PathBuf::from(String::from_utf8_lossy(&buf[..n as usize]).into_owned());
-            if is_cargo_test_harness_exe(&path) {
-                return true;
-            }
-        }
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: `info` is a properly sized, writable proc_bsdinfo.
-        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
-        if got != size {
-            return false;
-        }
-        pid = info.pbi_ppid as libc::pid_t;
-    }
-    false
-}
-
-#[cfg(not(target_os = "macos"))]
-fn ancestors_hold_a_test_harness() -> bool {
-    false
+    crate::keychain_program::under_test_harness()
 }
 
 /// The path predicate under [`real_keychain_tripwire_armed`].
 #[doc(hidden)]
 pub fn is_cargo_test_harness_exe(exe: &std::path::Path) -> bool {
-    let in_deps = exe
-        .parent()
-        .and_then(|d| d.file_name())
-        .map_or(false, |n| n == "deps");
-    let hashed = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.rsplit_once('-'))
-        .map_or(false, |(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    in_deps && hashed
+    crate::keychain_program::is_cargo_test_harness_exe(exe)
 }
 
 /// The real reader was reached. In a test harness that is a CON-28 breach —
@@ -6022,7 +5968,8 @@ mod tests {
         assert!(super::real_keychain_tripwire_armed(), "this unit-test binary is a harness");
         // Round 2: so is every `security` it would run.
         assert!(super::under_test_harness());
-        assert_eq!(super::security_command().get_program(), "/usr/bin/false");
+        // KC2: never the real program; the fake a run names, else `false`.
+        assert_ne!(super::security_command().get_program(), crate::keychain_program::REAL_SECURITY);
     }
 
     use super::*;

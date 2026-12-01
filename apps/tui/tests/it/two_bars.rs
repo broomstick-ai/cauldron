@@ -79,7 +79,7 @@ fn g1_row_0_is_the_global_bar_and_row_1_the_environment_bar() {
     let top = bar(&mut a, W, 0);
     let env = bar(&mut a, W, 1);
     assert_eq!(labels(&top), ["TUI", "Devices", "Providers", "Accounts"], "row 0");
-    assert_eq!(labels(&env), ["Cauldron", "Threads", "Status", "Permissions", "Settings"], "row 1");
+    assert_eq!(labels(&env), ["Cauldron", "Threads", "Status", "Permissions", "Settings", "Summary"], "row 1");
     // Opposition: Status is on the environment bar and NOT the global one.
     assert!(!labels(&top).contains(&"Status") && labels(&env).contains(&"Status"));
     // The dropdown leads row 1, before its first tab; row 0 has none.
@@ -274,9 +274,9 @@ fn g6_each_bar_is_one_line_within_the_width_at_120_80_and_60() {
     // environment bar is tight (`|`).
     let rows = render_to_text(&mut a, 120, H).unwrap();
     assert!(rows[0].ends_with("TUI | Devices | Providers | Accounts"), "{:?}", rows[0]);
-    assert!(rows[1].ends_with("Cauldron | Threads | Status | Permissions | Settings"), "{:?}", rows[1]);
+    assert!(rows[1].ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{:?}", rows[1]);
     let rows = render_to_text(&mut a, 60, H).unwrap();
-    assert!(rows[1].ends_with("Cauldron|Threads|Status|Permissions|Settings"), "{:?}", rows[1]);
+    assert!(rows[1].ends_with("Cauldron|Threads|Status|Permissions|Settings|Summary"), "{:?}", rows[1]);
 }
 
 // ── G7: no numbers on the root tabs ─────────────────────────────────────────
@@ -285,7 +285,7 @@ fn g6_each_bar_is_one_line_within_the_width_at_120_80_and_60() {
 fn g7_no_root_tab_carries_a_number() {
     let mut a = app();
     let tabs: Vec<(CTab, Rect)> = [bar(&mut a, W, 0), bar(&mut a, W, 1)].concat();
-    assert_eq!(tabs.len(), 9);
+    assert_eq!(tabs.len(), 10);
     let rows = render_to_text(&mut a, W, H).unwrap();
     for (t, r) in &tabs {
         let drawn: String = rows[r.y as usize].chars().skip(r.x as usize).take(r.width as usize).collect();
@@ -311,11 +311,13 @@ fn shift_tab_cycles_the_environment_bar_then_the_global_and_opt_shift_tab_crosse
     // From Status, so the walk never shows Threads (it dials the daemon).
     a.set_ctab(CTab::Status);
     let mut seen = vec![a.ctab];
-    for _ in 0..6 {
+    for _ in 0..7 {
         a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT));
         seen.push(a.ctab);
     }
-    assert_eq!(seen, [CTab::Status, CTab::Permissions, CTab::Settings, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts]);
+    // Issue #11: Summary, drawn last on the environment bar, is last in the
+    // walk too, so no other tab's F-key moved.
+    assert_eq!(seen, [CTab::Status, CTab::Permissions, CTab::Settings, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts, CTab::Summary]);
     a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_eq!(a.ctab, CTab::Cauldron, "wraps to the environment bar's first");
     // F1 … F9 in the same order.

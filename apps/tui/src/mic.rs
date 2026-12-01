@@ -345,10 +345,14 @@ pub const LARGE_MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
 /// — so the model is no longer a lever he has to remember to pull, and the two
 /// halves of one feature can no longer disagree about how well they hear him.
 ///
-/// The ladder is the live AUI's own (`apps/aui/src/models.rs`), minus the
-/// download: an explicit [`MODEL_VAR`], then `~/.aui/models`, then
-/// `~/code/whisper.cpp/models` — which is where the AUI actually resolves it
-/// today, because the first directory does not carry it.
+/// The ladder: an explicit [`MODEL_VAR`], then the machine-wide model store
+/// [`SHARED_MODEL_DIR`] under the home directory, then
+/// `~/code/whisper.cpp/models`, and only last [`LEGACY_AUI_MODEL_DIR`]. The
+/// last rung is the audio interface's own directory; it is kept as a final
+/// fallback so a machine that only ever had the model there keeps working, and
+/// it is the one rung that names the other face, so it sits behind one named
+/// constant that a later step can drop. This face reads nothing of the audio
+/// interface's before it has tried every neutral place.
 ///
 /// **`None` is not a failure and does not pretend to be one.** It means no
 /// large model is on this machine, and the transcriber is then left to its own
@@ -356,22 +360,42 @@ pub const LARGE_MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
 /// there. An explicit [`MODEL_VAR`] is passed through UNVALIDATED: second-
 /// guessing a path he typed would be this module deciding it knows better.
 pub fn model_path() -> Option<PathBuf> {
-    if let Ok(m) = std::env::var(MODEL_VAR) {
+    let home = dirs::home_dir();
+    model_path_from(std::env::var(MODEL_VAR).ok().as_deref(), home.as_deref())
+}
+
+/// The machine-wide whisper model store, relative to the home directory. It
+/// belongs to neither face.
+pub const SHARED_MODEL_DIR: &str = ".cauldron/models/whisper";
+
+/// The audio interface's model directory, relative to the home directory. The
+/// LAST rung of [`model_path`]'s ladder, and the only place this module still
+/// names the other face's directory.
+pub const LEGACY_AUI_MODEL_DIR: &str = ".aui/models";
+
+/// The candidate files [`model_path`] tries after an explicit override, in
+/// order.
+pub fn model_candidates(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(SHARED_MODEL_DIR).join(LARGE_MODEL_FILE),
+        home.join("code")
+            .join("whisper.cpp")
+            .join("models")
+            .join(LARGE_MODEL_FILE),
+        home.join(LEGACY_AUI_MODEL_DIR).join(LARGE_MODEL_FILE),
+    ]
+}
+
+/// [`model_path`] with its two inputs explicit: the value of [`MODEL_VAR`] and
+/// the home directory.
+pub fn model_path_from(over: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(m) = over {
         let m = m.trim();
         if !m.is_empty() {
             return Some(PathBuf::from(m));
         }
     }
-    let home = dirs::home_dir()?;
-    [
-        home.join(".aui").join("models").join(LARGE_MODEL_FILE),
-        home.join("code")
-            .join("whisper.cpp")
-            .join("models")
-            .join(LARGE_MODEL_FILE),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
+    model_candidates(home?).into_iter().find(|p| p.exists())
 }
 
 /// Overrides playback. Default `afplay`.
@@ -445,10 +469,18 @@ pub fn new_capture_path() -> std::io::Result<PathBuf> {
 //  THE CONTENTION REFUSAL
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// How recently the AUI must have touched a capture for us to call it live.
-const AUI_CAPTURE_FRESH: Duration = Duration::from_secs(3);
+/// How recently another face must have touched a capture for us to call it
+/// live.
+const OTHER_CAPTURE_FRESH: Duration = Duration::from_secs(3);
 
-/// **IS THE AUDIO INTERFACE CAPTURING RIGHT NOW?**
+/// The capture stores of OTHER faces, relative to the home directory, that
+/// [`another_face_is_capturing`] watches. This face's own store
+/// (`~/.tui/captures`) is deliberately not in it. Today the only other face
+/// that records is the audio interface. A machine-level microphone lease that
+/// every face takes replaces this list when it ships.
+pub const OTHER_CAPTURE_STORES: &[&str] = &[".aui/captures"];
+
+/// **IS ANOTHER FACE CAPTURING RIGHT NOW?**
 ///
 /// Acquiring the microphone RECONFIGURES THE AUDIO ROUTE and invalidates the
 /// AUI's already-open output handle (`apps/aui/src/dispatch/thread.rs:
@@ -458,9 +490,10 @@ const AUI_CAPTURE_FRESH: Duration = Duration::from_secs(3);
 /// So nothing stops this face from talking over his live session except this.
 ///
 /// **This is a BEST-EFFORT DETECTOR AND NOT A LOCK, and it is labelled that way
-/// on purpose.** It watches for a capture file in the AUI's own capture store
-/// that has been written within the last few seconds, which is the only
-/// evidence of the AUI's state that is visible from outside its process. It can
+/// on purpose.** It watches for a capture file in any store listed in
+/// [`OTHER_CAPTURE_STORES`] that has been written within the last few seconds,
+/// which is the only evidence of another face's state that is visible from
+/// outside its process. A store that does not exist is simply not capturing. It can
 /// miss: a capture opened in the instant between the probe and our spawn is not
 /// seen, and the AUI could hold the device without writing. **A real guard
 /// needs a cross-process lease that one of the two processes must write, and
@@ -468,7 +501,7 @@ const AUI_CAPTURE_FRESH: Duration = Duration::from_secs(3);
 /// this task does not own. What ships is therefore an HONEST VISIBLE REFUSAL in
 /// the common case rather than a silent race in every case, and the residual
 /// race is reported rather than papered over.
-pub fn aui_is_capturing_in(dir: &Path, now: SystemTime) -> bool {
+pub fn capturing_in(dir: &Path, now: SystemTime) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
@@ -480,7 +513,7 @@ pub fn aui_is_capturing_in(dir: &Path, now: SystemTime) -> bool {
         let Ok(mt) = m.modified() else { continue };
         if now
             .duration_since(mt)
-            .map(|d| d < AUI_CAPTURE_FRESH)
+            .map(|d| d < OTHER_CAPTURE_FRESH)
             .unwrap_or(true)
         {
             return true;
@@ -489,12 +522,20 @@ pub fn aui_is_capturing_in(dir: &Path, now: SystemTime) -> bool {
     false
 }
 
-/// [`aui_is_capturing_in`] against the AUI's real capture store.
-pub fn aui_is_capturing() -> bool {
+/// [`capturing_in`] over every store in [`OTHER_CAPTURE_STORES`], under
+/// `home`.
+pub fn another_face_is_capturing_under(home: &Path, now: SystemTime) -> bool {
+    OTHER_CAPTURE_STORES
+        .iter()
+        .any(|rel| capturing_in(&home.join(rel), now))
+}
+
+/// [`another_face_is_capturing_under`] against the real home directory.
+pub fn another_face_is_capturing() -> bool {
     let Some(h) = dirs::home_dir() else {
         return false;
     };
-    aui_is_capturing_in(&h.join(".aui").join("captures"), SystemTime::now())
+    another_face_is_capturing_under(&h, SystemTime::now())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -510,8 +551,8 @@ pub struct Recording {
 /// Why a recording could not start.
 #[derive(Debug)]
 pub enum StartError {
-    /// The audio interface is capturing. See [`aui_is_capturing`].
-    AuiBusy,
+    /// Another face is capturing. See [`another_face_is_capturing`].
+    MicBusy,
     /// No capture command could be resolved.
     NoCommand,
     Io(std::io::Error),
@@ -520,9 +561,9 @@ pub enum StartError {
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StartError::AuiBusy => write!(
+            StartError::MicBusy => write!(
                 f,
-                "the audio interface is using the microphone — mic mode did not open it"
+                "another face is using the microphone — mic mode did not open it"
             ),
             StartError::NoCommand => write!(f, "no capture command"),
             StartError::Io(e) => write!(f, "could not start recording: {e}"),
@@ -531,10 +572,10 @@ impl std::fmt::Display for StartError {
 }
 
 impl Recording {
-    /// **START RECORDING.** Refuses while the AUI is capturing.
+    /// **START RECORDING.** Refuses while another face is capturing.
     pub fn start() -> Result<Recording, StartError> {
-        if aui_is_capturing() {
-            return Err(StartError::AuiBusy);
+        if another_face_is_capturing() {
+            return Err(StartError::MicBusy);
         }
         let cmd = capture_cmd().ok_or(StartError::NoCommand)?;
         let path = new_capture_path().map_err(StartError::Io)?;
@@ -1132,27 +1173,27 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let now = SystemTime::now();
         assert!(
-            !aui_is_capturing_in(&d, now),
+            !capturing_in(&d, now),
             "an empty store is not a live capture"
         );
 
         fs::write(d.join("cap-1.wav"), b"x").unwrap();
         assert!(
-            aui_is_capturing_in(&d, now),
+            capturing_in(&d, now),
             "a just-written capture was not seen"
         );
 
         // The same file, judged from far enough in the future, is history.
         let later = now + Duration::from_secs(60);
         assert!(
-            !aui_is_capturing_in(&d, later),
+            !capturing_in(&d, later),
             "a stale capture refused forever"
         );
 
         // A non-wav is not a capture.
         fs::remove_file(d.join("cap-1.wav")).unwrap();
         fs::write(d.join("notes.txt"), b"x").unwrap();
-        assert!(!aui_is_capturing_in(&d, now));
+        assert!(!capturing_in(&d, now));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1409,13 +1450,7 @@ mod tests {
         // is a legal state `transcribe` logs; it is the only case that
         // asserts nothing, and it says so.
         let home = dirs::home_dir().expect("a home directory");
-        let candidates = [
-            home.join(".aui").join("models").join(LARGE_MODEL_FILE),
-            home.join("code")
-                .join("whisper.cpp")
-                .join("models")
-                .join(LARGE_MODEL_FILE),
-        ];
+        let candidates = model_candidates(&home);
         match candidates.iter().find(|c| c.exists()) {
             Some(want) => assert_eq!(
                 model_path().as_ref(),
@@ -1438,6 +1473,84 @@ mod tests {
             Some(v) => std::env::set_var(MODEL_VAR, v),
             None => std::env::remove_var(MODEL_VAR),
         }
+    }
+
+    fn temp_home(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "tui-mic-home-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+    }
+
+    /// **WITH NO `~/.aui` AT ALL, THE MODEL IS FOUND IN THE SHARED STORE.**
+    /// The home here has no audio-interface directory, so the ladder can only
+    /// succeed on a neutral rung.
+    #[test]
+    fn the_model_is_found_in_the_shared_store_on_a_home_with_no_aui() {
+        let home = temp_home("shared");
+        assert!(!home.join(".aui").exists());
+        assert_eq!(model_path_from(None, Some(&home)), None, "an empty home has no model");
+        let shared = home.join(SHARED_MODEL_DIR).join(LARGE_MODEL_FILE);
+        put(&shared);
+        assert_eq!(model_path_from(None, Some(&home)), Some(shared.clone()));
+        assert!(!home.join(".aui").exists(), "resolution created the other face's directory");
+        // An empty override is no override.
+        assert_eq!(model_path_from(Some("  "), Some(&home)), Some(shared));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// **THE AUDIO INTERFACE'S DIRECTORY IS THE LAST RUNG, NOT THE FIRST.**
+    /// With the model in every place, the shared store wins; with it only in
+    /// the legacy place, that is still found.
+    #[test]
+    fn the_legacy_aui_model_dir_is_only_the_last_fallback() {
+        let home = temp_home("order");
+        let [shared, code, legacy] = model_candidates(&home);
+        put(&legacy);
+        assert_eq!(model_path_from(None, Some(&home)), Some(legacy.clone()), "the last rung was lost");
+        put(&code);
+        assert_eq!(model_path_from(None, Some(&home)), Some(code.clone()), "the legacy dir outranked whisper.cpp");
+        put(&shared);
+        assert_eq!(model_path_from(None, Some(&home)), Some(shared), "the legacy dir outranked the shared store");
+        assert!(legacy.starts_with(home.join(LEGACY_AUI_MODEL_DIR)));
+        assert_eq!(
+            model_path_from(Some("/x/y.bin"), Some(&home)),
+            Some(PathBuf::from("/x/y.bin")),
+            "an explicit override was second-guessed"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// **WITH NO `~/.aui`, NO OTHER FACE IS CAPTURING**, and asking does not
+    /// fail or create anything. A fresh capture in a listed store is seen, and
+    /// this face's own store is never one of them.
+    #[test]
+    fn the_contention_check_is_false_and_quiet_on_a_home_with_no_aui() {
+        let home = temp_home("contend");
+        let now = SystemTime::now();
+        assert!(!another_face_is_capturing_under(&home, now));
+        assert!(!home.join(".aui").exists(), "the check created the other face's directory");
+        // Our own fresh capture is not contention.
+        put(&home.join(".tui").join("captures").join("cap-1.wav"));
+        assert!(!another_face_is_capturing_under(&home, now), "this face's own store counted as another face");
+        assert!(!OTHER_CAPTURE_STORES.iter().any(|s| s.starts_with(".tui")));
+        // A fresh capture in a listed store is.
+        for rel in OTHER_CAPTURE_STORES {
+            put(&home.join(rel).join("cap-2.wav"));
+        }
+        assert!(another_face_is_capturing_under(&home, now));
+        let _ = fs::remove_dir_all(&home);
     }
 
     /// **A DOUBLE-TAP TOO FAST TO TELL FROM A REPEAT IS NOT EATEN — IT IS

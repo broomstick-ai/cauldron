@@ -352,4 +352,32 @@ pub enum Clears {
     /// there is no file whose re-read would put it on his list. See
     /// `crate::acts::route_new_thread`.
     ThreadCreated,
+    /// **ONE HALF OF A MODEL ACT** (TUI-MODEL-TO-DAEMON-R2). The model act
+    /// sends two wires, the daemon's `update` and the AUI's `SetThreadModel`,
+    /// and each ends in its own `ActDone`. They are NOT posted to the notice
+    /// line one by one, because the one slot is last-write-wins and a fast
+    /// refusal would be painted over by the other half's "— done". They are
+    /// collected under `seq` (`App::on_model_half`) and the line says what
+    /// BOTH did: done only when both were, and a refusal from either half
+    /// whichever order they arrive in.
+    ModelHalf { seq: u64, half: ModelHalf },
+}
+
+/// Which owner a [`Clears::ModelHalf`] reply came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelHalf {
+    /// The threads daemon's `threads/{id}/update {patch:{model}}`.
+    Daemon,
+    /// The AUI's `SetThreadModel`.
+    Aui,
+}
+
+impl ModelHalf {
+    /// The owner, in the words the notice line names it by.
+    pub fn owner(self) -> &'static str {
+        match self {
+            ModelHalf::Daemon => "the threads daemon",
+            ModelHalf::Aui => "the audio interface",
+        }
+    }
 }

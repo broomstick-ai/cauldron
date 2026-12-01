@@ -1,0 +1,7 @@
+#!/bin/bash
+# A FAKE `threads` for the registry step `add-account` runs (#30 tests):
+# `threads accounts adopt <label>` is logged and succeeds. Nothing else.
+[ -n "${FAKE_LOG:-}" ] && printf 'threads %s\n' "$*" >> "$FAKE_LOG"
+[ "${1:-}" = accounts ] && [ "${2:-}" = adopt ] && exit 0
+echo "fake threads: unsupported: $*" >&2
+exit 2

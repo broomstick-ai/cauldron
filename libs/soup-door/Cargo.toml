@@ -8,6 +8,13 @@ description = "A cauldron's soup, offline, as a library: target resolution (flag
 env = { path = "../env" }
 # Default features: the one-door gate stays closed.
 spine = { path = "../spine" }
+# The connections `spine::offline` opens, named in the change feed's and
+# the cursor's signatures (one connection per store for a whole call);
+# also a plain reader holding the store's log open, for the erasure tests.
+# The version spine already links. Also a plain read-only look at a spine's
+# halted flag (`merge::stuck`), without the private copy
+# `spine::offline::read_only_connection` makes.
+rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Records may be written as YAML (the version spine already links).
@@ -19,9 +26,11 @@ chrono = { workspace = true }
 shapewire = { path = "../shapewire", default-features = false }
 # `env` answers with anyhow errors; they are turned into this crate's own.
 anyhow = { workspace = true }
-# A plain read-only look at a spine's halted flag (`merge::stuck`), without
-# the private copy `spine::offline::read_only_connection` makes.
-rusqlite = { version = "0.31", features = ["bundled"] }
+# A writer label is compared as it reads (`writer_label`): NFKD, and the
+# Unicode properties that say which characters are not seen. Both are
+# already in the lock (through `idna`), at these versions.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 
 [features]
 # Test-only: the removal's seam (`dumps::fault`, `CAULDRON_REMOVE_FAULT`),

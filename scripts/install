@@ -1382,19 +1382,24 @@ place_declarations() {
 # or a path compiled into it.
 HELPERS="add-account claude-accounts claude-login-browser"
 place_helpers() {
-    local src d="${ROOT}/share/cauldron/scripts" n h
+    local src d="${ROOT}/share/cauldron/scripts" n r h
     if [[ -n "${PREBUILT}" ]]; then src="${REL_DIR}/share/cauldron/scripts/threads"; else src="${REPO}/services/threads/scripts"; fi
     n="${d}/.threads.new.$$"
+    r="${d}/.threads.ready.$$"
     run mkdir -p "${d}"
-    # F7: a run killed between building its staging copy and the swap below
-    # left it behind; such leftovers (this script's own pattern only) go.
-    # The swap itself is two renames: a kill exactly between them leaves no
-    # threads/ (the daemon then refuses a login, naming this install), and a
-    # re-run puts it back. The daemon never falls back to threads.prev: that
-    # could run another release's helper without saying so.
+    # A run killed while building its staging copy, or during the swap below,
+    # left it behind; such leftovers (this script's own patterns only) go.
+    # The finished copy is renamed .threads.ready.<pid> first: one rename,
+    # so a ready copy is always complete. The swap is then two renames
+    # (threads/ to threads.prev, the ready copy to threads/). A kill exactly
+    # between them leaves no threads/, and the daemon's refusal then names
+    # the one command that finishes the swap (`mv <the ready copy> threads`);
+    # a re-run does the same. threads/ stays a real directory, which older
+    # daemons and installers read. The daemon never falls back to
+    # threads.prev: that could run another release's helper without saying so.
     local stale
-    for stale in "${d}"/.threads.new.*; do
-        if [[ -d "${stale}" && "${stale}" != "${n}" ]]; then run rm -rf "${stale}"; fi
+    for stale in "${d}"/.threads.new.* "${d}"/.threads.ready.*; do
+        if [[ -d "${stale}" && "${stale}" != "${n}" && "${stale}" != "${r}" ]]; then run rm -rf "${stale}"; fi
     done
     run chmod 0755 "${ROOT}/share" "${ROOT}/share/cauldron" "${d}"
     run rm -rf "${n}"
@@ -1404,11 +1409,13 @@ place_helpers() {
         run chmod 0755 "${n}/${h}"
     done
     run chmod 0755 "${n}"
+    run rm -rf "${r}"
+    run mv "${n}" "${r}"
     if [[ -d "${d}/threads" ]]; then
         run rm -rf "${d}/threads.prev"
         run mv "${d}/threads" "${d}/threads.prev"
     fi
-    run mv "${n}" "${d}/threads"
+    run mv "${r}" "${d}/threads"
 }
 step "5. supervisor (launchd job)"
 if [[ -n "${PREBUILT}" && ${DRY} -eq 0 ]]; then

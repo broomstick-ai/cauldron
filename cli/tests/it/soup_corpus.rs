@@ -263,7 +263,7 @@ fn k5_a_tracked_marker_cannot_aim_the_write() {
     std::fs::create_dir_all(&proj).unwrap();
     let git = |args: &[&str]| {
         let o = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-C"])
             .arg(&proj)
             .args(args)
             .env("HOME", s.0.join("home"))

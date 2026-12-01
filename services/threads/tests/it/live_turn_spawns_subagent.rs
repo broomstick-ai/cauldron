@@ -35,6 +35,16 @@ use threads::build_manager;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "LIVE: runs the real claude binary against a real login; run by hand"]
 async fn a_real_turn_spawns_a_subagent_that_the_daemon_owns() {
+    // KC2: a real claude against a real login reads the keychain; only the
+    // explicit opt-in runs it (the daemon's resolver refuses it otherwise).
+    if std::env::var_os(threads::keychain_program::ALLOW_REAL_KEYCHAIN_VAR).map_or(true, |v| v != "1") {
+        eprintln!(
+            "NOT RUN: this live proof runs the real claude against a real login (the keychain). Set {}=1 \
+             with THREADS_LIVE_PROOF_ACCOUNT_DIR to run it on purpose.",
+            threads::keychain_program::ALLOW_REAL_KEYCHAIN_VAR
+        );
+        return;
+    }
     let account_dir = std::env::var("THREADS_LIVE_PROOF_ACCOUNT_DIR")
         .expect("set THREADS_LIVE_PROOF_ACCOUNT_DIR to a logged-in claude config dir");
     assert!(Path::new(&account_dir).is_dir(), "{account_dir} is a directory");

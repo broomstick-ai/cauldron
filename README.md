@@ -193,6 +193,12 @@ your dumps into records:
   spine's record of the pool at every open, with `rebind` and `remove` for
   the ways a pool file goes wrong, and `soup get --edges-in` for what
   points at a record ([Grammars and pools](#grammars-and-pools-ontologies)).
+- 0.1.21: the change feed's kept history (`soup_changes` `start` and
+  `detail`, issue #7), a Summary tab in the terminal interface (issue #11),
+  the account login run by the terminal interface in your own session
+  (issue #30), `soup_put` while the `mcp` service is stopped (issue #10),
+  the threads daemon on a large store, and test suites that never reach
+  your keychain ([The Summary tab](#the-summary-tab)).
 
 cauldron has three parts:
 
@@ -208,7 +214,9 @@ runs on **macOS only** for now, and it is licensed under **Apache-2.0**.
 
 **Working now:** environments; two tab bars, a global Config bar (TUI,
 Devices, Providers, Accounts) over the environment bar (Cauldron, Threads,
-Status, Permissions, Settings); a first-run screen that makes your first
+Status, Permissions, Settings, Summary); the Summary tab (F10), where each
+cauldron of the environment stands, read-only (see [The Summary
+tab](#the-summary-tab)); a first-run screen that makes your first
 cauldron; the cluster sidebar, with cluster creation from a boundary you
 write; cluster tabs for questions, actions, tasks, nodes, status and details;
 the bucket, and dumps, each of which is saved; the Threads tab, which shows
@@ -247,6 +255,19 @@ come from the environment's data or the demo data. See
   Line Tools (`xcode-select --install`).
 - **Claude Code**, installed and logged in (`claude` on your `PATH`). The
   threads daemon runs your agents through it.
+- **Development platforms.** macOS (Apple silicon or Intel) is the one
+  supported platform for developing cauldron: building, running and testing
+  it. On Linux the whole workspace and its tests compile
+  (`cargo check --workspace --tests`, needing a C compiler, `pkg-config` and
+  OpenSSL's headers, as `libssl-dev` provides), so you can work on code that
+  is not macOS-specific, such as the terminal interface. What only macOS has
+  does not work on Linux: the running image's signature is read only on
+  macOS, and elsewhere its report says so; file flags do not exist on Linux
+  and are skipped; launchd, `codesign` and the keychain (macOS's `security`
+  command) fail when used, because the programs are not there. The tests
+  that need file flags run only on macOS.
+  The test suites are run on macOS only, so a test that fails on Linux may
+  be one of these gaps rather than a bug in your change.
 
 ## Install
 
@@ -265,16 +286,16 @@ From 0.1.15, each release on GitHub carries two files: the bundle
 terminal UI, the `threads` daemon, the `mcp` service, from 0.1.17 the
 `inference` and `ripples` services, their declarations and the installer)
 and `SHA256SUMS`, its checksum. Download both with `curl`,
-check the checksum, unpack, and install (the commands are for 0.1.20;
+check the checksum, unpack, and install (the commands are for 0.1.21;
 change the version for another release):
 
 ```sh
 mkdir cauldron-download && cd cauldron-download
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.20/cauldron-0.1.20-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.20/SHA256SUMS
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.21/cauldron-0.1.21-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.21/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-tar -xzf cauldron-0.1.20-aarch64-apple-darwin.tar.gz
-cauldron-0.1.20-aarch64-apple-darwin/install --prebuilt cauldron-0.1.20-aarch64-apple-darwin.tar.gz
+tar -xzf cauldron-0.1.21-aarch64-apple-darwin.tar.gz
+cauldron-0.1.21-aarch64-apple-darwin/install --prebuilt cauldron-0.1.21-aarch64-apple-darwin.tar.gz
 ```
 
 `shasum -a 256 -c SHA256SUMS` must print `OK` for the tarball. The installer
@@ -1728,6 +1749,49 @@ then waits that long and asks again, backing off, within the call's
 same from a shell (it reads the store itself, so it is never refused a
 slot).
 
+**The whole history, and what each write did.** Every write a soup has
+landed is kept, from its first. That is the first write of THAT soup: a soup
+made by an import or a migration starts its history at the import, and a
+cauldron removed and made again starts a new one. Every `soup_changes`
+answer carries `start`, the cursor before that first write: pass it as
+`since` (and follow `cursor` while `more`) to read the whole history, oldest
+first. `detail: true` (`cauldron soup changes --detail`) adds to each soup
+change `writer`, who wrote it (`{class: "agent", thread, dispatch}`,
+`{class: "ripple", kind, run_id, step_id}` or `{class: "core_mechanical",
+operation}`), and `deltas`, what it did, in order: `create` (pool, id, type,
+state, the names of its fields), `set` (a field's path), `link` and `unlink`
+(from, kind, to), `seal`. A record that supersedes another shows that edge as
+a `link` of kind `supersedes`. Deltas name fields and edges, never a value or
+a note: read the record with `soup_get` for those. `writer` is the writer's
+own labels, as it gave them: `thread` is an agent's `--agent` label or its
+MCP client and session, and `dispatch` is free text from the writer (a
+`cauldron soup import` puts its input file's name there). At most 50 deltas
+are listed per change, with `deltas_count` the total. This reads the record
+every release since 0.1.6 has written, so it works on any existing cauldron;
+nothing new is stored. An older service refuses `detail` as an argument it
+does not take (`usage`).
+
+**How long a call takes.** `max_chars` bounds a call's work as well as its
+answer: the changes are built only until the answer is full, then `more` and
+`cursor` say where to read on. A small `max_chars` is a quick call; to read a
+long history, follow `cursor` with the bound you can take in at once. Each
+call opens each store once, whatever its `limit`.
+
+**A soup restored from a copy.** A cursor names a write, not only a position:
+its last part is a short mark of the writes at its counters. A soup restored
+from a backup copy (or otherwise replaced) reuses its counters for other
+writes, so a cursor taken before the restore is refused as `cursor_unknown`
+("a cursor of another history of this cauldron") as soon as the write it
+names is not this soup's; its holder reads the soup again, from `start` or
+the current cursor, and never skips a write silently. One still ahead of the
+restored soup is `cursor_stale`, as before. A cursor answered by an earlier
+release (four parts) is read without that check, and a service of an earlier
+release refuses a cursor of this release as `cursor_unknown`.
+`cauldron merge --undo` is such a restore: it puts the target back from its
+snapshot, so the merge's writes leave the history, the counters go back, and
+a cursor taken after the merge is refused the same way (`cursor_stale` while
+the target is behind it, then `cursor_unknown`).
+
 **Older cauldrons and older releases.** A cauldron made by 0.1.4 to 0.1.15
 has no cluster pool. It gets one on its first cluster write, as one additive
 act under the writer lock: nothing in the store is migrated or rewritten. A
@@ -1741,6 +1805,26 @@ writes no workspace node or edge; the spine records the write's bookkeeping
 (which parts of it have landed) in each pool it touched, `ws.db` among
 them. A ripple writes no cluster and no claim in this release: its batch is
 refused if it holds one.
+
+### The Summary tab
+
+The Summary tab (the environment bar's last, F10) shows, for each cauldron
+of the environment, where it stands, read from its own soup and stores and
+never written: what waits on you (records a ripple wrote that nobody has
+reviewed, by dump, and the open questions); the dumps by state; the ripple
+runs that may be live and the region locks held; the soup by type and
+state; and the last writes and dumps, with who wrote each. Nothing on it is
+generated.
+
+**It is a poll, not a subscription.** No soup shape exists to subscribe to
+yet (the streaming half of issue #7), so the page looks every 2 seconds. A
+look reads nothing unless something moved: it lists the environment's
+cauldrons and looks at six files per cauldron (the soup's and the dumps
+store's spine files and their logs, the region-lock table, the ripples
+journal). A write, a dump, a lock taken or released, a run's journal line,
+a lock running out and a run's process ending all show within a look, with
+no key; `r` reads everything again at once. With nothing changing, the page
+costs a directory listing and a few file looks every 2 seconds.
 
 ### Grammars and pools (ontologies)
 
@@ -2697,8 +2781,8 @@ This is an early release. These are known:
   bundle and are laid down by `scripts/install` (prebuilt or from source;
   an upgrade with `--replace-running` replaces them) at
   `<root>/share/cauldron/scripts/threads/`, every directory and script
-  0755 and yours. Logging an account in from the terminal UI (the threads
-  daemon runs `add-account`), rotation (`claude-accounts rotate`) and the
+  0755 and yours. Logging an account in from the terminal UI (the terminal UI
+  runs `add-account`), rotation (`claude-accounts rotate`) and the
   account board's "make this the machine's login" action (`tui pool`, key
   `s`, which runs `claude-accounts set-live-login`) use that copy, which runs
   the installed `threads`, never `cargo`, against the environment's threads
@@ -2717,11 +2801,17 @@ This is an early release. These are known:
   address (its login hint or the account in its `.claude.json`), and
   refused when it records none: log the slot in again under its current
   name first (issue #35). An address-named account logs in only as that
-  address. A
-  login from the terminal UI waits for the daemon's answer, and a login
-  that stalls says what the script printed last (issue #30). The login
-  still runs as a child of the threads daemon, not in the terminal UI's
-  own session; moving it there is planned and not in 0.1.18. **A login
+  address. From
+  0.1.21 a login from the terminal UI runs in the terminal UI's
+  own session (issue #30): the threads daemon prepares it (the snapshot
+  that lets a wrong-account login be undone), the terminal UI runs
+  `add-account --login <address> --no-browser`, shows the sign-in address
+  and passes the code you paste only to the script, and the daemon then
+  checks with the server which account the slot signs in as, putting the
+  slot back if it is another. One login per account runs at a time, every
+  wait ends inside the daemon's 15-minute hold, and a login reported late
+  is still checked. Upgrade the terminal UI and the daemon together: each
+  refuses the other's older login at once (see CHANGELOG.md). **A login
   from a prebuilt install has still not been confirmed with a real
   account by the project**: the paths are tested against stand-in
   scripts, a stand-in `claude` and a fake keychain only.

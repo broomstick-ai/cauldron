@@ -11,7 +11,7 @@
 //!
 //! | statements | read | what |
 //! |---|---|---|
-//! | 1 | `recent_threads(N)` | `SELECT id, last_user_input_at FROM threads WHERE last_user_input_at IS NOT NULL ORDER BY last_user_input_at DESC LIMIT N` — two columns, never a row |
+//! | 1 | `recent_threads_in(N, FACE_APPS)` | `SELECT id, last_user_input_at FROM threads WHERE last_user_input_at IS NOT NULL AND <app_id in FACE_APPS> ORDER BY last_user_input_at DESC LIMIT N` — two columns, never a row |
 //! | 1 | `list_thread_seen()` | every seen cursor in one scan of a small one-row-per-*interesting*-thread table |
 //! | N | `unread_count(id, seen)` | one index range on `(thread_id, seq)` per ENTRY |
 //!
@@ -22,12 +22,11 @@
 //! and there is no batch form of them that is not a scan of the whole ledger, so
 //! the bound is `2 + N` and the DESIGN LEVER IS N.
 //!
-//! **Which is why N is 32 and not 500.** `RECENT_CAPACITY` is the only term here
-//! that grows. At `MAX_ROWS_PER_SUBSCRIBE`'s 500 a cold subscribe would be 502
-//! statements, and the honest caveat below makes each of those 500 potentially
-//! large. 32 is the window size this daemon already calls a window
-//! (`accounts.moves`, `threads.status`) and is comfortably above the operator's
-//! *"the twenty most recently updated"*.
+//! **Which is why N is 128 and not 500.** `RECENT_CAPACITY` is the only term
+//! here that grows. At `MAX_ROWS_PER_SUBSCRIBE`'s 500 a cold subscribe would be
+//! 502 statements, and the honest caveat below makes each of those 500
+//! potentially large. N was 32; it is 128 so every face thread spoken in fits
+//! (67 on one large store); see `shapes/recent.rs`' module doc for the measured cost.
 //!
 //! **The honest caveat, stated where the number is.** A flat STATEMENT count is
 //! not a flat row count, and one of the `2 + N` is not O(1) in rows:
@@ -118,6 +117,8 @@ fn make_threads(m: &ThreadManager, dir: &std::path::Path, n: usize) -> Vec<Strin
         .map(|_| {
             let mut s = ThreadSettings::new(dir.to_string_lossy().to_string(), "fable".to_string());
             s.injection = threads::settings::Injection::NOTHING;
+            // A face's thread: the index orders only those.
+            s.app_id = Some("aui".to_string());
             let id = m.create_thread(None, s).unwrap();
             let spoke_at = chrono::Utc::now().to_rfc3339();
             m.store.bump_last_seq(&id, 0, Some(&spoke_at)).unwrap();
@@ -179,7 +180,7 @@ fn the_index_hydrate_is_two_statements_plus_one_per_entry() {
 /// and the `accounts` defect had one of each.
 ///
 /// * **Fleet.** 8 threads and then 80. The read is `ORDER BY updated_at DESC
-///   LIMIT 32`, so past the capacity the statement count STOPS MOVING — that is
+///   LIMIT RECENT_CAPACITY`, so past the capacity the statement count STOPS MOVING — that is
 ///   what makes this affordable at 5,417 and at 500,000, and it is the property
 ///   `list_threads(100_000)` did not have.
 /// * **Activity.** The same fleet with a log 100× longer. The statement count

@@ -20,13 +20,334 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 
 ### Not yet scheduled to a release
 
-- **Fix: threads daemon boot with an oversized write-ahead log.** The daemon
-  will fold the log once at boot, before recovery, and its periodic fold will
-  first run at 30 seconds instead of 5 minutes. Through 0.1.20, a large log
-  left from earlier runs can stall startup until the supervisor kills the daemon.
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.20, only an
+  the disable and trigger a fresh usage reading. Through 0.1.21, only an
   explicit enable clears it.
+
+## [0.1.21] — 2026-11-28
+
+The change feed's kept history (issue #7) and a Summary tab (issue #11);
+the account login, moved out of the threads daemon and into the terminal
+interface (issue #30); `soup_put` while the `mcp` service is stopped
+(issue #10, flow 1); the threads daemon on a large store; test suites that
+never reach your keychain; and small gaps (building on Linux, the `--agent`
+label, an interrupted helpers swap).
+
+The threads daemon on a large store: fixes that let one daemon hold a store
+of about 15,000 threads and millions of events, brought to the public line.
+The store's schema does not change: a store this build has opened still opens
+on 0.1.18, 0.1.19 and 0.1.20 (whose daemon is 0.1.18's), and the reverse. The framing and every shape's contract version are
+unchanged too, but two shapes now say more: `threads/non-idle` carries threads
+not yet placed on an account (`account: ""`) and the states `failed` and
+`interrupted`, and `threads/recent-updates` and `threads/recent-visits` keep
+128 items, not 32, of face threads only. A 0.1.18, 0.1.19 or 0.1.20 face reads
+both as before.
+
+### Added
+
+- **The change feed keeps its history explorable (issue #7).** Every
+  `soup_changes` answer now carries `start`, the cursor before the soup's
+  first write: pass it as `since` to read every write the soup has kept, from
+  the first. Every landed write is kept, so the history goes back to the
+  soup's first write (for a soup made by an import or a migration, the
+  import). With `detail: true` (`cauldron soup changes --detail`), each
+  change also names its writer and what it did. The writer is a thread and
+  its dispatch, a ripple's run and step, or the machinery's operation, in
+  the writer's own words: an agent's label, and for `cauldron soup import`
+  the input file's name.
+  What it did is listed as `deltas`, in order: the records it created, with
+  their field names, the fields it set, the edges it added or removed (a
+  `supersedes` edge is a `link` of that kind) and the records it sealed.
+  At most 50 deltas are listed per change, and `deltas_count` gives the
+  total. Values are never shown: read the record with `soup_get`. A service
+  older than this release refuses `detail` as `usage`, as it refuses any
+  argument it does not know. Nothing about how the soup is stored changed.
+- **`max_chars` bounds the work of a `soup_changes` call, not only its
+  answer.** Changes are built only until the answer is full, and a call
+  opens each store once. On a 100,000-write history, a 20,000-character
+  call over its start took 282 s before this (in a test on a loaded
+  machine) and takes under a second now.
+- **A Summary tab in the terminal interface (issue #11).** It is the last
+  tab on the environment bar, on the tenth function key. For each cauldron
+  of the environment it shows where things stand, read-only:
+  - what waits on you: records a ripple wrote that nobody has reviewed, by
+    dump, and the open questions, by id and handle;
+  - the dumps, by state;
+  - the ripple runs that may be live, and the region locks held;
+  - the soup, by type and state, a user grammar's pool included;
+  - the last writes and dumps, with who wrote each.
+
+  Everything on it comes from the cauldron's own soup and stores: nothing
+  is generated. It is a poll every 2 seconds, not a subscription (none
+  exists for the soup yet): a look reads nothing unless a write, a dump, a
+  lock or a ripple run moved, and then only what moved, so a write, a lock
+  taken or run out and a run starting or ending all show with no key. `r`
+  reads it again at once.
+- **`soup_put` lands while the `mcp` service is stopped** (#10: an offload
+  "must work whether the Cauldron is running or not"). With no service to
+  relay to, the stdio bridge writes the batch itself, the way `cauldron
+  soup import` writes offline: all or nothing, with the soup's writer lock
+  held, the soup at rest and a region a ripple holds refused. It checks the
+  same grant the service checks (a cauldron not granted `write` is
+  `not_granted`), cites the session and the call's `cite` (a user
+  grammar's record as the service does, by its pinned grammar), and writes
+  the call to the environment's audit log. The answer is the service's own plus
+  `offline: {landed_by, why}` and the `cursor` after the write. A batch that
+  landed this way is the same batch to the service later
+  (`batch_already_landed`), from any session. `partial: true` still needs
+  the service and is refused `service_down`, saying so. Every other tool is
+  refused `service_down` while the service is stopped, as before. Through
+  0.1.20, every call was refused while the service was stopped, and a
+  session had to fall back to the CLI.
+
+### Changed
+
+- **README: the supported development platforms.** macOS is the one
+  supported platform for developing cauldron. On Linux the workspace and its
+  tests compile, and the README names what needs macOS.
+- **The terminal interface runs the account login itself** (issue #30: "The
+  login should be exposed in the UI. It should not run an interactive CLI
+  in a headless daemon thread."). `+ add account` and an account's `log in`
+  no longer ask the threads daemon to run `add-account` and `claude auth
+  login` on pipes from a process with no terminal. Instead:
+  1. the interface asks the daemon to get ready (`accounts/login/prepare`):
+     the daemon takes the snapshot of the account's slot that lets a
+     wrong-account login be undone (bounded at 20 s), and names the command
+     to run;
+  2. the interface runs that command, `add-account --login <address>
+     --no-browser`, in your own session: with the PATH, login session and
+     screen of the terminal you started it from, so a macOS keychain dialog
+     appears where you can answer it. The modal shows the step, the command
+     and the script's own last lines as they come;
+  3. it shows the sign-in address; you paste the code, and the interface
+     writes it to the script. The code goes only to the script, never to
+     the daemon;
+  4. when the script ends, the daemon checks with the server which account
+     the slot now signs in as (`accounts/login/{session_id}/settle`). If it
+     is not the account being logged in, the login is refused and the slot
+     is put back as it was, with the other account's grant parked. A login
+     that passes reloads the pool and re-checks the account's flags, as before.
+
+  Every step says what it is waiting for and for how long (the snapshot
+  45 s, the sign-in address 60 s, the code 11 minutes, the exchange 180 s,
+  the check 120 s). Every wait ends inside the daemon's 15-minute hold on the
+  login, which the interface takes from the daemon. Esc cancels at every
+  step before the check: the script and everything it started are stopped,
+  and the daemon puts back whatever this login had landed, never what
+  another login verified (a new account's slot is removed). All text in the modal can be selected and copied (#34); a long
+  sign-in address copies as one line, without the modal's line breaks. A
+  paste longer than any sign-in code is not taken, and the interface never
+  waits on the script. The interface runs only an `add-account` this user
+  owns, in directories nobody else can write, removes
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `CLAUDE_CONFIG_DIR`
+  from its environment, and of the variables the daemon names applies only
+  `THREADS_HOME`, `CLAUDE_ACCOUNTS_HOME` and a trusted `CAULDRON_THREADS_BIN`.
+- **A login is never left unchecked.**
+  - One login per account at a time: a second interface's login for an
+    account another interface is logging in is refused, saying so and when
+    the first one ends by itself.
+  - The daemon writes each login it holds to its data directory, so after a
+    restart it still checks a login it prepared, and still removes its
+    parked copy of the previous grant.
+  - A login reported after its hold has ended is still checked in full, for
+    15 more minutes, and says it was late. After that, what landed is still
+    asked of the server: the right account passes; another account's is
+    retired from the slot and the account is marked not to be used; one the
+    server cannot read is left and marked (below).
+  - An account whose wrong-account login could not be fully put back is
+    marked not to be used until it is signed in again.
+  - When the server cannot say which account a login signed in as, nothing
+    is put back or removed (it may be a good login): the credential is left
+    in place, the previous one is kept aside, and the account is marked not
+    to be used until it is signed in again.
+- **A verified login is never undone.** A login is settled exactly once.
+  A record of it that comes back later (after a crash at the wrong moment,
+  or a threads home restored from a backup) is dropped when the daemon
+  knows the login ended; when it does not, the login is held again and ends
+  like any other, keeping a verified credential. A login that ends
+  with nobody's word on it — its own time running out, or a new login for
+  the account started after it — keeps a credential that is the right
+  account, and puts back only another account's. Only your own Esc (or
+  starting the same login again in the same interface) puts back what that
+  login had landed; a session id named by another program can end a login
+  early, and what it had landed but not yet verified is then put back (a
+  verified login is never undone). Every way a login can end marks the account when it
+  leaves the slot holding something nobody verified. Only one threads daemon serves a
+  home's logins: it holds an exclusive lock on the home's login records,
+  and a second daemon on the same home refuses new logins and settles,
+  naming the daemon that serves them. A login's
+  time is measured on the monotonic clock with the wall clock as a ceiling,
+  so setting the clock back cannot keep an account blocked. Two interfaces
+  starting a login for the same account at the same moment get one login
+  and one refusal, never two; cancelling a login (or its own time running
+  out) never undoes a login another interface verified, also after that
+  login's token is refreshed. A daemon checks that it still holds the home's
+  lock before each step that records, judges or ends a login, after any wait
+  for another login of the account and after its keychain read; so if the
+  lock file is replaced or removed and another daemon locks the new one, the
+  first refuses from its next step, without recording or handing out a
+  login, and leaves its logins to the new owner. These guarantees assume
+  the files under the threads home are written only by cauldron.
+- **`accounts/login/begin` and `accounts/login/{session_id}/complete` are
+  retired.** They stay routed and answer at once with `gone`, saying that the
+  interface is older than the daemon and what to do. The wire format is
+  unchanged; the two new methods are additions.
+- `tui --cauldron --dump --keys` takes three more steps: `wait:MS` (let the
+  interface run for MS milliseconds), `snap` (print the frame at that point)
+  and `paste:TEXT`.
+
+### Fixed
+
+- **The test suites never reach your keychain.** One resolver now picks
+  the `security` and the `claude` that every process runs. In production
+  nothing changes. Under any test run, `security` is the test's fake or
+  `/usr/bin/false`, and a real Claude Code CLI is refused. That covers the
+  test binaries, every daemon and CLI they start, and the account helper
+  scripts those start. Tests that need the real CLI, such as
+  `claude_help_flags`, say NOT RUN instead. `CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1`
+  is the only way to opt in. A census test fails if a new call site appears.
+  Through 0.1.20, `claude_help_flags` ran the installed `claude`, which
+  reads the login keychain through the `security` it finds on PATH. A
+  test-spawned daemon with no fake configured could also spawn the real
+  `claude`.
+- **The workspace did not compile for Linux**, so an outside contributor on
+  Linux could not build the terminal interface's tests (they depend on the
+  threads daemon's crate). The daemon called `chflags`, which only BSD
+  systems have, and its non-macOS code named a module that does not exist.
+  Off macOS, file flags are skipped (Linux has none), and the report of
+  the running image's signature says it is readable only on macOS. The two tests that set
+  file flags run on macOS only. `cargo check --workspace --tests` passes for
+  `x86_64-unknown-linux-gnu`.
+- **`--agent` could claim any name.** `cauldron soup import | claim | link |
+  unlink | cite --agent <label>` stores a label the caller gives itself, and
+  nothing checks it, so `--agent ripple` was accepted and the change feed
+  showed `by: "ripple"`. A name cauldron's own provenance uses (`ripple`,
+  `ripples`, `owner`, `mcp`, `cli`, `tty`, `core_mechanical`, `external`),
+  alone or as the first part of a label (`ripple:run-7`, `mcp.cli`), is now
+  refused before anything is written. The label is compared as it reads:
+  after Unicode compatibility normalisation, with invisible and control
+  characters dropped and look-alike letters (Cyrillic, Greek, Armenian,
+  fullwidth, small capitals, `0` and `1`) folded, so `rіpple` with a
+  Cyrillic `і`, or `owner` behind a zero-width space, is refused too. Only
+  an imitation is refused: the folded word must also hold a Latin letter,
+  or the label an invisible character. A word wholly in another script is
+  allowed even when its letters fold to a reserved name (the Russian `мир`
+  folds to `mcp`), and is marked like any label. A
+  call through the MCP door whose `_ctx.client` takes such a name is
+  refused (`bad_ctx`) before it writes, since the client becomes its
+  `mcp:<client>` label (`cli`, a forwarded command-line write, is
+  allowed). `cauldron soup changes` and
+  `soup_changes` add `by_declared_by_caller: true` beside `by` for a label a
+  command-line write gave itself. That includes writes made by earlier
+  releases: they are recognised from what is already stored, and nothing
+  stored changes. Real ripple provenance (`meta.ripple`) was never taken from
+  the label. The terminal interface shows no writer label.
+- **An install killed while replacing the account helpers left none, with
+  no exact way back.** The installer swaps
+  `share/cauldron/scripts/threads/` with two renames. It now first renames
+  its finished copy to `.threads.ready.<pid>`, so a ready copy is always
+  complete. If a kill lands between the two renames, the threads daemon's
+  refusal (and its `/health` `helpers` entry) gives the one command that
+  finishes the swap: `mv '<…>/.threads.ready.<pid>' '<…>/threads'`.
+  Re-running the install also fixes it. `threads/` stays a real directory,
+  so older daemons and installers read it as before.
+- **One terminal-interface test reached a keychain without the opt-in.**
+  `route.rs` `g5` creates a throwaway keychain file through the Security
+  framework. Like every other test that reaches a keychain, it now runs only
+  with `CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1`.
+- **A change cursor from before a restore is refused, never read on.**
+  Since 0.1.6, a soup restored from a backup copy reused its counters for
+  other writes, and a cursor stored before the restore was accepted again
+  once the new history passed it: its holder silently skipped the writes in
+  between. A cursor now ends with a short mark of the writes it names. One
+  of another history is refused as `cursor_unknown`, so its holder reads the
+  soup again. A cursor from an earlier release (four parts) is read without
+  the check, and an earlier service refuses a cursor of this release as
+  `cursor_unknown`.
+- **Threads daemon boot with an oversized write-ahead log.** The daemon
+  folds the log once at boot, after the store opens and before recovery or
+  anything else reads it. A fold that cannot complete is logged and the boot
+  carries on. Through 0.1.20, a large log left by a killed daemon could stall
+  startup until the supervisor killed the daemon again.
+- **The write-ahead log grew without bound under load.** The log keeper now
+  runs a PASSIVE checkpoint every 30 seconds, which never waits, and
+  truncates the file only behind a drain of the read pool bounded at 2
+  seconds, retrying after a minute when it could not. Writers yield to it,
+  bounded, and the writer carries a 16 MiB `journal_size_limit`. Through
+  0.1.20 its truncate, every 5 minutes with readers still active, could hold
+  the write lock for 5 seconds and reclaim nothing. Its first fold now comes
+  at 30 seconds, not 5 minutes.
+- **A busy shape dropped inputs and re-sent everything.** A shape's input
+  queue that filled dropped its newest input; outside a 5-second floor that
+  re-sent the whole shape to every subscriber (a flicker of every list),
+  inside it the loss was never repaired. Inputs are now coalesced, discarded
+  when irrelevant, or repaired per key, and a whole re-send that is needed
+  inside the floor is deferred to its end, never skipped. A subscriber that
+  has stopped reading (a suspended face, a sleeping laptop) is not sent row
+  after row it cannot take: once a key's oldest unread row has waited 5
+  seconds, its rows are held as owed and sent once, at their latest state,
+  when it reads again, so the memory it costs the daemon stays flat.
+- **Threads missing from `threads/non-idle`.** A busy thread not (yet)
+  placed on an account, and an idle thread whose last run failed or was
+  interrupted, are now on the non-idle roster (states `failed` and
+  `interrupted`), and the first subscriber's roster is whole.
+- **The Recent band showed few of your own threads.** The daemon's recents
+  window held the 32 threads spoken in last across every app, so agent and
+  pipeline threads pushed out the ones you started; the terminal interface
+  keeps only its own. The window now orders only threads a face started
+  (`aui`, `tui`, `harness-tui`) and holds 128. The list can be replaced with
+  `face_apps = [...]` in the threads `config.toml`.
+- **Changing a thread's model in the terminal interface did nothing without
+  the audio interface.** The model act is now the threads daemon's
+  (`threads/{id}/update`); the audio interface is told too when it is
+  running. The notice line says what the daemon answered.
+- **`o` (options) and `p` (pin) did nothing on a thread with no project
+  index entry**, which is every thread started through the daemon. The sheet
+  now opens from the daemon's own row, so the model, rename, interrupt and
+  copy rows work on it. **Pinning, moving a pin and closing a thread still
+  need the audio interface**: on an install without one running (every
+  public install today) `p` opens the sheet and its pin row says "pinning
+  needs the audio interface", and nothing is pinned. Pins kept by the threads
+  daemon itself are planned, not in this release.
+- **The microphone looked in the audio interface's directories first.** The
+  whisper model is found through `TUI_MIC_MODEL`, then
+  `~/.cauldron/models/whisper`, then `~/code/whisper.cpp/models`, and only
+  last `~/.aui/models`; a home with no `~/.aui` is simply not capturing.
+
+### Upgrading
+
+- **Upgrade the interface and the daemon together** (the installer with
+  `--replace-running` does both). An older interface against this daemon is
+  refused at once: `the threads daemon refused the login: gone: this threads
+  daemon no longer runs the account login itself …`. This interface against
+  an older daemon is refused at once too: `this threads daemon is older than
+  this interface …`. Neither waits or hangs. In both cases, `claude-accounts
+  login <address>` in a terminal still works, unchanged.
+
+### Known limitations
+
+- With six tabs, every tab on the environment bar is whole from 58 columns
+  (it was 50), and the environment's name is whole from 57 columns plus its
+  length (60 for `dev`, 64 for a seven-letter name). Narrower than 58, the
+  Summary tab is cut, and at 50 columns it is not drawn at all; F10 still
+  opens it.
+- Streaming (a soup subscription) is still not built: `soup_changes` with
+  `wait_secs` is still one call per answer.
+- **Keychain items left by 0.1.20 and earlier.** A login those releases
+  prepared and never finished could leave a `Claude Code-prelogin.*` copy in
+  the login keychain. This release removes the ones it made itself; older
+  ones are not found (they were never recorded) and can be deleted in
+  Keychain Access.
+- **Not yet tried with a real account.** The new login path was run against
+  stand-ins only: a fake `claude` (address, code, credential written to a
+  scratch directory), a file-backed fake `security`, and a file-backed
+  identity check in place of the server. A real `claude auth login`, the
+  real keychain, a real macOS keychain dialog and the real identity read
+  have not been exercised. Issue #30 stays open until a real login from the
+  interface is confirmed.
+- The legacy Python board under `services/threads/scripts/threads-app` (not
+  in the release bundle) still asks for `accounts/login/begin`, and is now
+  told `gone`.
 
 ## [0.1.20] — 2026-11-28
 
@@ -2823,7 +3144,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.20...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.21...HEAD
+[0.1.21]: https://github.com/broomstick-ai/cauldron/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/broomstick-ai/cauldron/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/broomstick-ai/cauldron/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/broomstick-ai/cauldron/compare/v0.1.17...v0.1.18

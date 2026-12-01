@@ -1341,7 +1341,7 @@ fn the_top_bar_is_cauldron_its_name_then_the_tabs_and_names_no_workspace() {
     // 8e4fca10 msg 457: the product name is gone, the environment leads.
     assert_eq!(&words[..3], &["prod", "▾", "Cauldron"], "{top}");
     assert_eq!(top.matches("Cauldron").count(), 1, "only the tab says Cauldron: {top}");
-    assert!(top.ends_with("Cauldron | Threads | Status | Permissions | Settings"), "{top}");
+    assert!(top.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{top}");
     for gone in ["Cluster ·", "Energy", "Ripples", "Mesh", "Settings ›", "Soup", "System", "Services", "Contents", "Config"] {
         assert!(!top.contains(gone), "{gone}: {top}");
     }
@@ -1500,8 +1500,11 @@ fn shift_tab_steps_cauldron_tabs_f_keys_jump_and_cmd_is_unbound() {
     assert_eq!(a.ctab, CTab::Permissions);
     a.handle(key(KeyCode::F(9)));
     assert_eq!(a.ctab, CTab::Accounts);
-    a.handle(key(KeyCode::F(10))); // no tenth tab: nothing
-    assert_eq!(a.ctab, CTab::Accounts);
+    // Issue #11: F10 is Summary, the tenth tab.
+    a.handle(key(KeyCode::F(10)));
+    assert_eq!(a.ctab, CTab::Summary);
+    a.handle(key(KeyCode::F(11))); // no eleventh tab: nothing
+    assert_eq!(a.ctab, CTab::Summary);
     a.handle(key(KeyCode::F(1)));
     assert_eq!(a.ctab, CTab::Cauldron);
     // Shift-Tab: legacy CSI Z, the kitty form (BackTab + SHIFT), and Tab +
@@ -1517,7 +1520,9 @@ fn shift_tab_steps_cauldron_tabs_f_keys_jump_and_cmd_is_unbound() {
     }
     assert_eq!(a.ctab, CTab::Accounts);
     a.handle(key(KeyCode::BackTab));
-    assert_eq!(a.ctab, CTab::Cauldron, "wraps through nine");
+    assert_eq!(a.ctab, CTab::Summary, "issue #11: Summary is the tenth");
+    a.handle(key(KeyCode::BackTab));
+    assert_eq!(a.ctab, CTab::Cauldron, "wraps through ten");
     // From inside the bucket too, and nothing is typed.
     a.handle(key(KeyCode::Char('a')));
     a.handle(key(KeyCode::BackTab));

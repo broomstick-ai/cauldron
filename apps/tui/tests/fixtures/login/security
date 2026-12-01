@@ -1,0 +1,32 @@
+#!/bin/bash
+# A FAKE `security` for the account-login tests (#30): the keychain is the
+# directory $FAKE_KEYCHAIN_DIR, one file per item named by its service. Only
+# what `add-account` asks is answered: `find-generic-password [-a A] -s S
+# [-w]`. Anything else is refused (exit 1), so a script that reaches for
+# another operation fails loudly instead of touching anything.
+# FAKE_SECURITY_BLOCK=<seconds> makes every call wait first: a keychain
+# access dialog nobody answered.
+set -u
+[ -n "${FAKE_LOG:-}" ] && printf 'security %s\n' "$*" >> "$FAKE_LOG"
+[ -n "${FAKE_SECURITY_BLOCK:-}" ] && sleep "$FAKE_SECURITY_BLOCK"
+KC="${FAKE_KEYCHAIN_DIR:-}"
+[ -n "$KC" ] && [ -d "$KC" ] || { echo "fake security: FAKE_KEYCHAIN_DIR is not a directory" >&2; exit 90; }
+[ "${1:-}" = find-generic-password ] || { echo "fake security: refused: ${1:-}" >&2; exit 1; }
+shift
+SVC=""; W=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) SVC="$2"; shift 2 ;;
+    -a) shift 2 ;;
+    -w) W=1; shift ;;
+    *) shift ;;
+  esac
+done
+f="$KC/$SVC"
+[ -n "$SVC" ] && [ -f "$f" ] || { echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }
+if [ "$W" = 1 ]; then
+  cat "$f"; echo
+else
+  printf 'keychain: "/fake/login.keychain-db"\nclass: "genp"\nattributes:\n    "mdat"<timedate>=0x32303236313132343030303030305A00  "20261124000000Z\\000"\n    "svce"<blob>="%s"\n' "$SVC"
+fi
+exit 0

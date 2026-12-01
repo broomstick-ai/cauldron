@@ -73,6 +73,20 @@ const NOT_ENDPOINT: &[(&str, &str)] = &[
     ("AUI_THREADS", "the AUI's prefix, named in a doc table"),
     ("TUI_THREADS_URL", "RETIRED: nothing reads it (asserted below); a script setting it isolates nothing"),
     ("TUI_THREADS_SECRET", "a credential, not an address"),
+    // #30: the login child the face runs (`cauldron::login_child`). These are
+    // REMOVED from the child's environment, never read to point anything.
+    ("CLAUDE_CODE_OAUTH_TOKEN", "removed from the login child's environment (add-account refuses it); never read"),
+    ("ANTHROPIC_API_KEY", "removed from the login child's environment; never read"),
+    ("BASH_ENV", "removed from the login child's environment (a shell would source it); never read"),
+    ("PROMPT_COMMAND", "removed from the login child's environment; never read"),
+    ("NODE_OPTIONS", "removed from the login child's environment; never read"),
+    ("NODE_PATH", "removed from the login child's environment; never read"),
+    ("THREADS_HOME", "named only in a unit test's sample `prepare` reply; the face never reads it"),
+    ("CAULDRON_THREADS_BIN", "one of the three variables the face lets the daemon name for the login child (trust-checked); the face never reads it for itself"),
+    // #30: how long the face's login waits (seconds); a bound, not an address.
+    ("TUI_LOGIN_URL_SECS", "the login's wait for the sign-in address, in seconds; points at nothing"),
+    ("TUI_LOGIN_EXCHANGE_SECS", "the login's wait for the code exchange, in seconds; points at nothing"),
+    ("TUI_LOGIN_CODE_SECS", "the login's wait for a pasted code, in seconds; points at nothing"),
     ("THREADS_SECRET", "a credential, not an address"),
     // REL-1.S1c re-justified (REL-1.S1b-I F-A): it names WHICH environment
     // under the root — `data/<name>/` — so once CAULDRON_HOME (ENDPOINT) is a
@@ -84,6 +98,7 @@ const NOT_ENDPOINT: &[(&str, &str)] = &[
     // scratch root), so it lives there only. V1.2's CAULDRON_ENV_SOURCE stays.
     ("CAULDRON_ENV_SOURCE", "V1.2: whether CAULDRON_ENV was defaulted by the router; picks which existing cauldron opens under the (isolated) CAULDRON_HOME root, never an address"),
     ("CAULDRON_ISOLATED", "the test-only isolation MARKER (REL-6a2, cauldron::live::ISOLATED_ENV): not an address, but required =1 on every launch (LAUNCH_ALSO)"),
+    ("CAULDRON_TEST_ALLOW_REAL_KEYCHAIN", "the keychain opt-in, read only by route.rs's own unit tests (cfg(test)): unset, the throwaway-keychain test skips; the face never reads it, and it points at nothing live"),
     ("CAULDRON_TEST_NOW", "UPTIME-DST (JOBS-DST's pattern): supervise::now's pinned unix seconds, read ONLY in an isolated process; a time, never an address"),
     ("CARGO_PKG_VERSION", "compile time"),
     ("CARGO_MANIFEST_DIR", "compile time"),

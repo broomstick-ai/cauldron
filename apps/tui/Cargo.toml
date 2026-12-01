@@ -148,6 +148,14 @@ env = { path = "../../libs/env" }
 # `env create` does (`soup::demo::seed_env`). The soup crate's own tests
 # dev-depend on this crate; a dev-dependency cycle is allowed.
 soup = { package = "soup-seed", path = "../../libs/soup" }
+# The Summary tab (`src/cauldron/summary.rs`, issue #11): where each cauldron
+# of the environment stands, read with the soup's own read library (the calls
+# `cauldron soup nodes`, `cauldron ripples review` and `soup_changes` answer
+# with). Read-only: nothing in this face calls its import or any writer.
+soup-door = { path = "../../libs/soup-door" }
+# The soup's file and pool names (`spine_db::SPINE_FILE`, `pool::Pool`):
+# already in the tree through `soup-door`.
+spine = { path = "../../libs/spine" }
 # ── THE SUBSCRIPTION-SHAPE CHASSIS, VENDORED (and the SAME copy the AUI links) ──
 #
 # `libs/shapewire` is a copy of `substrate-interface-layer:lib/shapewire`, taken

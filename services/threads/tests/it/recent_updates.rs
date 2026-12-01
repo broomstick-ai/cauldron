@@ -18,6 +18,9 @@
 //! | the live order and the hydrate order AGREE across a re-init | `the_hydrate_order_and_the_live_order_agree_across_a_reinit` |
 //! | a thread he has never spoken in is in NEITHER half | `a_thread_he_has_never_spoken_in_holds_no_place_in_the_index` |
 //! | a bulk event that changes nothing costs no frame | `a_bulk_event_that_changes_nothing_costs_no_frame` |
+//! | only a FACE's threads: a hot other app evicts nothing (live) | `a_hot_app_that_is_not_a_face_does_not_evict_face_threads` |
+//! | ... and across a restart: hydrate filter + face seed | `after_a_restart_the_hydrate_orders_only_face_threads_and_seeds_the_live_filter` |
+//! | a face seed that cannot be read is `not_hydrated`, never complete | `a_face_seed_that_cannot_be_read_leaves_the_cell_not_hydrated` |
 //!
 //! **The bottom four are one directive**, quoted verbatim: *"the recents need to
 //! be ordered on last user input, not on when they were created or any other
@@ -124,11 +127,27 @@ fn a_thread(m: &ThreadManager, tmp: &std::path::Path) -> String {
     id
 }
 
-/// A thread that EXISTS and that he has never spoken in.
+/// A thread that EXISTS and that nobody has spoken in — started from a face
+/// (`app_id: "aui"`), because only a face's threads hold a place in this index.
 fn a_bare_thread(m: &ThreadManager, tmp: &std::path::Path) -> String {
+    a_bare_thread_of(m, tmp, Some("aui"))
+}
+
+/// A thread created by `app` (`None`: no app claimed it, the way a script or
+/// an agent calling the daemon directly looks).
+fn a_bare_thread_of(m: &ThreadManager, tmp: &std::path::Path, app: Option<&str>) -> String {
     let mut s = ThreadSettings::new(tmp.to_string_lossy().to_string(), "fable".to_string());
     s.injection = threads::settings::Injection::NOTHING;
+    s.app_id = app.map(str::to_string);
     m.create_thread(None, s).unwrap()
+}
+
+/// [`a_thread`] for a thread `app` created.
+fn a_thread_of(m: &ThreadManager, tmp: &std::path::Path, app: Option<&str>) -> String {
+    let id = a_bare_thread_of(m, tmp, app);
+    let spoke_at = chrono::Utc::now().to_rfc3339();
+    m.store.bump_last_seq(&id, 0, Some(&spoke_at)).unwrap();
+    id
 }
 
 /// **A `user_message` ON THE WIRE** — the one event that moves this order.
@@ -353,7 +372,7 @@ async fn activity_reorders_the_index_and_does_not_append_to_it() {
 ///
 /// Forced red:
 /// ```text
-/// the index holds its declared capacity and no more: 36
+/// the index holds its declared capacity and no more: 132
 /// ```
 #[tokio::test]
 async fn the_order_is_bounded_by_the_capacity_the_shape_declares() {
@@ -384,13 +403,29 @@ async fn the_order_is_bounded_by_the_capacity_the_shape_declares() {
     }
     settle().await;
 
-    let held = ids_in(&latest(&drain(&mut f)));
+    let last = latest(&drain(&mut f));
+    let held = ids_in(&last);
     assert_eq!(
         held.len(),
         RECENT_CAPACITY,
         "the index holds its declared capacity and no more: {}",
         held.len()
     );
+
+    // **A FULL WINDOW STAYS FAR UNDER THE 128 KB PER-CELL WARNING** (the
+    // shapewire producer rule). Measured on the order as exported, then
+    // padded for the worst case: `unread` and `seen_seq` at 20 digits each
+    // (u64::MAX) where this fixture's are one or two.
+    let bytes = serde_json::to_vec(&order_in(&last).expect("the order"))
+        .expect("the order serializes")
+        .len();
+    let worst = bytes + RECENT_CAPACITY * 2 * 20;
+    assert!(
+        worst < 128 * 1024,
+        "a full {RECENT_CAPACITY}-entry order must stay under the 128 KB cell \
+         warning: {bytes} bytes as exported, {worst} at worst"
+    );
+    eprintln!("recent-updates full order: {bytes} bytes as exported, {worst} worst case");
     assert_eq!(
         held[0], ids[ids.len() - 1],
         "and the newest touch is at the front: {:?}",
@@ -429,7 +464,7 @@ async fn the_order_is_bounded_by_the_capacity_the_shape_declares() {
 /// already holds.
 ///
 /// A frame that says nothing is not harmless on this shape: it is the whole
-/// 32-entry order re-sent, and the fold sees every one of a 2.46 M-row ledger's
+/// order re-sent, and the fold sees every one of a 2.46 M-row ledger's
 /// events.
 ///
 /// **THE MUTATION.** In `shapes/recent.rs`'s `Push::Event` arm, move the
@@ -1531,7 +1566,7 @@ async fn a_thread_he_has_never_spoken_in_holds_no_place_in_the_index() {
 /// the index, which was wrong but at least changed something. Now they change
 /// NOTHING: the order is last user input, and a non-addressable event moves no
 /// `unread` either. So the fold must decide that BEFORE `Map::key`, which dirties
-/// on reach — otherwise every one of them sends a consumer the whole 32-entry order
+/// on reach — otherwise every one of them sends a consumer the whole order
 /// with not one field different from the copy it already holds.
 ///
 /// This is `an_event_the_stamp_rule_refuses_costs_no_frame`'s rule, arriving at a
@@ -1553,7 +1588,7 @@ async fn a_thread_he_has_never_spoken_in_holds_no_place_in_the_index() {
 /// ```text
 /// assertion `left == right` failed: a non-addressable, non-user event changes
 /// nothing, so it must cost NO frame — `Map::key` dirties on reach, and a frame
-/// here is the whole 32-entry order re-sent: 1
+/// here is the whole order re-sent: 1
 ///   left: 1
 ///   right: 0
 /// ```
@@ -1581,7 +1616,7 @@ async fn a_bulk_event_that_changes_nothing_costs_no_frame() {
         quiet, 0,
         "a non-addressable, non-user event changes nothing, so it must cost NO \
          frame — `Map::key` dirties on reach, and a frame here is the whole \
-         32-entry order re-sent: {quiet}"
+         order re-sent: {quiet}"
     );
 
     // ── AND AN ADDRESSABLE ONE STILL DOES ───────────────────────────────────
@@ -1611,3 +1646,265 @@ async fn a_bulk_event_that_changes_nothing_costs_no_frame() {
 // R9.F2: fixture scripts are exec'd once, untimed, before any test times them.
 #[path = "support/first_exec.rs"]
 mod first_exec;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Only a FACE's threads — a hot app that is not a face evicts nothing
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// **The composition that broke it:** a window of 32 taken mostly by a hot
+// non-face app's threads, with a few face threads among them, so a face
+// filtering it could show only a few of its own. These three tests are that
+// composition, through the live fold, through a restart, and
+// through a seed that cannot be read.
+
+/// The `threads` cell's state off an export a fresh connection receives.
+async fn cell_state(hub: &Arc<Hub>, conn: u64) -> Value {
+    let mut g = hub.connect(conn);
+    hub.subscribe(SHAPE, Some(FLEET), conn, None).unwrap();
+    settle().await;
+    let cells = drain(&mut g)
+        .iter()
+        .find_map(|x| x.wire.cells.clone())
+        .expect("an export carries per-cell provenance");
+    cells["threads"].clone()
+}
+
+/// **A HOT APP THAT IS NOT A FACE DOES NOT EVICT A FACE'S THREADS — LIVE.**
+///
+/// Three face threads (two `aui`, one `harness-tui`) are in the window. Then a
+/// `pipeline` fleet of `RECENT_CAPACITY + 8` threads is created and speaks,
+/// and one new `aui` thread is created and speaks after it. The window must be
+/// exactly the four face threads.
+///
+/// **Red on the code before this change** (the fleet takes 31 of the 32 slots). **Mutations,
+/// each forced red:** (1) delete the fold's `!tx.faces.contains(..)` return —
+/// the fleet floods back in; (2) delete the create-time `Fact::ThreadSettings`
+/// emit in `create_thread_acked` — the new `aui` thread is never admitted.
+#[tokio::test]
+async fn a_hot_app_that_is_not_a_face_does_not_evict_face_threads() {
+    let (m, tmp) = start().await;
+    let hub: Arc<Hub> = m.hub.clone();
+
+    let f1 = a_thread_of(&m, tmp.path(), Some("aui"));
+    let f2 = a_thread_of(&m, tmp.path(), Some("harness-tui"));
+    let f3 = a_thread_of(&m, tmp.path(), Some("aui"));
+
+    let mut f = hub.connect(130);
+    hub.subscribe(SHAPE, Some(FLEET), 130, None).unwrap();
+    settle().await;
+    assert_eq!(ids_in(&latest(&drain(&mut f))), vec![f3.clone(), f2.clone(), f1.clone()]);
+
+    // Created AFTER the hydrate, so the live half alone decides.
+    let fleet: Vec<String> = (0..RECENT_CAPACITY + 8)
+        .map(|_| a_bare_thread_of(&m, tmp.path(), Some("pipeline")))
+        .collect();
+    let mine = a_bare_thread_of(&m, tmp.path(), Some("aui"));
+    for (i, id) in fleet.iter().enumerate() {
+        m.hub.emit(he_spoke(id, 1, 1 + i as u64));
+    }
+    m.hub.emit(he_spoke(&mine, 1, 1));
+    settle().await;
+
+    let got = ids_in(&latest(&drain(&mut f)));
+    assert!(
+        !got.iter().any(|i| fleet.contains(i)),
+        "no `pipeline` thread holds a place in the recents: {got:?}"
+    );
+    assert_eq!(
+        got,
+        vec![mine, f3, f2, f1],
+        "every face thread is still there, newest first, and the face thread \
+         created after the hydrate was admitted when it was spoken in"
+    );
+    drop(tmp);
+}
+
+/// One daemon life on an EXISTING data dir — the restart, with nothing carried
+/// in memory from the life before.
+async fn boot_at(tmp: &std::path::Path) -> ThreadManager {
+    let m = build_manager(config(tmp)).unwrap();
+    let hub: Arc<Hub> = m.hub.clone();
+    hub.register(threads::shapes::threads::Threads, m.clone());
+    hub.register(threads::shapes::recent::Recent, m.clone());
+    m
+}
+
+/// **AFTER A RESTART, THE HYDRATE ORDERS ONLY FACE THREADS AND SEEDS THE LIVE
+/// FILTER.** The path the last attempt left untested.
+///
+/// Life 1 writes that shape to disk: one `aui` and one `harness-tui` thread
+/// spoken in, one `aui` thread never spoken in, then a `pipeline` fleet and
+/// some app-less threads spoken in MORE RECENTLY than the face threads. Life 2 boots on the same directory and a cold subscriber asks.
+///
+/// * The cold export is exactly the two spoken face threads. **Mutation, forced
+///   red:** in `Handles<RecentOrder>`, call `recent_threads(limit)` instead of
+///   `recent_threads_in(limit, FACE_APPS)` — the fleet fills the export.
+/// * After the hydrate, a pre-existing fleet thread speaks and does not enter;
+///   the never-spoken `aui` thread speaks and does. **Mutation, forced red:**
+///   make `Handles<RecentFaces>` answer `Complete(vec![])` — the pre-existing
+///   thread is never admitted, because only the SEED knew it.
+#[tokio::test]
+async fn after_a_restart_the_hydrate_orders_only_face_threads_and_seeds_the_live_filter() {
+    let tmp = tempfile::tempdir().unwrap();
+    threads::clock::testing::ticking();
+
+    // ── LIFE 1 ──────────────────────────────────────────────────────────────
+    let (spoken_aui, spoken_tui, quiet_aui, fleet) = {
+        let m = boot_at(tmp.path()).await;
+        let a = a_thread_of(&m, tmp.path(), Some("aui"));
+        let t = a_thread_of(&m, tmp.path(), Some("harness-tui"));
+        let q = a_bare_thread_of(&m, tmp.path(), Some("aui"));
+        let fleet: Vec<String> = (0..RECENT_CAPACITY + 8)
+            .map(|_| a_thread_of(&m, tmp.path(), Some("pipeline")))
+            .collect();
+        for _ in 0..5 {
+            a_thread_of(&m, tmp.path(), None);
+        }
+        drop(m);
+        (a, t, q, fleet)
+    };
+
+    // ── LIFE 2 ──────────────────────────────────────────────────────────────
+    let m = boot_at(tmp.path()).await;
+    let hub: Arc<Hub> = m.hub.clone();
+    let mut f = hub.connect(131);
+    hub.subscribe(SHAPE, Some(FLEET), 131, None).unwrap();
+    settle().await;
+    let cold = ids_in(&latest(&drain(&mut f)));
+    assert_eq!(
+        cold,
+        vec![spoken_tui.clone(), spoken_aui.clone()],
+        "the restart's cold export is the spoken-in face threads and nothing a \
+         hotter, non-face app spoke in"
+    );
+
+    m.hub.emit(he_spoke(&fleet[0], 1, 1));
+    m.hub.emit(he_spoke(&quiet_aui, 1, 1));
+    settle().await;
+    let live = ids_in(&latest(&drain(&mut f)));
+    assert_eq!(
+        live,
+        vec![quiet_aui, spoken_tui, spoken_aui],
+        "a face thread that existed before the hydrate is admitted when it is \
+         spoken in (the seed knew it), and a pre-existing fleet thread is not"
+    );
+    drop(tmp);
+}
+
+/// **A FACE SEED THAT CANNOT BE READ IS A `NotHydrated` CELL, NEVER A
+/// `complete` ONE — AND STAYS ONE.**
+///
+/// The seed reads every `threads` row a face started, spoken in or not; the
+/// order reads only spoken-in rows. A face row with a NULL id (legal for a
+/// SQLite `TEXT PRIMARY KEY`, and unreadable as a `String`) fails the first
+/// read and is invisible to the second. Then one of the face threads speaks, and so
+/// does a face thread created AFTER the failed hydrate — which the create-time
+/// `Fact::ThreadSettings` puts in the face set, so only `faces_seeded` stops it.
+///
+/// **Mutations, each forced red:** (1) make `seed_failed` always `None` — the
+/// cell exports `known`/complete over a fold that cannot know the face threads;
+/// (2) drop `!tx.faces_seeded` from the fold's guard — that thread's
+/// `user_message` turns the unreached cell `known`.
+#[tokio::test]
+async fn a_face_seed_that_cannot_be_read_leaves_the_cell_not_hydrated() {
+    let (m, tmp) = start().await;
+    let hub: Arc<Hub> = m.hub.clone();
+    let mine = a_thread_of(&m, tmp.path(), Some("aui"));
+    m.store
+        .execute_sql(
+            "INSERT INTO threads (id, settings_json, created_at, updated_at) \
+             VALUES (NULL, '{\"app_id\":\"aui\"}', '2026-11-15T00:00:00Z', '2026-11-15T00:00:00Z')",
+        )
+        .unwrap();
+
+    let st = cell_state(&hub, 132).await;
+    assert_eq!(st["state"], "not_hydrated", "a failed seed is not a complete order: {st}");
+    assert!(
+        st["reason"].as_str().unwrap_or("").contains("face-thread seed"),
+        "and it says WHICH read failed: {st}"
+    );
+
+    let newer = a_bare_thread_of(&m, tmp.path(), Some("aui"));
+    m.hub.emit(he_spoke(&mine, 1, 1));
+    m.hub.emit(he_spoke(&newer, 1, 1));
+    settle().await;
+    let st = cell_state(&hub, 133).await;
+    assert_eq!(
+        st["state"], "not_hydrated",
+        "a live touch may not turn an unseeded cell into a known one: {st}"
+    );
+    drop(tmp);
+}
+
+/// **AN APP ADDED BY CONFIG IS ADMITTED, AND ONE THE CONFIG LEAVES OUT IS
+/// NOT** — both at the hydrate and in the live fold. `face_apps = ["aui",
+/// "phone"]` replaces the compiled list, so a `phone` thread is a face's and a
+/// `harness-tui` thread is not.
+///
+/// **Mutations, each forced red:** (1) make `ThreadManager::face_apps` return
+/// the compiled list — the `phone` threads are left out; (2) make the fold use
+/// `is_face_thread` (the compiled list) — the `phone` thread created after the
+/// hydrate is never admitted.
+#[tokio::test]
+async fn an_app_added_by_config_is_admitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    threads::clock::testing::ticking();
+    let mut cfg = config(tmp.path());
+    cfg.face_apps = Some(vec!["aui".to_string(), "phone".to_string()]);
+    let m = build_manager(cfg).unwrap();
+    let hub: Arc<Hub> = m.hub.clone();
+    hub.register(threads::shapes::threads::Threads, m.clone());
+    hub.register(threads::shapes::recent::Recent, m.clone());
+    assert_eq!(m.face_apps(), vec!["aui", "phone"]);
+
+    let p1 = a_thread_of(&m, tmp.path(), Some("phone"));
+    let t1 = a_thread_of(&m, tmp.path(), Some("harness-tui"));
+    let a1 = a_thread_of(&m, tmp.path(), Some("aui"));
+
+    let mut f = hub.connect(134);
+    hub.subscribe(SHAPE, Some(FLEET), 134, None).unwrap();
+    settle().await;
+    assert_eq!(
+        ids_in(&latest(&drain(&mut f))),
+        vec![a1.clone(), p1.clone()],
+        "the hydrate admits the configured apps and only them"
+    );
+
+    let p2 = a_bare_thread_of(&m, tmp.path(), Some("phone"));
+    m.hub.emit(he_spoke(&t1, 1, 1));
+    m.hub.emit(he_spoke(&p2, 1, 1));
+    settle().await;
+    assert_eq!(
+        ids_in(&latest(&drain(&mut f))),
+        vec![p2, a1, p1],
+        "a configured app's thread created after the hydrate is admitted live; \
+         an app the config left out is not"
+    );
+    drop(tmp);
+}
+
+/// **A FULL FIFO MUST NOT DISCARD THE FACT THAT ADMITS A FACE THREAD.**
+///
+/// R9.BP1 classified every input this shape folds; `ThreadSettings` was
+/// `Irrelevant` then. The recents-face-apps fix made the fold grow and shrink
+/// the face set from it, so under overflow it must mark the one key dirty
+/// (repaired), never be discarded as "losing nothing". Found when the two
+/// fixes were merged.
+#[test]
+fn a_full_fifo_repairs_a_settings_fact_rather_than_discarding_it() {
+    use shapewire::hub::Overflow;
+    use threads::event::Fact;
+    use threads::shape::{Input, Shape, Stamped};
+    use threads::shapes::recent::Recent;
+    let fact = Stamped::new(
+        chrono::Utc::now(),
+        Input::Fact(Fact::ThreadSettings {
+            thread_id: "t".into(),
+            settings: serde_json::json!({"app_id": "aui"}),
+        }),
+    );
+    assert!(
+        matches!(<Recent as Shape<Input>>::overflow(&fact), Overflow::Key(_)),
+        "a settings fact moves the face set, so a full FIFO must repair the key"
+    );
+}

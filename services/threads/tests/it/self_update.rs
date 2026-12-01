@@ -211,16 +211,13 @@ fn fake_unsigned_rebuild(path: &Path, tag: &str) {
 /// `cargo build` from forging a deploy, so weakening the check to make the test
 /// self-contained would delete the feature.
 fn sign_for_deploy(path: &Path) -> bool {
-    // Round 2: this reads the login keychain (`security find-identity`), so
-    // it runs only on an explicit opt-in.
-    if std::env::var_os("CAULDRON_TEST_ALLOW_REAL_KEYCHAIN").map_or(true, |v| v != "1") {
-        eprintln!(
-            "NOT RUN: this would read the login keychain (/usr/bin/security find-identity -v -p codesigning) \
-             to find a codesigning identity. Set CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1 to allow it."
-        );
+    // KC2: this reads the login keychain (`security find-identity`), so it
+    // runs only on the explicit opt-in; the program comes from the one
+    // resolver (`threads::keychain_program`), never named here.
+    if !threads::keychain_program::announce_if_not_real("self_update::sign_for_deploy (find-identity -v -p codesigning)") {
         return false;
     }
-    let have_identity = std::process::Command::new("/usr/bin/security")
+    let have_identity = threads::keychain_program::security_command()
         .args(["find-identity", "-v", "-p", "codesigning"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("harness-codesign"))
@@ -759,9 +756,11 @@ async fn a_bad_build_is_replaced_by_the_last_good_copy() {
 /// of the real daemon. Measured while forcing these tests red: two orphaned
 /// tempdirs holding three immutable files, which had to be cleared by hand. A
 /// test about un-removable files must not be the thing that leaves them around.
+#[cfg(target_os = "macos")]
 #[must_use = "the flag is cleared when this guard drops; dropping it immediately               clears the flag immediately"]
 struct Immutable(PathBuf);
 
+#[cfg(target_os = "macos")]
 impl Immutable {
     fn set(p: &Path) -> Self {
         let st = std::process::Command::new("/usr/bin/chflags")
@@ -781,8 +780,10 @@ impl Immutable {
 /// immutable `threads.copying` itself, and that file wedges `TempDir`'s cleanup
 /// exactly as a fixture would. Without this, every red run of these two tests
 /// leaks its tempdir — measured.
+#[cfg(target_os = "macos")]
 struct ClearFlags(PathBuf);
 
+#[cfg(target_os = "macos")]
 impl Drop for ClearFlags {
     fn drop(&mut self) {
         let _ = std::process::Command::new("/usr/bin/chflags")
@@ -793,6 +794,7 @@ impl Drop for ClearFlags {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Immutable {
     fn drop(&mut self) {
         let _ = std::process::Command::new("/usr/bin/chflags")
@@ -802,6 +804,7 @@ impl Drop for Immutable {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_immutable(p: &Path) -> bool {
     // `st_flags` is the macOS extension; the portable `MetadataExt` has no
     // notion of file flags, which is the same gap that let `fs::copy` carry one
@@ -809,6 +812,14 @@ fn is_immutable(p: &Path) -> bool {
     use std::os::macos::fs::MetadataExt;
     // `UF_IMMUTABLE` is 0x2.
     std::fs::metadata(p).map(|m| m.st_flags() & 0x2 != 0).unwrap_or(false)
+}
+
+/// Off macOS a file has no BSD flags, so nothing is ever immutable this way.
+/// The two tests that SET the flag are macOS-only; the flagless control runs
+/// everywhere.
+#[cfg(not(target_os = "macos"))]
+fn is_immutable(_p: &Path) -> bool {
+    false
 }
 
 /// **The defect.** A daemon whose own image is immutable — which every DEPLOYED
@@ -819,6 +830,8 @@ fn is_immutable(p: &Path) -> bool {
 /// returns `EPERM`, so `threads.last-good` keeps whatever it had, and the
 /// `remove_file` on the error path returns `EPERM` too, so a 16 MB immutable
 /// file is left in the data dir for ever.
+// macOS file flags (`chflags uchg`); Linux has none.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_immutable_running_image_is_still_recorded_as_last_good() {
     let _serial = serial();
@@ -871,6 +884,8 @@ async fn an_immutable_running_image_is_still_recorded_as_last_good() {
 /// destination, so it returns `EPERM` before anything else happens and the
 /// warning says only "could not copy", naming neither the temp nor the fact that
 /// last-good has stopped tracking anything.
+// macOS file flags (`chflags uchg`); Linux has none.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_stale_immutable_temp_from_an_earlier_boot_is_cleared() {
     let _serial = serial();

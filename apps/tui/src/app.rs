@@ -51,7 +51,7 @@ use tui_render::{
 
 use crate::acts::{self, Dir, ProjectAct, ThreadAct, ThreadRef};
 use crate::aui::{self, DownCause, Reach};
-use crate::event::{Clears, Ev};
+use crate::event::{Clears, Ev, ModelHalf};
 use crate::index;
 use crate::input::to_key;
 use crate::mirror::{self, Handle};
@@ -540,6 +540,19 @@ pub struct App {
     /// diagnostic) has no other window onto them. One value, so it costs
     /// nothing to keep in production.
     last_wire: Option<acts::Wire>,
+    /// **THE LAST DAEMON WIRE THIS FACE SENT.** `last_wire` is one value, and
+    /// the model act sends TWO wires with the AUI's last, so its daemon half
+    /// had no window at all (TUI-MODEL-TO-DAEMON-I, forced-2). One value, like
+    /// `last_wire`. Deliberately NOT a test-only field: `mirror::spawn_guard`
+    /// treats everything after this file's first test-cfg attribute as test
+    /// code, so one up here would put the live loop under its ban.
+    last_daemon_wire: Option<acts::Wire>,
+    /// **THE MODEL ACT IN FLIGHT** — its two halves' replies, collected so the
+    /// notice line reports both rather than whichever landed last. See
+    /// [`App::on_model_half`].
+    model_act: Option<ModelAct>,
+    /// The `seq` the next model act is tagged with.
+    model_seq: u64,
     /// Which row of the open project's thread list `→` opens.
     list_cursor: usize,
     /// **WHAT WAS UNDER EVERY COORDINATE OF THE LAST FRAME.** Written only by
@@ -805,6 +818,105 @@ enum NameTarget {
     Thread { id: String },
 }
 
+/// **THE THREAD SHEET'S MODEL CYCLE: Sonnet → Opus → Fable → Sonnet, with NO
+/// `None` step** (TUI-MODEL-TO-DAEMON-R2, inspect F-1).
+///
+/// The cycle steps from the model the DAEMON reports, which is always a
+/// concrete model. The shared `Model::cycle_opt` goes Fable → `None`, and
+/// `SetModel(None)` only clears the AUI's override: the daemon has no
+/// "default" it can be patched back to that this face could name, so it stays
+/// on Fable, the label still reads fable, and the next press computes `None`
+/// again — stuck. Every step here therefore names a model both owners are
+/// told. An unrecognised daemon model (`None` in) starts the cycle at Sonnet,
+/// as `cycle_opt` did. The PROJECT sheet keeps `cycle_opt`: it has no daemon
+/// half, and its `None` is a real AUI state ("back to the default").
+fn next_thread_model(current: Option<aui_wire::Model>) -> aui_wire::Model {
+    use aui_wire::Model;
+    match current {
+        None | Some(Model::Fable) => Model::Sonnet,
+        Some(Model::Sonnet) => Model::Opus,
+        Some(Model::Opus) => Model::Fable,
+    }
+}
+
+/// **A MODEL ACT'S TWO HALVES, COLLECTED** (TUI-MODEL-TO-DAEMON-R2). `None`
+/// is a half not yet heard from.
+///
+/// **THE DAEMON HALF IS THE ACT** (A1 Bug 3): turns sent from this face run on
+/// the daemon's model, so the daemon's answer decides "done" and a daemon
+/// refusal is always Critical. The AUI half is a courtesy sent only when the
+/// AUI is reachable; it never gates the act or the "done".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelAct {
+    seq: u64,
+    /// `describe`'s words for the act, e.g. `model opus`.
+    what: String,
+    daemon: Option<Result<(), String>>,
+    aui: AuiHalf,
+}
+
+/// What became of a model act's AUI half.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuiHalf {
+    /// Sent; no reply yet.
+    Owed,
+    /// Not sent, and why (the AUI is down, or cannot address this thread).
+    Skipped(String),
+    /// Sent, and this is its reply.
+    Replied(Result<(), String>),
+}
+
+impl AuiHalf {
+    /// Whether nothing more is coming from this half.
+    fn settled(&self) -> bool {
+        !matches!(self, AuiHalf::Owed)
+    }
+}
+
+/// **WHAT THE NOTICE LINE SAYS ABOUT A MODEL ACT SO FAR** — pure, so every
+/// order of the two replies is asserted without a socket.
+///
+/// The daemon decides: its refusal is Critical whatever the AUI said, with the
+/// daemon's own sentence; its Ok is "— done" whatever the AUI is doing. An AUI
+/// refusal is never hidden either — it rides the line as a Warn, beside a
+/// "done" when the daemon took it. A skipped AUI half (the AUI unreachable)
+/// is a Warn beside "done" too: the AUI still holds its old `model` override and
+/// may re-assert it on its next turn, so the change may not stick.
+fn model_notice(m: &ModelAct) -> (String, Severity) {
+    let d = ModelHalf::Daemon.owner();
+    let a = ModelHalf::Aui.owner();
+    match (&m.daemon, &m.aui) {
+        (Some(Err(why)), aui) => {
+            let tail = match aui {
+                AuiHalf::Replied(Ok(())) => format!(" ({a} took it)"),
+                AuiHalf::Replied(Err(w)) => format!("; {a} refused it: {w}"),
+                _ => String::new(),
+            };
+            (format!("{}: {d} refused it: {why}{tail}", m.what), Severity::Critical)
+        }
+        (Some(Ok(())), AuiHalf::Replied(Err(w))) => {
+            (format!("{} — done; {a} refused it: {w}", m.what), Severity::Warn)
+        }
+        (Some(Ok(())), AuiHalf::Skipped(why)) => (
+            format!(
+                "{} — done ({a} not told: {why}; it may put its old model back on its next turn)",
+                m.what
+            ),
+            Severity::Warn,
+        ),
+        (Some(Ok(())), _) => (format!("{} — done", m.what), Severity::Ok),
+        (None, AuiHalf::Replied(Err(w))) => (
+            format!("{}: {a} refused it: {w}; waiting on {d}", m.what),
+            Severity::Warn,
+        ),
+        (None, AuiHalf::Replied(Ok(()))) => (
+            format!("{} — {a} took it; waiting on {d}", m.what),
+            Severity::Unknown,
+        ),
+        (None, _) => (format!("{} — sent", m.what), Severity::Unknown),
+    }
+}
+
 /// **WHAT A SHEET IS ABOUT.** §5 draws one shape over two subjects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Subject {
@@ -979,6 +1091,9 @@ impl App {
             pending_new_thread: None,
             naming: None,
             last_wire: None,
+            last_daemon_wire: None,
+            model_act: None,
+            model_seq: 0,
             wheel: WheelMeter::default(),
             list_cursor: usize::MAX,
             hits: HitMap::default(),
@@ -1989,14 +2104,7 @@ impl App {
         let Subject::Thread { project, id } = &self.sheet.as_ref()?.subject else {
             return None;
         };
-        let t = self
-            .store
-            .projects()
-            .iter()
-            .find(|p| &p.name == project)?
-            .threads
-            .iter()
-            .find(|t| &t.id == id)?;
+        let t = self.store.sheet_header(project, id)?;
         Some(ThreadRef {
             project: project.clone(),
             id: id.clone(),
@@ -2330,9 +2438,7 @@ impl App {
             // `0060` records that the two can disagree and that the daemon's is
             // "what the last turn ran" while the AUI's is "what the next will".
             // Cycling from the observable one is the honest available input.
-            SheetAct::Model => {
-                ThreadAct::SetModel(aui_wire::Model::cycle_opt(self.daemon_model(&t.id)))
-            }
+            SheetAct::Model => ThreadAct::SetModel(Some(next_thread_model(self.daemon_model(&t.id)))),
             SheetAct::Interrupt => ThreadAct::Interrupt,
             SheetAct::Compact => ThreadAct::Compact { instructions: text },
             SheetAct::Rename => ThreadAct::Rename {
@@ -2579,6 +2685,38 @@ impl App {
         // because the AUI has just rewritten it and the band is now stale. See
         // `Clears::PinMove`.
         let clears = matches!(act, ThreadAct::Move(_)).then_some(Clears::PinMove);
+        // **THE MODEL ACT IS THE DAEMON'S** (A1 Bug 3): turns sent from this
+        // face run on the daemon's model, so the daemon `update` is the act.
+        // The AUI's `SetThreadModel` is sent IN ADDITION, only when the AUI is
+        // reachable and can address the thread, and never gates the act or its
+        // "done". The two replies are COLLECTED under one `seq`
+        // (`on_model_half`), never posted one by one: the notice line is
+        // last-write-wins, and a daemon refusal painted over by the AUI's
+        // success is a refusal the user never sees.
+        if let Some(daemon) = acts::route_daemon_model(&act, &t) {
+            self.model_seq += 1;
+            let seq = self.model_seq;
+            let aui_wire = match (self.aui_reach().words(), acts::route(&act, &t, &order)) {
+                (Some(down), _) => Err(down.to_string()),
+                (None, Err(why)) => Err(why),
+                (None, Ok(w)) => Ok(w),
+            };
+            self.model_act = Some(ModelAct {
+                seq,
+                what: what.clone(),
+                daemon: None,
+                aui: match &aui_wire {
+                    Ok(_) => AuiHalf::Owed,
+                    Err(why) => AuiHalf::Skipped(why.clone()),
+                },
+            });
+            let half = |half| Some(Clears::ModelHalf { seq, half });
+            self.send_wire(daemon, what.clone(), half(ModelHalf::Daemon));
+            if let Ok(w) = aui_wire {
+                self.send_wire(w, what, half(ModelHalf::Aui));
+            }
+            return;
+        }
         let wire = match acts::route(&act, &t, &order) {
             Ok(w) => w,
             // A refusal about the ACT — it cannot be expressed for this thread.
@@ -2783,13 +2921,59 @@ impl App {
         });
     }
 
+    /// **ONE HALF OF A MODEL ACT HAS ANSWERED.** Record it against its act and
+    /// say what the act as a WHOLE has done so far, so that no order of the
+    /// two replies can hide a refusal:
+    ///
+    /// - the daemon refused → Critical, relaying its sentence verbatim, and
+    ///   STAYS that way when the AUI's Ok arrives after it;
+    /// - the daemon took it → "— done", whatever the AUI half is doing (A1
+    ///   Bug 3: the AUI never gates the act); an AUI refusal rides beside it
+    ///   as a Warn rather than being swallowed;
+    /// - the daemon not yet heard → an interim line (a down daemon only
+    ///   answers at its 30 s timeout). See [`model_notice`].
+    ///
+    /// A half of an act a later press has superseded is not collected: its
+    /// Ok says nothing the newer act will not, and its refusal is still
+    /// posted, because a refusal is never news to swallow.
+    fn on_model_half(&mut self, seq: u64, half: ModelHalf, result: Result<(), String>) {
+        let Some(m) = self.model_act.as_mut().filter(|m| m.seq == seq) else {
+            if let Err(why) = result {
+                self.notice(
+                    format!("an earlier model change: {} refused it: {why}", half.owner()),
+                    Severity::Critical,
+                );
+            }
+            return;
+        };
+        match half {
+            ModelHalf::Daemon => m.daemon = Some(result),
+            ModelHalf::Aui => m.aui = AuiHalf::Replied(result),
+        }
+        let (text, severity) = model_notice(m);
+        if m.daemon.is_some() && m.aui.settled() {
+            self.model_act = None;
+        }
+        self.notice(text, severity);
+    }
+
     /// The two spawns the two owners name, and nothing else.
     fn send_wire(&mut self, wire: acts::Wire, what: String, clears: Option<Clears>) {
         self.last_wire = Some(wire.clone());
+        if matches!(wire, acts::Wire::Daemon(_)) {
+            self.last_daemon_wire = Some(wire.clone());
+        }
         let tx = self.tx.clone();
         match wire {
             acts::Wire::Aui(m) => {
                 let Some(h) = self.aui.clone() else {
+                    // A model act's AUI half that cannot leave is that half's
+                    // OUTCOME, collected like a reply — posted bare, the
+                    // daemon half's later "— done" would paint over it.
+                    if let Some(Clears::ModelHalf { seq, half }) = clears {
+                        self.on_model_half(seq, half, Err(DownCause::DoorShut.words().into()));
+                        return;
+                    }
                     self.notice(DownCause::DoorShut.words(), Severity::Warn);
                     return;
                 };
@@ -6125,6 +6309,13 @@ impl App {
                 crate::aui::AuiEvent::Reach(_) => {}
                 crate::aui::AuiEvent::Invalidate { node } => self.on_invalidate(&node),
             },
+            // **A MODEL ACT'S HALF IS NEVER POSTED ALONE.** See
+            // `Clears::ModelHalf` and `App::on_model_half`.
+            Ev::ActDone {
+                result,
+                clears: Some(Clears::ModelHalf { seq, half }),
+                ..
+            } => self.on_model_half(seq, half, result),
             Ev::ActDone {
                 what,
                 result,
@@ -10416,6 +10607,10 @@ mod tests {
     /// notice assertion fails), and by dropping the `avail.reason()` guard so
     /// the act fires anyway (the mode/notice assertions fail and a mutation is
     /// attempted with no link).
+    ///
+    /// **THE ROW IS `pin`, NO LONGER `model`** (A1 Bug 3): the model row is
+    /// the daemon's now and stays live with the AUI down — the inverted half
+    /// is `with_the_aui_down_the_model_row_sends_the_daemon_update_and_reports_it`.
     #[tokio::test]
     async fn activating_an_unreachable_row_says_why_once_and_sends_nothing() {
         let mut app = app();
@@ -10425,26 +10620,28 @@ mod tests {
         open_options(&mut app, sel);
         assert_eq!(app.vs.mode, Mode::Sheet);
 
-        // Row 0 is `model`, which the AUI owns and this App has no client for.
-        let row = app.vs.sheet.as_ref().expect("a sheet").rows[0].clone();
-        assert_eq!(row.act, SheetAct::Model);
+        // `pin` is owned by the AUI, which this App has no client for.
+        let i = store::sheet_row_for(app.vs.sheet.as_ref().expect("a sheet"), SheetAct::Pin)
+            .expect("no pin row");
+        let row = app.vs.sheet.as_ref().expect("a sheet").rows[i].clone();
         let why = row
             .avail
             .reason()
-            .expect("the model row is not muted")
+            .expect("the pin row is not muted")
             .to_string();
-        assert_eq!(why, DownCause::DoorShut.words());
+        assert_eq!(why, "pinning needs the audio interface (its door is not open)");
 
-        app.on_intent(Intent::SheetAct(0));
+        app.on_intent(Intent::SheetAct(i));
         let notice = app.vs.notice.as_ref().expect("nothing was said");
         assert_eq!(
             notice.text, why,
             "the notice and the row say different things about the same refusal"
         );
+        assert!(app.last_wire.is_none(), "a muted row sent {:?}", app.last_wire);
         // The row STAYS SELECTED and the sheet stays up. The menu does not move
         // under him because an owner is down.
         assert_eq!(app.vs.mode, Mode::Sheet);
-        assert_eq!(app.vs.sheet.as_ref().expect("a sheet").cursor, 0);
+        assert_eq!(app.vs.sheet.as_ref().expect("a sheet").cursor, i);
     }
 
     /// **THE FIELD-BEARING ROWS OPEN A FIELD INSTEAD OF FIRING**, and what is
@@ -11673,6 +11870,291 @@ mod tests {
         }
     }
 
+    // ── TUI-MODEL-TO-DAEMON-R2: the model act's two halves ──────────────
+
+    const MODEL_TID: &str = "00000000-0000-4000-8000-000000000710";
+
+    /// A thread with an index header (a UUID, which the AUI half needs), the
+    /// AUI reachable, the daemon connected and reporting `model`, and its
+    /// options sheet up.
+    fn model_sheet(model: &str) -> (App, mpsc::Receiver<crate::aui::Job>) {
+        let mut a = model_sheet_without_aui(model);
+        let (h, out) = crate::aui::test_handle_up();
+        a.set_aui(h);
+        a.project();
+        (a, out)
+    }
+
+    /// The same, with NO AUI client at all — a stopped ui-server.
+    fn model_sheet_without_aui(model: &str) -> App {
+        let mut a = app();
+        a.store.link = LinkState::Connected;
+        a.store.adopt_projects(vec![proj("harness", &[MODEL_TID])]);
+        daemon_reports_model(&mut a, model);
+        a.lay(100, 24);
+        let sel = (0..a.vs.projects.selectable())
+            .find(|&i| a.vs.projects.thread_at(i).is_some_and(|r| r.id == MODEL_TID))
+            .expect("the thread is not on the root");
+        open_options(&mut a, sel);
+        assert_eq!(a.vs.mode, Mode::Sheet);
+        a
+    }
+
+    fn daemon_reports_model(a: &mut App, model: &str) {
+        a.on_transport(TransportEvent::Threads {
+            rows: vec![json!({"thread_id": MODEL_TID, "cwd": "/Users/x/minds/harness", "model": model})],
+            capped: false,
+        });
+        a.project();
+    }
+
+    /// Press the sheet's `model` row, through the row the sheet drew.
+    fn press_model_row(a: &mut App) {
+        let i = a
+            .vs
+            .sheet
+            .as_ref()
+            .and_then(|v| store::sheet_row_for(v, SheetAct::Model))
+            .expect("no model row");
+        a.on_intent(Intent::SheetAct(i));
+    }
+
+    /// The `ActDone` one half of the model act in flight would post.
+    fn model_half_done(a: &App, half: ModelHalf, result: Result<(), String>) -> Ev {
+        let m = a.model_act.as_ref().expect("no model act in flight");
+        Ev::ActDone {
+            what: m.what.clone(),
+            result,
+            clears: Some(Clears::ModelHalf { seq: m.seq, half }),
+        }
+    }
+
+    /// **A DAEMON REFUSAL OF THE MODEL ACT IS SHOWN, WHICHEVER HALF ANSWERS
+    /// FIRST**. Before this, the daemon's `Err` followed by the AUI's `Ok` left the line
+    /// at `"model opus — done"`, severity Ok: the refusal was painted over.
+    /// N = 2 orders, plus the AUI-refuses mirror, plus both-done as the
+    /// positive control (without it a line that is always Critical passes).
+    ///
+    /// FORCED RED by posting each half's `ActDone` through the ordinary
+    /// last-write-wins arm (deleting the `Clears::ModelHalf` arm in `apply`).
+    #[tokio::test]
+    async fn a_model_refusal_is_shown_whichever_half_answers_first() {
+        const WHY: &str = "unknown model alias";
+        let both_orders = [
+            [(ModelHalf::Daemon, Err(WHY.to_string())), (ModelHalf::Aui, Ok(()))],
+            [(ModelHalf::Aui, Ok(())), (ModelHalf::Daemon, Err(WHY.to_string()))],
+        ];
+        for order in both_orders {
+            let (mut a, _out) = model_sheet("sonnet");
+            press_model_row(&mut a);
+            for (half, result) in order.clone() {
+                let ev = model_half_done(&a, half, result);
+                a.apply(ev);
+            }
+            let n = a.vs.notice.as_ref().expect("nothing was said");
+            assert_eq!(
+                n.severity,
+                Severity::Critical,
+                "{order:?}: the daemon's refusal was hidden: {:?}",
+                n.text
+            );
+            assert!(
+                n.text.contains("the threads daemon refused it") && n.text.contains(WHY),
+                "{order:?}: the line does not name the refusing owner and its words: {:?}",
+                n.text
+            );
+        }
+
+        // The mirror: the AUI refuses, the daemon takes it. The act is DONE
+        // (the daemon is the act, A1 Bug 3) and the AUI's refusal still rides
+        // the line as a Warn rather than being swallowed.
+        let (mut a, _out) = model_sheet("sonnet");
+        press_model_row(&mut a);
+        let ev = model_half_done(&a, ModelHalf::Aui, Err("no such thread".into()));
+        a.apply(ev);
+        let ev = model_half_done(&a, ModelHalf::Daemon, Ok(()));
+        a.apply(ev);
+        let n = a.vs.notice.as_ref().expect("nothing was said");
+        assert_eq!(n.severity, Severity::Warn, "the AUI's refusal was hidden: {:?}", n.text);
+        assert!(n.text.contains("done"), "{:?}", n.text);
+        assert!(n.text.contains("the audio interface refused it"), "{:?}", n.text);
+
+        // Positive control: both halves done, and only then, is "— done".
+        let (mut a, _out) = model_sheet("sonnet");
+        press_model_row(&mut a);
+        let ev = model_half_done(&a, ModelHalf::Aui, Ok(()));
+        a.apply(ev);
+        let n = a.vs.notice.as_ref().expect("nothing was said");
+        assert_ne!(n.severity, Severity::Ok, "done before the daemon answered: {:?}", n.text);
+        let ev = model_half_done(&a, ModelHalf::Daemon, Ok(()));
+        a.apply(ev);
+        let n = a.vs.notice.as_ref().expect("nothing was said");
+        assert_eq!((n.text.as_str(), n.severity), ("model opus — done", Severity::Ok));
+        assert!(a.model_act.is_none(), "a finished model act is still held");
+    }
+
+    /// **`model_notice` OVER EVERY PAIR OF OUTCOMES.** Pure; the table the
+    /// test above drives two rows of through `apply`.
+    #[test]
+    fn the_model_notice_never_lets_done_hide_a_refusal() {
+        let ok = || Some(Ok(()));
+        let no = |w: &str| Some(Err(w.to_string()));
+        let aok = || AuiHalf::Replied(Ok(()));
+        let ano = |w: &str| AuiHalf::Replied(Err(w.to_string()));
+        let skip = || AuiHalf::Skipped("down".to_string());
+        let at = |daemon, aui| ModelAct { seq: 1, what: "model fable".into(), daemon, aui };
+        // A DAEMON refusal is Critical and never "done", whatever the AUI did.
+        for aui in [aok(), ano("a"), AuiHalf::Owed, skip()] {
+            let (text, sev) = model_notice(&at(no("d"), aui.clone()));
+            assert_eq!(sev, Severity::Critical, "{aui:?} → {text}");
+            assert!(!text.contains("done") && text.contains("refused it: d"), "{text}");
+        }
+        // The daemon taking it is "done", whatever the AUI is doing (A1 Bug 3).
+        for aui in [aok(), AuiHalf::Owed] {
+            let (text, sev) = model_notice(&at(ok(), aui.clone()));
+            assert_eq!(sev, Severity::Ok, "{aui:?} → {text}");
+            assert!(text.contains("done"), "{text}");
+        }
+        // ...but with the AUI not told it is a Warn: the AUI may re-assert its
+        // old model on its next turn (A2i B2-2).
+        let (text, sev) = model_notice(&at(ok(), skip()));
+        assert_eq!(sev, Severity::Warn, "{text}");
+        assert!(text.contains("done") && text.contains("not told: down") && text.contains("old model back"), "{text}");
+        // An AUI refusal is never swallowed: a Warn, beside "done" if earned.
+        let (text, sev) = model_notice(&at(ok(), ano("a")));
+        assert_eq!(sev, Severity::Warn);
+        assert!(text.contains("done") && text.contains("refused it: a"), "{text}");
+        let (text, sev) = model_notice(&at(None, ano("a")));
+        assert_eq!(sev, Severity::Warn);
+        assert!(!text.contains("done") && text.contains("refused it: a"), "{text}");
+        // Not "done" until the daemon has answered.
+        for aui in [aok(), AuiHalf::Owed, skip()] {
+            let (text, sev) = model_notice(&at(None, aui.clone()));
+            assert_eq!(sev, Severity::Unknown, "{aui:?} → {text}");
+            assert!(!text.contains("done"), "{text}");
+        }
+    }
+
+    /// **WITH THE AUI DOWN, THE MODEL ROW IS LIVE, SENDS THE DAEMON UPDATE,
+    /// AND REPORTS IT** (A1 Bug 3: the model change must not depend on the
+    /// AUI). This App has no 9010 client — a stopped ui-server — and the
+    /// daemon is connected. The row is available, pressing it puts the
+    /// daemon's `Verb::Model` out and NO AUI wire, the daemon's Ok is "done",
+    /// and a daemon refusal is Critical with the daemon's words.
+    ///
+    /// Inverts what `activating_an_unreachable_row_says_why_once_and_sends_nothing`
+    /// pinned for this row before (muted, nothing sent).
+    #[tokio::test]
+    async fn with_the_aui_down_the_model_row_sends_the_daemon_update_and_reports_it() {
+        let mut a = model_sheet_without_aui("sonnet");
+        assert!(a.owners().aui_down.is_some(), "THE WITNESS FAILED: the AUI is up");
+        let i = store::sheet_row_for(a.vs.sheet.as_ref().expect("a sheet"), SheetAct::Model)
+            .expect("no model row");
+        assert!(
+            a.vs.sheet.as_ref().expect("a sheet").rows[i].avail.is_ready(),
+            "the model row is muted with only the AUI down: {:?}",
+            a.vs.sheet.as_ref().expect("a sheet").rows[i].avail
+        );
+        press_model_row(&mut a);
+        let daemon = Some(acts::Wire::Daemon(acts::Verb::Model {
+            thread: MODEL_TID.into(),
+            model: "opus".into(),
+        }));
+        assert_eq!(a.last_daemon_wire, daemon, "the daemon was not told");
+        assert_eq!(a.last_wire, daemon, "something after the daemon half was sent: {:?}", a.last_wire);
+        assert!(
+            matches!(a.model_act.as_ref().map(|m| &m.aui), Some(AuiHalf::Skipped(_))),
+            "the AUI half was not skipped: {:?}",
+            a.model_act
+        );
+        let ev = model_half_done(&a, ModelHalf::Daemon, Ok(()));
+        a.apply(ev);
+        let n = a.vs.notice.as_ref().expect("nothing was said");
+        assert_eq!(n.severity, Severity::Warn, "the AUI was not told, so it may revert it: {:?}", n.text);
+        assert!(n.text.starts_with("model opus — done"), "{:?}", n.text);
+        assert!(a.model_act.is_none(), "a finished model act is still held");
+
+        // And a daemon refusal is shown, with its words.
+        let mut a = model_sheet_without_aui("sonnet");
+        press_model_row(&mut a);
+        let ev = model_half_done(&a, ModelHalf::Daemon, Err("unknown model alias".into()));
+        a.apply(ev);
+        let n = a.vs.notice.as_ref().expect("nothing was said");
+        assert_eq!(n.severity, Severity::Critical, "{:?}", n.text);
+        assert!(
+            n.text.contains("the threads daemon refused it: unknown model alias"),
+            "{:?}",
+            n.text
+        );
+    }
+
+    /// **THE MODEL ROW SENDS THE DAEMON HALF** — the `fire_for` call that
+    /// nothing covered (TUI-MODEL-TO-DAEMON-I, forced-2: disconnecting it left
+    /// the suite green). Pressing the row puts TWO wires out: the daemon's
+    /// `Verb::Model` with the same model, then the AUI's `SetThreadModel`,
+    /// which reaches the AUI's channel.
+    ///
+    /// FORCED RED by deleting the `acts::route_daemon_model` call in
+    /// `fire_for`.
+    #[tokio::test]
+    async fn the_model_row_sends_the_daemon_update_and_the_aui_mutation() {
+        let (mut a, mut out) = model_sheet("sonnet");
+        press_model_row(&mut a);
+        assert_eq!(
+            a.last_daemon_wire,
+            Some(acts::Wire::Daemon(acts::Verb::Model {
+                thread: MODEL_TID.into(),
+                model: "opus".into(),
+            })),
+            "the model row did not patch the daemon"
+        );
+        assert!(
+            matches!(
+                a.last_wire,
+                Some(acts::Wire::Aui(aui_wire::server::Mutation::SetThreadModel {
+                    model: Some(aui_wire::Model::Opus),
+                    ..
+                }))
+            ),
+            "the AUI half is not the same model: {:?}",
+            a.last_wire
+        );
+        tokio::task::yield_now().await;
+        let job = out.try_recv().expect("the AUI half never left");
+        assert_eq!(job.kind(), "set_thread_model");
+    }
+
+    /// **THE MODEL CYCLE VISITS EVERY MODEL AND COMES BACK**. Once the
+    /// cycle went Fable → `None`, which patched only the AUI; the
+    /// daemon stayed on Fable, so the next press computed `None` again and the
+    /// thread could never leave Fable. Here each press is answered the way the
+    /// daemon answers a patch — its row now reports the model — and four
+    /// presses go sonnet → opus → fable → sonnet → opus, every one of them a
+    /// model the DAEMON is told.
+    ///
+    /// FORCED RED by putting `aui_wire::Model::cycle_opt` back in `act_for`.
+    #[tokio::test]
+    async fn the_model_cycle_visits_every_model_and_comes_back() {
+        let (mut a, _out) = model_sheet("sonnet");
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            a.last_daemon_wire = None;
+            press_model_row(&mut a);
+            let Some(acts::Wire::Daemon(acts::Verb::Model { model: m, .. })) = a.last_daemon_wire.clone() else {
+                panic!("press {} told the daemon nothing (after {seen:?}): {:?}", seen.len() + 1, a.last_wire);
+            };
+            daemon_reports_model(&mut a, &m);
+            seen.push(m);
+        }
+        assert_eq!(seen, ["opus", "fable", "sonnet", "opus"], "the cycle did not come back");
+        // And the pure step, over every input including an unrecognised model.
+        use aui_wire::Model;
+        assert_eq!(next_thread_model(None), Model::Sonnet);
+        assert_eq!(next_thread_model(Some(Model::Sonnet)), Model::Opus);
+        assert_eq!(next_thread_model(Some(Model::Opus)), Model::Fable);
+        assert_eq!(next_thread_model(Some(Model::Fable)), Model::Sonnet);
+    }
+
     /// **`r` RENAMES A THREAD THIS FACE CREATED — ONE WITH NO INDEX HEADER —
     /// THROUGH THE DAEMON** (TUI-P1a, TC-03: *"I need to be able to access the
     /// options for threads even if they're created as miscellaneous threads"*).
@@ -11682,6 +12164,16 @@ mod tests {
     ///
     /// FORCED RED (report): delete the `else if self.sheet.is_none()` arm in
     /// `Intent::Rename` → no box opens and nothing is sent.
+    ///
+    /// **THE DAEMON IS UP HERE**. Since `o`/`p` work on daemon-only threads
+    /// (, `Store::sheet_header`) the options
+    /// sheet DOES open over a header-less thread the daemon knows, so `r` now
+    /// reaches the box through the sheet's own rename row — and that row is a
+    /// daemon act, muted while the daemon is down. This test's `app()` has a
+    /// dead daemon, so from then on `r` only said why and the test went
+    /// red; the wire it sends with the daemon up is unchanged. The down half
+    /// is its own test below. The `sheet.is_none()` arm still serves a thread
+    /// neither the index nor the daemon has a row for.
     #[tokio::test]
     async fn r_renames_a_thread_with_no_index_header_through_the_daemon() {
         let mut app = app();
@@ -11695,6 +12187,7 @@ mod tests {
             },
             Utc::now(),
         );
+        up(&mut app);
         app.project();
         let i = (0..200)
             .find(|i| app.vs.projects.thread_at(*i).is_some_and(|r| r.id == "fresh"))
@@ -11718,6 +12211,36 @@ mod tests {
             }))
         );
         assert_eq!(app.vs.mode, Mode::Projects);
+    }
+
+    /// **`r` ON A HEADER-LESS THREAD WITH THE DAEMON DOWN SAYS WHY AND SENDS
+    /// NOTHING** — the half of the test above that daemon-only sheets
+    /// changed. The rename is the daemon's act; with it down the
+    /// sheet's rename row is muted, so `r` puts the row's own sentence in the
+    /// notice line and opens no box (a box here would only fail on `enter`).
+    #[tokio::test]
+    async fn r_on_a_header_less_thread_with_the_daemon_down_says_why_and_sends_nothing() {
+        let mut app = app();
+        with_two_projects(&mut app);
+        app.store.apply(
+            TransportEvent::Threads {
+                rows: vec![serde_json::json!({"thread_id": "fresh", "cwd": "/Users/x/.aui/miscellaneous",
+                    "identity": true, "app_id": "harness-tui",
+                    "last_user_input_at": "2026-10-25T10:00:00+00:00"})],
+                capped: false,
+            },
+            Utc::now(),
+        );
+        app.project();
+        let i = (0..200)
+            .find(|i| app.vs.projects.thread_at(*i).is_some_and(|r| r.id == "fresh"))
+            .expect("the thread this face created is on the recent band");
+        app.project_cursor = i;
+        app.on_intent(press(&app, tui_render::Key::Char('r')));
+        assert_ne!(app.vs.mode, Mode::RenameModal, "a box opened for a rename the daemon cannot take");
+        assert!(app.last_wire.is_none(), "something was sent: {:?}", app.last_wire);
+        let n = app.vs.notice.as_ref().expect("`r` said nothing");
+        assert_eq!(n.text, store::DAEMON_DOWN);
     }
 
     /// **THE THREAD'S HEADER IS NAME AND STATUS UNDER EVERY OVERLAY, ON THE
@@ -13849,6 +14372,101 @@ mod tests {
     ///
     /// FORCED RED by `row_of`/`daemon_only_recent` reading `f.state` instead
     /// of `Store::shown_word`.
+    /// **`o` OPENS OPTIONS AND `p` PINS ON A THREAD ONLY THE DAEMON KNOWS.**
+    ///
+    /// Every thread started since the threads move has a daemon row and no
+    /// project-index header (`daemon_only_recent`). `store::sheet` and
+    /// `sheet_thread` used to look the thread up in the index only, so the sheet
+    /// `o` opened was closed again by the very next projection and `p` (which
+    /// presses the sheet's pin row) sent nothing: both keys were dead on the
+    /// threads the user works in now.
+    ///
+    /// FORCED RED by restoring the index-only lookup in `Store::sheet_header`.
+    #[tokio::test]
+    async fn o_opens_options_and_p_pins_on_a_daemon_only_thread() {
+        const ID: &str = "00000000-0000-4000-8000-000000000711";
+        let mut a = root_after(
+            vec![json!({"thread_id": ID, "state": "running", "executing": true})],
+            &[ID],
+        );
+        let (h, mut out) = crate::aui::test_handle_up();
+        a.set_aui(h);
+        a.project();
+        let n = a
+            .vs
+            .projects
+            .recent
+            .iter()
+            .position(|r| r.id == ID)
+            .expect("the daemon-only thread is not in the recent band");
+
+        // `o`, through the key table.
+        cursor_to(&mut a, RootItem::Recent(n));
+        let i = tui_render::intent(tui_render::Key::Char('o'), a.vs.mode);
+        assert_eq!(i, Intent::Options, "`o` is not bound at the root");
+        a.on_intent(i);
+        a.project();
+        assert_eq!(a.vs.mode, Mode::Sheet, "`o` did not open options on a daemon-only thread");
+        let sheet = a.vs.sheet.as_ref().expect("the options sheet closed itself");
+        assert!(
+            sheet.rows.iter().any(|r| r.act == SheetAct::Model && r.stem.contains("sonnet")),
+            "the sheet does not offer the model: {:?}",
+            sheet.rows.iter().map(|r| &r.stem).collect::<Vec<_>>()
+        );
+        assert!(sheet.rows.iter().any(|r| r.act == SheetAct::Interrupt));
+        a.on_intent(Intent::Back);
+
+        // `p`, through the key table.
+        cursor_to(&mut a, RootItem::Recent(n));
+        let i = tui_render::intent(tui_render::Key::Char('p'), a.vs.mode);
+        assert_eq!(i, Intent::AddProject, "`p` is not bound at the root");
+        a.on_intent(i);
+        tokio::task::yield_now().await;
+        let job = out.try_recv().expect("`p` on a daemon-only thread sent nothing");
+        assert_eq!(job.kind(), "set_thread_pinned");
+    }
+
+    /// **WITHOUT AN AUDIO INTERFACE, `p` SAYS PLAINLY THAT PINNING NEEDS ONE.**
+    /// Pin, move and close are still the audio interface's acts on this line;
+    /// on an install with none running, `p` opens the sheet on the pin row and
+    /// the row, and the notice, say that pinning needs the audio interface —
+    /// not only that some door is shut. Nothing is sent.
+    #[tokio::test]
+    async fn without_the_audio_interface_p_says_pinning_needs_it_and_sends_nothing() {
+        const ID: &str = "00000000-0000-4000-8000-000000000712";
+        let mut a = root_after(
+            vec![json!({"thread_id": ID, "state": "idle", "executing": false})],
+            &[ID],
+        );
+        a.project();
+        let n = a
+            .vs
+            .projects
+            .recent
+            .iter()
+            .position(|r| r.id == ID)
+            .expect("the daemon-only thread is not in the recent band");
+        cursor_to(&mut a, RootItem::Recent(n));
+        let i = tui_render::intent(tui_render::Key::Char('p'), a.vs.mode);
+        a.on_intent(i);
+        a.project();
+        let sheet = a.vs.sheet.as_ref().expect("`p` opened no sheet");
+        let pin = store::sheet_row_for(sheet, SheetAct::Pin).expect("no pin row");
+        let why = sheet.rows[pin].avail.reason().expect("the pin row is not muted").to_string();
+        assert!(why.starts_with("pinning needs the audio interface"), "the pin row says: {why}");
+        for (act, what) in [
+            (SheetAct::MoveUp, "moving a pin needs the audio interface"),
+            (SheetAct::Closed, "closing needs the audio interface"),
+        ] {
+            let r = store::sheet_row_for(sheet, act).expect("the row");
+            let w = sheet.rows[r].avail.reason().unwrap_or_default().to_string();
+            assert!(w.starts_with(what), "{act:?} says: {w}");
+        }
+        let notice = a.vs.notice.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        assert!(notice.contains("pinning needs the audio interface"), "the notice says: {notice}");
+        assert!(a.last_wire.is_none(), "a muted pin sent {:?}", a.last_wire);
+    }
+
     #[tokio::test]
     async fn ui_b_root_menu_rows_draw_the_subtree_rollup() {
         let mut a = root_after(

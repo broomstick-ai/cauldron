@@ -88,6 +88,14 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   records, publishing a user grammar (`soup_grammar`, `grammar export`),
   and merging user pools (a merge whose source holds user records is
   refused).
+- **0.1.21: history, a summary, and the login in the interface** (issues
+  #7, #11, #30, #10): `soup_changes` reads the kept history from `start`
+  and, with `detail`, names each write's writer and deltas; a read-only
+  Summary tab shows where each cauldron stands; the terminal interface
+  runs the account login in your own session while the threads daemon
+  checks the account it signs in as; `soup_put` lands while the `mcp`
+  service is stopped; the threads daemon holds a large store; and the test
+  suites never reach your keychain.
 
 ## Next
 
@@ -107,14 +115,18 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
 ## Open issues, not yet scheduled
 
 - **Changes as events** (issue #7): a streaming subscription to what
-  changed in a soup, and a history of which write changed what.
-  (`soup_changes` can already wait for the next change.)
+  changed in a soup (a soup shape to subscribe to). `soup_changes` can
+  already wait for the next change, and from 0.1.21 it reads
+  the kept history of which write changed what (`start`, `detail`).
 - **Ripples proposing clusters and claims**: a ripple writes neither today.
 - **Ripples that split writing from reasoning** (issue #27): cheaper models
   write to the graph, and a stronger one reasons over issues,
   contradictions and work items to harmonize them. Until then a ripple's
   first call is Opus.
-- **A summary page in the face** (issue #11).
+- **A summary page in the face** (issue #11): a first, read-only Summary
+  tab is in 0.1.21. What it covers, whether it is where the face opens, and
+  a headless form of it are for the owner to decide; it follows the soup by
+  a 2-second poll until the soup shape above exists.
 - **Comparisons with two other tools**, as input for design: octomind's
   cross-session learning (issue #12) and Prospero's headless harness
   (issue #13).

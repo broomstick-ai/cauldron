@@ -44,6 +44,7 @@ pub mod review;
 pub mod ripple;
 pub mod target;
 pub mod writeback;
+pub mod writer_label;
 
 pub use error::{Code, Error, Result};
 pub use target::Target;

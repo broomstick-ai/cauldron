@@ -62,6 +62,11 @@ pub enum CTab {
     Devices,
     Providers,
     Accounts,
+    /// Issue #11: where each cauldron of the environment stands, read-only
+    /// (`crate::cauldron::summary`). The environment bar's last tab, and
+    /// last in [`CTab::ALL`] (the tenth function key), so no other tab's key
+    /// moves.
+    Summary,
 }
 
 /// Which of the two tab bars a tab is on (V1.1).
@@ -95,11 +100,12 @@ pub const CTAB_RENAMED: &[(&str, CTab)] = &[("surface", CTab::Cauldron), ("agent
 pub const CTAB_CONFIG_WAS: CTab = CTab::Settings;
 
 impl CTab {
-    /// Every tab, the environment bar's first and then the global bar's: the
-    /// order ⇧Tab and F1 … F9 go through them.
-    pub const ALL: [CTab; 9] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Permissions, CTab::Settings, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts];
+    /// Every tab, the environment bar's first and then the global bar's, and
+    /// then Summary (issue #11), drawn last on the environment bar: the order
+    /// Shift-Tab and the function keys go through them (Summary's is the tenth).
+    pub const ALL: [CTab; 10] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Permissions, CTab::Settings, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts, CTab::Summary];
     /// The environment bar, left to right, after the dropdown.
-    pub const ENV: [CTab; 5] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Permissions, CTab::Settings];
+    pub const ENV: [CTab; 6] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Permissions, CTab::Settings, CTab::Summary];
     /// The global bar, left to right.
     pub const GLOBAL: [CTab; 4] = [CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts];
     pub fn label(self) -> &'static str {
@@ -113,6 +119,7 @@ impl CTab {
             CTab::Devices => "Devices",
             CTab::Providers => "Providers",
             CTab::Accounts => "Accounts",
+            CTab::Summary => "Summary",
         }
     }
     /// The bar it is on.
@@ -128,7 +135,7 @@ impl CTab {
     pub fn page(self) -> Option<crate::cauldron::menu::CfgTab> {
         use crate::cauldron::menu::CfgTab;
         Some(match self {
-            CTab::Cauldron | CTab::Threads | CTab::Status => return None,
+            CTab::Cauldron | CTab::Threads | CTab::Status | CTab::Summary => return None,
             CTab::Permissions => CfgTab::Permissions,
             CTab::Settings => CfgTab::Cauldron,
             CTab::Tui => CfgTab::Tui,
@@ -387,6 +394,8 @@ pub enum Row {
     Status(usize),
     /// Row `.0` of the Config page on screen (its selectable entries).
     Setting(usize),
+    /// Row `.0` of the Summary tab ([`crate::cauldron::summary::view`]).
+    Summary(usize),
 }
 
 /// What a screen region does when clicked. Recorded by the view each frame.
@@ -603,6 +612,8 @@ pub const KEYMAP: &[(&str, &str)] = &[
     ("drag a ⣿", "resize the sidebar · the bucket"),
     ("drag over text", "select it; the release copies it (Shift or Option held while dragging: the terminal's own)"),
     ("⇧Tab · F1 … F9", "next tab: the environment bar's, then the global bar's"),
+    ("F10", "the Summary tab: where each cauldron stands, read-only"),
+    ("r, on Summary", "read it again now (it also follows the soups by itself, every 2 s)"),
     ("⌥⇧Tab", "to the other bar: the tab last shown there"),
     ("→ ←, on a sub-tab strip · click one", "the next / previous sub-tab (Status)"),
     ("^T", "disable or enable the cauldron (asks first; also `cauldron enabled`, on Settings)"),
@@ -739,6 +750,8 @@ impl HaEntry {
 pub struct App {
     /// The environment this face is in.
     pub env: Environment,
+    /// The Summary tab (issue #11): its reads' worker and the recap it draws.
+    pub summary: crate::cauldron::summary::Summary,
     /// The Threads tab: what it projects from the store, and where he is in it.
     pub threads: crate::cauldron::threads::Threads,
     /// **THE FACE'S ONE CONNECTION TO THE THREADS DAEMON** (REL-6): the seam,
@@ -749,6 +762,15 @@ pub struct App {
     /// The launch's door to the threads daemon (REL-6a): set only by `cli`,
     /// so an App a test builds has none and its `start_live` dials nothing.
     pub(crate) live_door: Option<crate::cauldron::live::Door>,
+    /// #30: the account login THIS face is running (its `add-account`
+    /// child, in this session), for the login modal with the same tag.
+    pub login_run: Option<crate::cauldron::accounts::LoginRun>,
+    /// #30: how long the login waits for each thing (a test shortens them).
+    pub login_bounds: crate::cauldron::accounts::LoginBounds,
+    /// #30: variables THIS FACE adds to the login child (a test's
+    /// stand-ins on PATH). Never filled from the daemon, whose named
+    /// variables are filtered (`login_child::DAEMON_ENV_ALLOWED`).
+    pub login_env: Vec<(String, String)>,
     /// The FIXTURE seed directory a test or `--seeds` opened this face
     /// with; on a real environment `store::no_seeds`, which holds nothing,
     /// so the environment shows only its own data (REL-3.S2).
@@ -786,7 +808,7 @@ pub struct App {
     /// Scroll the selected item into view on the next frame.
     pub reveal: bool,
     /// Selected row on the Status and Config tabs.
-    pub rows: [usize; 2],
+    pub rows: [usize; 3],
     /// The trace pages stacked on the current tab: each entry, the item it
     /// was opened on and the (item, scroll) to return to.
     pub trace: Vec<(Item, usize, usize)>,
@@ -1056,7 +1078,7 @@ impl App {
             scroll: 0,
             item: 0,
             reveal: false,
-            rows: [0; 2],
+            rows: [0; 3],
             trace: Vec::new(),
             rnav: Vec::new(),
             rexpanded: HashSet::new(),
@@ -1132,9 +1154,13 @@ impl App {
             new_cluster_opened: (String::new(), String::new()),
             first_run: None,
             first_run_at: Rect::default(),
+            summary: Default::default(),
             threads: Default::default(),
             live: crate::cauldron::live::Live::detached(String::new()),
             live_door: None,
+            login_run: None,
+            login_bounds: crate::cauldron::accounts::LoginBounds::from_env(),
+            login_env: Vec::new(),
             env,
             seeds,
         };
@@ -3243,7 +3269,7 @@ impl App {
                 self.snav.set_open(band, !open);
                 true
             }
-            CTab::Cauldron | CTab::Threads => false,
+            CTab::Cauldron | CTab::Threads | CTab::Summary => false,
         }
     }
 
@@ -3530,6 +3556,10 @@ impl App {
     }
 
     pub fn set_ctab(&mut self, t: CTab) {
+        // The Summary tab's reads start the first time it is shown (issue #11).
+        if t == CTab::Summary {
+            self.summary.start(&self.env);
+        }
         if t != self.ctab {
             self.searching = false;
             self.field = None;
@@ -3615,6 +3645,7 @@ impl App {
         match self.ctab {
             CTab::Status => Some(0),
             page_tabs!() => Some(crate::cauldron::menu::SETTINGS_ROW),
+            CTab::Summary => Some(crate::cauldron::summary::SUMMARY_ROW),
             CTab::Cauldron | CTab::Threads => None,
         }
     }
@@ -3625,6 +3656,7 @@ impl App {
             CTab::Cauldron | CTab::Threads => Vec::new(),
             CTab::Status => (0..crate::cauldron::status::view(self, 120).items.len()).map(Row::Status).collect(),
             page_tabs!() => self.settings_rows(),
+            CTab::Summary => (0..crate::cauldron::summary::view(&self.summary, 120).items.len()).map(Row::Summary).collect(),
         }
     }
 
@@ -3648,6 +3680,7 @@ impl App {
         let heads = match self.ctab {
             page_tabs!() => self.settings_heads(),
             CTab::Status => crate::cauldron::status::view(self, 120).heads,
+            CTab::Summary => crate::cauldron::summary::view(&self.summary, 120).heads,
             CTab::Cauldron | CTab::Threads => return,
         };
         let Some(d) = self.dash_index() else { return };
@@ -3826,6 +3859,7 @@ impl App {
         match *self.dash_rows().get(self.row())? {
             Row::Status(i) => crate::cauldron::status::view(self, 120).items.into_iter().nth(i).and_then(|it| it.tag),
             Row::Setting(i) => self.setting_tag(i),
+            Row::Summary(_) => None,
         }
     }
 
@@ -4018,6 +4052,7 @@ impl App {
             CTab::Status => format!("Status › {}", self.sttab.label()),
             page_tabs!() => self.ctab.label().to_string(),
             CTab::Threads => "Threads".into(),
+            CTab::Summary => "Summary".into(),
         }
     }
 
@@ -5213,6 +5248,13 @@ impl App {
                 KeyCode::Char(' ') if self.status_flip() => return,
                 _ => {}
             }
+        }
+        // The Summary tab (issue #11): `r` reads it again now. Nothing on it
+        // writes.
+        if self.ctab == CTab::Summary && bare && code == KeyCode::Char('r') {
+            self.summary.again();
+            self.notice = Some("reading the soups again".into());
+            return;
         }
         // `+` in the sidebar: on the header's `+`, a new ROOT cluster; on a
         // cluster, a new cluster UNDER it (msg 112).

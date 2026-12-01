@@ -7,8 +7,8 @@
 //! file and `inventory.json` are the same surface at the same commit, and names
 //! the field that moved when they are not.
 //!
-//! Read from `cauldron` at **`3c6de48`**
-//! (3c6de48d4da0951c662ddd37badcfd2db4c174a2), via `declared:cargo run -p threads --bin shapes-manifest`.
+//! Read from `cauldron` at **`eeaa739`**
+//! (eeaa739617ce5c8655bc45c8dff45a9795947eeb), via `declared:cargo run -p threads --bin shapes-manifest`.
 //!
 //! ## What is here, and what a missing name looks like
 //!
@@ -39,17 +39,19 @@ pub const SOURCE_REPO: &str = "cauldron";
 /// **THE COMMIT THIS SURFACE IS.** `mod.rs`'s `SHAPE_VERSION` carries the short
 /// form of the same commit, and `seamdiff --inventory` asserts all three agree:
 /// this const, `inventory.json`'s `source_commit`, and that stamp.
-pub const SOURCE_COMMIT: &str = "3c6de48d4da0951c662ddd37badcfd2db4c174a2";
+pub const SOURCE_COMMIT: &str = "eeaa739617ce5c8655bc45c8dff45a9795947eeb";
 
 /// The short form, as `SHAPE_VERSION` spells it.
-pub const SOURCE_COMMIT_SHORT: &str = "3c6de48";
+pub const SOURCE_COMMIT_SHORT: &str = "eeaa739";
 
 /// **EVERY METHOD THE PRODUCER DISPATCHES**, as templates, in its own spelling —
 /// `CHASSIS_METHODS` u `WS_METHODS`. The machine-readable twin of [`methods`].
 pub const METHODS: &[&str] = &[
     "accounts/login/begin",
+    "accounts/login/prepare",
     "accounts/login/{session_id}/cancel",
     "accounts/login/{session_id}/complete",
+    "accounts/login/{session_id}/settle",
     "accounts/rotate",
     "accounts/{account}/delete",
     "accounts/{account}/disable",
@@ -120,8 +122,10 @@ pub mod methods {
     use super::Method;
 
     pub const ACCOUNTS_LOGIN_BEGIN: Method<0> = Method::__served("accounts/login/begin");
+    pub const ACCOUNTS_LOGIN_PREPARE: Method<0> = Method::__served("accounts/login/prepare");
     pub const ACCOUNTS_LOGIN_CANCEL: Method<1> = Method::__served("accounts/login/{session_id}/cancel");
     pub const ACCOUNTS_LOGIN_COMPLETE: Method<1> = Method::__served("accounts/login/{session_id}/complete");
+    pub const ACCOUNTS_LOGIN_SETTLE: Method<1> = Method::__served("accounts/login/{session_id}/settle");
     pub const ACCOUNTS_ROTATE: Method<0> = Method::__served("accounts/rotate");
     pub const ACCOUNTS_DELETE: Method<1> = Method::__served("accounts/{account}/delete");
     pub const ACCOUNTS_DISABLE: Method<1> = Method::__served("accounts/{account}/disable");
@@ -1006,12 +1010,14 @@ pub mod threads_non_idle {
         pub const ANCESTORS: &str = "ancestors";
         /// Field `state` — the closed vocabulary it is one of.
         pub mod state {
-            pub const WORDS: &[&str] = &["active", "parked", "retrying", "queued", "idle"];
+            pub const WORDS: &[&str] = &["active", "parked", "retrying", "queued", "idle", "failed", "interrupted"];
             pub const ACTIVE: &str = "active";
             pub const PARKED: &str = "parked";
             pub const RETRYING: &str = "retrying";
             pub const QUEUED: &str = "queued";
             pub const IDLE: &str = "idle";
+            pub const FAILED: &str = "failed";
+            pub const INTERRUPTED: &str = "interrupted";
         }
     }
 }

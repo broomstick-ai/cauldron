@@ -16,7 +16,7 @@
 //!
 //! | key | required | what it is |
 //! |---|---|---|
-//! | `client` | yes | who is calling: `[A-Za-z0-9._-]`, 1 to 64 characters. The bridge sends `claude-code`; a forwarded `cauldron soup import` sends `cli`. |
+//! | `client` | yes | who is calling: `[A-Za-z0-9._-]`, 1 to 64 characters. The bridge sends `claude-code`; a forwarded `cauldron soup import` sends `cli`. A write whose client takes a name cauldron's own provenance uses (`owner`, `ripple`, `mcp`, …; `cli` excepted) is refused `bad_ctx`: the client is its `mcp:<client>` label. |
 //! | `cwd` | no | the caller's working directory, an absolute path. Used only to pick a cauldron by the grants' `projects` (longest prefix, canonical paths). |
 //! | `session_id` | no | the caller's session: `[A-Za-z0-9._-]`, 1 to 128 characters. Written into the audit line and cited on every `soup_put` record as `{kind: "session", id}`. |
 //! | `cauldron_var` | no | the value of `$CAULDRON_CAULDRON` in the bridge's own environment, when it is set and not empty. |

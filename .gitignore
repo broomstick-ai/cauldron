@@ -1,3 +1,8 @@
 /target
 .target/
 .prove-alarm-*/
+
+# The seam reference kit is its own workspace; a `cargo test` run in place leaves
+# its build here. Untracked, it made every build stamp in this repo read
+# dirty=1.
+/libs/shapewire/seam/target/

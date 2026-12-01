@@ -29,7 +29,9 @@ unknown or ungranted cauldron.
   run it only if the user asks and the owner opened `grant` to agents), and
   stop.
 - `service_down`: the `mcp` service is not running. Tell the user the start
-  command the refusal names, and offer the CLI route below instead.
+  command the refusal names, and offer the CLI route below instead. `soup_put`
+  itself still lands while the service is down (its answer carries
+  `offline`), so the write step needs no CLI; leave `partial` out.
 - If the user named an environment and `soup_status` reports another, say so
   and use the CLI route with explicit `--env` and `--cauldron` if the user
   wants it.

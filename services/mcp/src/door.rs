@@ -528,7 +528,11 @@ impl Door {
                 let limit = a.count("limit")?;
                 let mc = a.count("max_chars")?;
                 let wait = a.count("wait_secs")?.unwrap_or(0) as u64;
+                let detail = a.flag("detail")?;
                 a.done()?;
+                // `max_chars` bounds the work too: the changes are built only
+                // until the answer is full (`changes_within`).
+                let work = budget::clamp(mc);
                 if wait > crate::changes::WAIT_MAX_SECS {
                     return Err(usage(format!("`wait_secs` of soup_changes is 0 to {}", crate::changes::WAIT_MAX_SECS)));
                 }
@@ -540,7 +544,7 @@ impl Door {
                 let slot = (wait > 0 && since.is_some()).then(|| self.waiters.take(&ctx.initiator_thread(), deadline));
                 let found = match (since.as_deref(), wait, slot) {
                     (Some(since), w, Some(Err(no))) => {
-                        let mut doc = crate::changes::changes(&t, Some(since), limit)?;
+                        let mut doc = crate::changes::changes(&t, Some(since), limit, detail, work)?;
                         doc["waited"] = json!({"asked_secs": w, "ms": 0, "ended": "not-waited",
                             "retry_after_secs": no.retry_after_secs, "why": no.why});
                         doc
@@ -562,10 +566,10 @@ impl Door {
                             grants.authorize(&self.env, &cauldron, Scope::Read).map_err(refusal)?;
                             Ok(())
                         };
-                        crate::changes::waiting(&t, since, limit, w, &self.pulse, &mut allowed)?
+                        crate::changes::waiting(&t, since, limit, w, &self.pulse, &mut allowed, detail, work)?
                     }
                     (None, w, _) if w > 0 => return Err(usage("`wait_secs` of soup_changes needs `since` (a cursor to wait past)")),
-                    _ => crate::changes::changes(&t, since.as_deref(), limit)?,
+                    _ => crate::changes::changes(&t, since.as_deref(), limit, detail, work)?,
                 };
                 let mut doc = bounded(found, mc, &t);
                 crate::changes::after_budget(&t, &mut doc);
@@ -598,7 +602,7 @@ impl Door {
                     allow_duplicate: a.flag("allow_duplicate")?,
                 };
                 a.done()?;
-                let mut doc = self.writers.put(&t, who(ctx), put)?;
+                let mut doc = self.writers.put(&t, who(ctx)?, put)?;
                 soup_door::writeback::note_ignored(&mut doc, &ignored);
                 doc
             }
@@ -610,15 +614,15 @@ impl Door {
                         soup_door::notes::check(n, &format!("the link `{}` -[{}]-> `{}`", l.from, l.kind, l.to)).map_err(refusal)?;
                     }
                 }
-                self.writers.link(&t, who(ctx), links)?
+                self.writers.link(&t, who(ctx)?, links)?
             }
             "soup_unlink" => {
                 let links = a.links()?;
                 a.done()?;
-                let thread = who(ctx).thread;
+                let thread = who(ctx)?.thread;
                 self.writers.with(
                     &t,
-                    who(ctx),
+                    who(ctx)?,
                     Box::new(move |c, t| {
                         let w = soup_door::clusters::Writer { thread, dispatch: "mcp soup_unlink".into() };
                         let mut doc = soup_door::edges::unlink(c, t, &links, &w).map_err(refusal)?;
@@ -643,10 +647,10 @@ impl Door {
                     (Some(_), Some(_)) => return Err(usage("soup_cite takes `add` or `remove`, not both")),
                     (None, None) => return Err(usage("soup_cite needs `add` (a citation) or `remove` (an index or a match)")),
                 };
-                let thread = who(ctx).thread;
+                let thread = who(ctx)?.thread;
                 self.writers.with(
                     &t,
-                    who(ctx),
+                    who(ctx)?,
                     Box::new(move |c, t| {
                         let w = soup_door::clusters::Writer { thread, dispatch: "mcp soup_cite".into() };
                         let mut doc = soup_door::edges::cite(c, t, &id, &op, &w).map_err(refusal)?;
@@ -663,7 +667,7 @@ impl Door {
                     note: a.str("note")?,
                 };
                 a.done()?;
-                self.writers.claim(&t, who(ctx), claim)?
+                self.writers.claim(&t, who(ctx)?, claim)?
             }
             "soup_dump" => {
                 let text = match a.take("text") {
@@ -778,7 +782,7 @@ impl Door {
                     session: ctx.session_id.clone(),
                     dispatch: Some(format!("mcp {}", tool.name)),
                 };
-                self.writers.with(&t, who(ctx), Box::new(move |c, t| crate::approve::decide(c, t, &ask, reason.as_deref(), false, None, &d)))?
+                self.writers.with(&t, who(ctx)?, Box::new(move |c, t| crate::approve::decide(c, t, &ask, reason.as_deref(), false, None, &d)))?
             }
             other => return Err(Refusal::new(codes::UNKNOWN_METHOD, other.to_string())),
         };
@@ -835,7 +839,7 @@ fn owner_act_open(&self, t: &Target) -> Result<(), Refusal> {
         refs: Vec<String>,
     ) -> Result<Value, Refusal> {
         use std::io::Write;
-        let w = who(ctx);
+        let w = who(ctx)?;
         self.dumps.prepare(t, &w)?;
         let mut b = soup_door::dumps::blob_writer(&t.cauldron, soup_door::dumps::Kind::Text).map_err(refusal)?;
         b.write_all(text.as_bytes()).map_err(|e| Refusal::new("store", format!("writing the dump's bytes: {e}")))?;
@@ -886,7 +890,7 @@ fn owner_act_open(&self, t: &Target) -> Result<(), Refusal> {
         if bytes > soup_door::dumps::TRANSCRIPT_LIMIT {
             return Err(too_large_transcript(bytes));
         }
-        let w = who(ctx);
+        let w = who(ctx)?;
         self.dumps.prepare(&t, &w)?;
         let blob = soup_door::dumps::blob_writer(&t.cauldron, soup_door::dumps::Kind::Session).map_err(refusal)?;
         Ok(SessionDump { ctx: ctx.clone(), target: t, session_id, title, blob, expected: bytes })
@@ -919,7 +923,7 @@ fn owner_act_open(&self, t: &Target) -> Result<(), Refusal> {
                     session,
                 })
             };
-            let mut r = self.dumps.commit(&s.target, &who(&ctx), s.blob, make, "mcp soup_dump_session")?;
+            let mut r = self.dumps.commit(&s.target, &who(&ctx)?, s.blob, make, "mcp soup_dump_session")?;
             r["resolved_from"] = json!(s.target.resolved_from);
             Ok(r)
         })();
@@ -1065,8 +1069,13 @@ fn refuse_ripple(ctx: &Ctx) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn who(ctx: &Ctx) -> Who {
-    Who { client: ctx.client.clone(), thread: ctx.initiator_thread(), session: ctx.session_id.clone() }
+/// Who a write is, from its `_ctx`: refused (`bad_ctx`, nothing written)
+/// when the client takes a reserved provenance name
+/// (`soup_door::writer_label::refuse_reserved_client`), since it becomes the
+/// `mcp:<client>` label the write is stored under.
+fn who(ctx: &Ctx) -> Result<Who, Refusal> {
+    soup_door::writer_label::refuse_reserved_client(&ctx.client).map_err(|m| Refusal::new(crate::ctx::BAD_CTX, m))?;
+    Ok(Who { client: ctx.client.clone(), thread: ctx.initiator_thread(), session: ctx.session_id.clone() })
 }
 
 /// A read's answer bounded to `max_chars` as a whole. When items were

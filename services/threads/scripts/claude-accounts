@@ -130,6 +130,71 @@ for _d in "${_path_entries[@]+"${_path_entries[@]}"}"; do
 done
 PATH="${_safe_path:-/usr/bin:/bin:/usr/sbin:/sbin}"; export PATH
 unset _path_entries _safe_path _d CDPATH GLOBIGNORE BASH_ENV ENV
+# ── KC2 keychain guard (the same block in claude-accounts and add-account) ──
+# Under test the real keychain is never reached. A process is under test when
+# CAULDRON_TEST_SECURITY is in its environment (the threads daemon sets it on
+# every helper it starts under test: `keychain_program::child_marker`) or
+# CAULDRON_ISOLATED=1 (the workspace's test-only marker). Then `security` is
+# the program the marker names (an absolute, executable fake), else the one on
+# PATH when that is not /usr/bin/security, else /usr/bin/false (every call
+# fails as an absent item does); a marker naming the real program stops the
+# script. And a real Claude Code CLI on PATH is refused. The one opt-in is
+# CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1. Outside a test nothing here applies.
+if { [ -n "${CAULDRON_TEST_SECURITY+x}" ] || [ "${CAULDRON_ISOLATED:-}" = 1 ]; } \
+   && [ "${CAULDRON_TEST_ALLOW_REAL_KEYCHAIN:-}" != 1 ]; then
+  _kc2_is_real_security() {  # <path>
+    [ -e "$1" ] || return 1
+    [ "$1" -ef /usr/bin/security ] && return 0
+    /usr/bin/cmp -s "$1" /usr/bin/security
+  }
+  _kc2_is_real_claude() {  # <path>
+    local p sz
+    [ -n "$1" ] && [ -e "$1" ] || return 1
+    p="$(/usr/bin/readlink -f "$1" 2>/dev/null || printf '%s' "$1")"
+    case "$p" in
+      */share/claude/versions/*|*/@anthropic-ai/claude-code*|*/.claude/local/*|*/Caskroom/claude-code/*) return 0 ;;
+    esac
+    # The account's own home from the passwd database (not $HOME, which a
+    # test points elsewhere); no home path is written into the script.
+    _kc2_acct="$(/usr/bin/id -P 2>/dev/null | /usr/bin/cut -d: -f9)"
+    for _kc2_pt in /opt/homebrew/bin/claude /usr/local/bin/claude "${HOME:-/nonexistent}/.local/bin/claude" \
+        "${_kc2_acct:-/nonexistent}/.local/bin/claude" "${HOME:-/nonexistent}/.claude/local/claude" "${_kc2_acct:-/nonexistent}/.claude/local/claude"; do
+      [ -e "$_kc2_pt" ] && [ "$p" -ef "$_kc2_pt" ] && return 0
+    done
+    sz="$(/usr/bin/stat -f %z "$p" 2>/dev/null || echo 0)"
+    [ "$sz" -ge 33554432 ] && return 0
+    if [ "$(/usr/bin/head -c 2 "$p" 2>/dev/null)" = '#!' ] \
+       && /usr/bin/head -c 65536 "$p" 2>/dev/null | /usr/bin/grep -aqE '@anthropic-ai/claude-code|share/claude/versions|\.claude/local/'; then
+      return 0
+    fi
+    return 1
+  }
+  if [ -n "${CAULDRON_TEST_SECURITY:-}" ]; then
+    _KC2_SECURITY="$CAULDRON_TEST_SECURITY"
+    if _kc2_is_real_security "$_KC2_SECURITY"; then
+      echo "KC2 keychain guard: CAULDRON_TEST_SECURITY names the real /usr/bin/security; a test may not run it. Stopping." >&2
+      exit 70
+    fi
+    case "$_KC2_SECURITY" in /*) [ -f "$_KC2_SECURITY" ] && [ -x "$_KC2_SECURITY" ] || _KC2_SECURITY=/usr/bin/false ;; *) _KC2_SECURITY=/usr/bin/false ;; esac
+  elif [ -z "${CAULDRON_TEST_SECURITY+x}" ]; then
+    _KC2_SECURITY="$(type -P security 2>/dev/null || true)"
+    if [ -z "$_KC2_SECURITY" ] || _kc2_is_real_security "$_KC2_SECURITY"; then _KC2_SECURITY=/usr/bin/false; fi
+  else
+    _KC2_SECURITY=/usr/bin/false
+  fi
+  security() { "$_KC2_SECURITY" "$@"; }
+  claude() {
+    local c
+    c="$(type -P claude 2>/dev/null || true)"
+    if _kc2_is_real_claude "$c"; then
+      echo "KC2 keychain guard: refused the real claude ($c) under test: it reads the login keychain and its config dir. Put a fake claude first on PATH." >&2
+      return 127
+    fi
+    [ -n "$c" ] || { echo "claude: command not found" >&2; return 127; }
+    "$c" "$@"
+  }
+fi
+# ── end KC2 keychain guard ──
 PY3=""
 for _py in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
   [ -f "$_py" ] && [ -x "$_py" ] || continue
@@ -407,6 +472,10 @@ health_json() {
 
 claude_bin() {
   local override; override="$(seam CLAUDE_ACCOUNTS_CLAUDE_BIN)"
+  if [ -n "$override" ] && declare -F _kc2_is_real_claude >/dev/null && _kc2_is_real_claude "$override"; then
+    echo "KC2 keychain guard: refused CLAUDE_ACCOUNTS_CLAUDE_BIN=$override under test: it is the real claude." >&2
+    printf '%s' /nonexistent/kc2-keychain-guard-refused-a-real-claude-under-test; return
+  fi
   [ -n "$override" ] && { printf '%s' "$override"; return; }
   command -v claude 2>/dev/null || printf ''
 }

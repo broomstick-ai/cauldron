@@ -284,8 +284,9 @@ impl RolledFacts {
 /// `harness-tui` is what this face stamps (`acts::route_new_thread`, ledger
 /// R4.S7 / IS-27), `tui` the spelling the daemon also accepts, and `aui` the
 /// audio interface's — the same three the daemon gives the context id to by
-/// default (`services/threads/src/settings.rs`, `CONTEXT_ID_BY_DEFAULT_FOR`,
-/// on his words *"I mean threads started from AUI and TUI"*).
+/// default (`services/threads/src/settings.rs`, `FACE_APPS`, on his words
+/// *"I mean threads started from AUI and TUI"*). `acts`' contract test
+/// asserts the id this face creates threads with is in both lists.
 ///
 /// **THE RULING** (an internal session, 2026-10-20; an internal report
 /// TC-05): *"there are a bunch of temp and var threads that have made it into
@@ -638,6 +639,44 @@ impl Store {
 
     pub fn projects(&self) -> &[Project] {
         &self.projects
+    }
+
+    /// **THE HEADER A THREAD SHEET IS ABOUT** — the project index's own, or,
+    /// for a thread ONLY THE DAEMON KNOWS (every thread started since the
+    /// threads move: `daemon_only_recent` puts it on the root with no
+    /// project-index header), one built from the daemon's row.
+    ///
+    /// Without the fallback `sheet` returned `None` for such a row, `project`
+    /// closed the sheet it had just opened, and `o` (options) and `p` (pin,
+    /// which presses the sheet's own pin row) did nothing at all on it.
+    pub fn sheet_header(&self, project: &str, thread_id: &str) -> Option<index::IndexThread> {
+        let indexed = self
+            .projects
+            .iter()
+            .filter(|p| p.name == project)
+            .find_map(|p| p.threads.iter().find(|t| t.id == thread_id));
+        if let Some(t) = indexed {
+            return Some(t.clone());
+        }
+        let f = self.threads.as_ref()?.get(thread_id)?;
+        Some(index::IndexThread {
+            id: thread_id.to_string(),
+            session_id: String::new(),
+            legacy_ids: Vec::new(),
+            summary: self.name_of(thread_id).unwrap_or_default(),
+            summary_locked: false,
+            summary_set_at: None,
+            created_at: None,
+            last_user_input_at: f.last_user_input,
+            last_turn_at: f.updated,
+            // The daemon row carries no turn count; one spoken in has had
+            // at least one turn, which is all `compact`'s guard asks.
+            turn_count: u64::from(f.last_user_input.is_some()),
+            closed: false,
+            pinned: false,
+            pin_order: 0,
+            queued_count: 0,
+        })
     }
 
     pub fn open_project(&self) -> Option<&Project> {
@@ -5049,11 +5088,7 @@ pub fn sheet(
     field: Option<SheetField>,
     owners: Owners<'_>,
 ) -> Option<SheetView> {
-    let (p, t) = store.projects.iter().find_map(|p| {
-        (p.name == project)
-            .then(|| p.threads.iter().find(|t| t.id == thread_id).map(|t| (p, t)))
-            .flatten()
-    })?;
+    let t = &store.sheet_header(project, thread_id)?;
     let f = store.threads.as_ref().and_then(|m| m.get(&t.id));
     let label = if t.summary.is_empty() {
         "(no summary)".to_string()
@@ -5065,8 +5100,9 @@ pub fn sheet(
     // actually ran on. The AUI's override is what the NEXT turn will run on,
     // and this face cannot read the AUI's settings file to know it. `0060`
     // rules that where they would disagree the honest thing is to show what we
-    // have and name whose it is, so the row states the daemon's word and the
-    // act is the AUI's.
+    // have and name whose it is, so the row states the daemon's word. The act
+    // is the daemon's too (A1 Bug 3): the row is available whenever the
+    // daemon is, and the AUI is told as well only when it is reachable.
     let model = match f.map(|f| f.model.as_str()) {
         Some(m) if !m.is_empty() => m.to_string(),
         _ => "?".to_string(),
@@ -5077,14 +5113,26 @@ pub fn sheet(
     let order = pinned_order(store);
     let at = order.iter().position(|id| id == thread_id);
 
-    let aui = |extra: Option<String>| match (owners.aui_down, extra) {
-        // **THE UNREACHABLE OWNER WINS.** When the AUI is down every AUI-owned
-        // row is blocked for one reason, and that reason is the specific one
-        // the socket gave ("needs the audio interface, which is not running",
-        // or "the audio interface's door is not open" — `DownCause::words`).
-        // A structural reason underneath it — "pin it first" — is still true
-        // and still shown the moment the link returns.
-        (Some(why), _) => Avail::Unavailable(why.to_string()),
+    // **SAID PLAINLY: WHICH ACT NEEDS THE AUDIO INTERFACE.** Pin, move and
+    // close are still the audio interface's acts, so on an install with none
+    // running the row names the dependency — "pinning needs the audio
+    // interface (it is not running here)" — rather than only that a door is
+    // shut, which read as if the key itself were broken. The unreachable owner
+    // wins: a structural reason underneath ("pin it to the root first") is
+    // still true and is shown the moment the link returns.
+    let aui_clause = |why: &str| -> String {
+        if why == crate::aui::DownCause::NotRunning.words() {
+            "it is not running here".into()
+        } else if why == crate::aui::DownCause::DoorShut.words() {
+            "its door is not open".into()
+        } else {
+            why.to_string()
+        }
+    };
+    let aui_act = |what: &str, extra: Option<String>| match (owners.aui_down, extra) {
+        (Some(why), _) => {
+            Avail::Unavailable(format!("{what} needs the audio interface ({})", aui_clause(why)))
+        }
         (None, Some(why)) => Avail::Unavailable(why),
         (None, None) => Avail::Ready,
     };
@@ -5100,7 +5148,7 @@ pub fn sheet(
             act: SheetAct::Model,
             stem: format!("model {model}"),
             hint: Some("click to change".into()),
-            avail: aui(None),
+            avail: daemon(None),
         },
         SheetRow {
             act: SheetAct::Interrupt,
@@ -5130,13 +5178,13 @@ pub fn sheet(
                 "pin to the root".to_string()
             },
             hint: None,
-            avail: aui(None),
+            avail: aui_act(if t.pinned { "unpinning" } else { "pinning" }, None),
         },
         SheetRow {
             act: SheetAct::MoveUp,
             stem: "move up".into(),
             hint: None,
-            avail: aui(match at {
+            avail: aui_act("moving a pin", match at {
                 None => unpinned(),
                 Some(0) => Some("it is already at the top of the pinned band".into()),
                 Some(_) => None,
@@ -5146,7 +5194,7 @@ pub fn sheet(
             act: SheetAct::MoveDown,
             stem: "move down".into(),
             hint: None,
-            avail: aui(match at {
+            avail: aui_act("moving a pin", match at {
                 None => unpinned(),
                 Some(i) if i + 1 >= order.len() => {
                     Some("it is already at the bottom of the pinned band".into())
@@ -5162,7 +5210,7 @@ pub fn sheet(
                 "mark closed".to_string()
             },
             hint: None,
-            avail: aui(None),
+            avail: aui_act(if t.closed { "reopening" } else { "closing" }, None),
         },
         // **THE ID'S ONE DELIBERATE HOME.** Owned by nobody outside this
         // process — it is a clipboard write and cannot be refused by an owner
@@ -5179,7 +5227,7 @@ pub fn sheet(
     Some(SheetView {
         title: label,
         facts: Facts::Thread(SheetFacts {
-            project: p.name.clone(),
+            project: project.to_string(),
             started: t.created_at,
             turns: t.turn_count,
             last_turn: t.last_turn_at,

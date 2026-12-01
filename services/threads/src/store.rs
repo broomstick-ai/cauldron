@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -645,6 +645,13 @@ pub struct Store {
     /// observing, and put a lock acquisition on the shutdown path one line
     /// above the one that was already the problem.
     path: Option<PathBuf>,
+    /// **WAL-1: a drained TRUNCATE is waiting for the write mutex.** While set,
+    /// [`Self::conn`] yields before locking, so a writer in a tight loop cannot
+    /// win every race against the truncator's `try_lock` (it did, under the
+    /// relay test, and the truncate skipped). Set only after the read pool has
+    /// drained and cleared on every exit of [`Self::truncate_drained`], so a
+    /// writer yields for at most what is left of [`WAL_DRAIN_BOUND`].
+    writer_wanted: Arc<AtomicBool>,
 }
 
 /// How many read connections one store will ever open.
@@ -680,9 +687,45 @@ struct ReadPool {
     /// How many connections exist, idle or checked out. Never exceeds
     /// [`READ_POOL_MAX`].
     opened: AtomicUsize,
-    /// Signalled when a connection returns to `idle`.
+    /// Signalled when a connection returns to `idle`, and when a drain ends.
+    /// Notified with `notify_all`: a drainer and borrowers wait on it at once,
+    /// and a `notify_one` that woke the wrong one would strand the other.
     returned: Condvar,
+    /// **WAL-1: the pool has stopped lending.** Set and cleared only under the
+    /// `idle` lock, and read under it by [`Self::checkout`], so a borrower can
+    /// never slip a connection out between the drainer's check and its
+    /// TRUNCATE. See [`ReadPool::drain`].
+    draining: AtomicBool,
 }
+
+/// How long a [`Store::truncate_drained`] may hold the read pool shut while it
+/// waits for borrowed connections to come back.
+///
+/// It bounds what a READER can pay for a truncate: a read that arrives while
+/// the pool is draining waits at most this long plus the TRUNCATE itself. Two
+/// seconds is long against an indexed read and short against anything a face
+/// would notice as a hang; a read that is still out after it is a long read,
+/// and the right answer to a long read is to skip this truncate, not to wait
+/// for it.
+pub const WAL_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The write connection's `busy_timeout` for the TRUNCATE that runs behind a
+/// drain. The drain has already made the pool's own readers zero, so the only
+/// thing that can still hold a WAL read mark is a connection OUTSIDE the pool
+/// (a CLI, a backup, `sqlite3` on the file). That one is not ours to wait for
+/// while every reader in the daemon is parked: fail fast, report busy, try at
+/// the next tick.
+const DRAINED_TRUNCATE_BUSY_MS: i64 = 100;
+
+/// `PRAGMA journal_size_limit` on the write connection (WAL-1).
+///
+/// When SQLite restarts the WAL from its beginning it truncates the file back
+/// to this size instead of leaving it at its high-water mark, so a WAL that
+/// grew in one bad episode shrinks on its own the next time the writer wraps —
+/// without a TRUNCATE having to win a moment with no readers. It does NOT stop
+/// growth while readers keep the writer from wrapping; that is the drained
+/// truncate's job. 16 MiB is four times the `wal_autocheckpoint` steady state.
+pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
 
 impl ReadPool {
     fn open_reader(path: &Path) -> Result<Connection> {
@@ -708,6 +751,16 @@ impl ReadPool {
             .lock()
             .map_err(|_| Error::Internal("store read pool poisoned".into()))?;
         loop {
+            // WAL-1: while a drain is in progress nothing is lent, idle or
+            // new. The drainer clears the flag and wakes everyone within
+            // `WAL_DRAIN_BOUND` plus one TRUNCATE, so this wait is bounded.
+            if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+                idle = self
+                    .returned
+                    .wait(idle)
+                    .map_err(|_| Error::Internal("store read pool poisoned".into()))?;
+                continue;
+            }
             if let Some(c) = idle.pop() {
                 return Ok(c);
             }
@@ -732,11 +785,77 @@ impl ReadPool {
     fn checkin(&self, conn: Connection) {
         if let Ok(mut idle) = self.idle.lock() {
             idle.push(conn);
-            self.returned.notify_one();
+            self.returned.notify_all();
         }
         // A poisoned pool drops the connection instead of returning it. The
         // slot is not reclaimed, which is the conservative direction: the pool
         // shrinks rather than handing out a connection nobody is tracking.
+    }
+
+    /// **STOP LENDING, AND WAIT — BOUNDED — FOR EVERY BORROWED CONNECTION TO
+    /// COME BACK**.
+    ///
+    /// The reason it exists: under load the pool's own readers overlap, so
+    /// there is never an instant with no read mark held, and SQLite can neither
+    /// wrap the WAL nor TRUNCATE it. Measured on a large store: 160 MB and
+    /// growing, `busy=1` on every keeper pass. A moment with no readers has to
+    /// be MADE, because load will not provide one.
+    ///
+    /// `Ok(guard)` means every connection the pool ever opened is idle and none
+    /// can be taken until the guard drops. `Err(out)` means `bound` passed with
+    /// `out` connections still borrowed: the pool is lending again before this
+    /// returns, so a skipped drain costs a reader at most `bound`.
+    fn drain(&self, bound: std::time::Duration) -> std::result::Result<DrainGuard<'_>, usize> {
+        let started = std::time::Instant::now();
+        let Ok(mut idle) = self.idle.lock() else {
+            return Err(self.opened.load(std::sync::atomic::Ordering::Relaxed));
+        };
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
+        loop {
+            let opened = self.opened.load(std::sync::atomic::Ordering::Relaxed);
+            let out = opened.saturating_sub(idle.len());
+            if out == 0 {
+                return Ok(DrainGuard { pool: self });
+            }
+            let left = bound.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                self.draining
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.returned.notify_all();
+                return Err(out);
+            }
+            idle = match self.returned.wait_timeout(idle, left) {
+                Ok((g, _)) => g,
+                // Poisoned while we slept: the flag must not stay set, or
+                // every reader waits forever. Clearing it is safe without the
+                // lock's data; it is an atomic.
+                Err(_) => {
+                    self.draining
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    self.returned.notify_all();
+                    return Err(opened);
+                }
+            };
+        }
+    }
+}
+
+/// Holds a [`ReadPool`] shut. Dropping it is the ONLY way lending resumes, so a
+/// panic between the drain and the TRUNCATE cannot leave the pool closed.
+struct DrainGuard<'a> {
+    pool: &'a ReadPool,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        // Under the lock, so no borrower can be between its flag check and its
+        // `wait` when the wake-up goes out (it would miss it and sleep on).
+        let _g = self.pool.idle.lock();
+        self.pool
+            .draining
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.pool.returned.notify_all();
     }
 }
 
@@ -1398,6 +1517,74 @@ impl ShutdownCheckpoint {
     }
 }
 
+/// What a [`Store::truncate_drained`] did (WAL-1).
+///
+/// Three outcomes, and the two skips are told apart because they mean
+/// different things to whoever reads the log: a reader still out after the
+/// bound is a LONG READ, a writer mutex still held is a LONG WRITE. Neither is
+/// an error, and neither blocked anyone past the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainedTruncate {
+    /// The pool drained and the TRUNCATE ran. `report.busy != 0` is still
+    /// possible — a connection OUTSIDE the pool held a read mark.
+    Truncated {
+        /// How long the pool took to drain (zero for a store with no pool).
+        drained_in: std::time::Duration,
+        report: CheckpointReport,
+    },
+    /// `still_out` borrowed connections had not come back within the bound.
+    /// The pool is lending again; nothing was truncated.
+    SkippedReaders {
+        waited: std::time::Duration,
+        still_out: usize,
+    },
+    /// The pool drained but the write mutex stayed held past the bound.
+    SkippedWriter { waited: std::time::Duration },
+}
+
+impl DrainedTruncate {
+    /// The checkpoint's own numbers, when one ran.
+    pub fn report(&self) -> Option<&CheckpointReport> {
+        match self {
+            Self::Truncated { report, .. } => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Did this pass reclaim the WAL? `false` is what the keeper counts toward
+    /// its busy streak.
+    pub fn reclaimed(&self) -> bool {
+        self.report().is_some_and(|r| r.fully_reclaimed())
+    }
+
+    /// The result, as a word for a log line.
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Self::Truncated { .. } if self.reclaimed() => "truncated",
+            Self::Truncated { .. } => "busy",
+            Self::SkippedReaders { .. } => "skipped: readers still out at the bound",
+            Self::SkippedWriter { .. } => "skipped: write mutex held at the bound",
+        }
+    }
+}
+
+/// **TEST SEAM** (WAL-1; `test-seams` builds only): a POOLED read connection
+/// holding an open read transaction — a read mark on the WAL — until dropped.
+/// It is what a slow read in flight looks like to SQLite and to
+/// [`ReadPool::drain`], without needing a slow query to make one.
+#[cfg(any(test, feature = "test-seams"))]
+pub struct HeldRead(ReadConn<'static>);
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        // End the read transaction BEFORE the connection goes back to the
+        // pool (the `ReadConn` field drops after this body), so a returned
+        // connection never carries a read mark.
+        let _ = self.0.execute_batch("COMMIT");
+    }
+}
+
 impl CheckpointReport {
     /// Did this checkpoint fold back everything that was there to fold?
     ///
@@ -1486,6 +1673,9 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // WAL-1: a WAL the writer RESETS is cut back to this size, not left at
+        // its high-water mark. See [`JOURNAL_SIZE_LIMIT_BYTES`].
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(path.to_path_buf()),
@@ -1498,7 +1688,9 @@ impl Store {
                 idle: Mutex::new(Vec::new()),
                 opened: AtomicUsize::new(0),
                 returned: Condvar::new(),
+                draining: AtomicBool::new(false),
             })),
+            writer_wanted: Arc::new(AtomicBool::new(false)),
         };
         store.apply_schema(notice)?;
         Ok(store)
@@ -1543,6 +1735,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             // Reads fall back to the one (read-only) connection.
             reads: None,
+            writer_wanted: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1557,6 +1750,7 @@ impl Store {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             reads: None,
+            writer_wanted: Arc::new(AtomicBool::new(false)),
             path: None,
         };
         store.apply_schema(&|_| {})?;
@@ -1568,6 +1762,11 @@ impl Store {
     /// database comes through here.
     fn conn(&self) -> Result<MutexGuard<'_, Connection>> {
         DB_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // WAL-1: give way to a drained TRUNCATE that is reaching for the
+        // mutex. Bounded: the truncator clears the flag within the drain bound.
+        while self.writer_wanted.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         self.conn
             .lock()
             .map_err(|_| Error::Internal("store mutex poisoned".into()))
@@ -1636,8 +1835,12 @@ impl Store {
     /// one window where repeated hard kills genuinely compound), and leaves no
     /// `-wal`/`-shm` pair for a backup or a file copy to tear.
     ///
-    /// It is called on the way out of [`crate::run_daemon`] and, since
-    /// 2026-09-11, on an interval from [`crate::spawn_wal_keeper`].
+    /// It was called on the way out of [`crate::run_daemon`] and, from
+    /// a later release, on an interval from [`crate::spawn_wal_keeper`]. Since
+    /// WAL-1 the keeper calls [`Self::truncate_drained`] instead, because this
+    /// one, under load, blocks writes for its whole busy wait and still
+    /// reclaims nothing (`the_undrained_truncate_blocks_writes_for_the_5s_
+    /// busy_timeout_and_reclaims_nothing`).
     /// A failure is reported and never fatal: refusing to exit because the
     /// checkpoint failed would strand the port, which is the actual outage.
     ///
@@ -1679,6 +1882,123 @@ impl Store {
         let report = Self::truncate(&conn, wal_bytes_before, || self.wal_bytes())?;
         drop(conn);
         Ok(report)
+    }
+
+    /// `PRAGMA wal_checkpoint(PASSIVE)` on the write connection (WAL-1).
+    ///
+    /// Folds back every frame no reader still needs and RETURNS: PASSIVE never
+    /// invokes the busy handler, so a reader in flight costs it nothing but the
+    /// frames that reader pins. It does not shrink the file and it is not meant
+    /// to: it keeps `log_frames - checkpointed_frames` small, so that the
+    /// drained TRUNCATE (and the writer's own wrap) has little left to do in
+    /// the moment it gets. Holds the write mutex only for the fold.
+    pub fn checkpoint_passive(&self) -> Result<CheckpointReport> {
+        let wal_bytes_before = self.wal_bytes();
+        let conn = self.conn()?;
+        Self::wal_checkpoint(&conn, "PASSIVE", wal_bytes_before, || self.wal_bytes())
+    }
+
+    /// **TRUNCATE THE WAL BEHIND A BOUNDED READER DRAIN**.
+    ///
+    /// [`Self::checkpoint`] asks for TRUNCATE with the pool still lending and
+    /// the write mutex held, so under load it waits the writer's full 5 s
+    /// `busy_timeout` for a moment with no read marks — blocking every WRITE
+    /// for those 5 s — and then, as measured at every keeper pass on a large store,
+    /// returns `busy=1` with the file untouched. This makes the moment instead:
+    ///
+    /// 1. The read pool stops lending and waits, up to `bound`, for every
+    ///    borrowed connection to come back. Writers are NOT blocked meanwhile.
+    ///    Still out at the bound → [`DrainedTruncate::SkippedReaders`], the
+    ///    pool lends again, nothing else happened.
+    /// 2. The write mutex, within what is left of `bound`. Still held →
+    ///    [`DrainedTruncate::SkippedWriter`].
+    /// 3. TRUNCATE with a short `busy_timeout` ([`DRAINED_TRUNCATE_BUSY_MS`]):
+    ///    the pool's own readers are zero, so only an OUTSIDE connection can
+    ///    still hold a mark, and that one is reported busy, not waited for.
+    ///
+    /// A reader that arrives during the drain therefore waits at most `bound`
+    /// plus one TRUNCATE, and a writer waits at most one TRUNCATE.
+    pub fn truncate_drained(&self, bound: std::time::Duration) -> Result<DrainedTruncate> {
+        let started = std::time::Instant::now();
+        let wal_bytes_before = self.wal_bytes();
+        let _drained = match &self.reads {
+            Some(pool) => match pool.drain(bound) {
+                Ok(guard) => Some(guard),
+                Err(still_out) => {
+                    return Ok(DrainedTruncate::SkippedReaders {
+                        waited: started.elapsed(),
+                        still_out,
+                    })
+                }
+            },
+            // No pool (in memory, or a read-only open): the write connection
+            // is the only connection, and there is nothing to drain.
+            None => None,
+        };
+        let drained_in = started.elapsed();
+        struct Wanted<'a>(&'a AtomicBool);
+        impl Drop for Wanted<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.writer_wanted
+            .store(true, std::sync::atomic::Ordering::Release);
+        let wanted = Wanted(&self.writer_wanted);
+        let conn = loop {
+            match self.conn.try_lock() {
+                Ok(c) => break c,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(Error::Internal("store mutex poisoned".into()))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if started.elapsed() >= bound {
+                        return Ok(DrainedTruncate::SkippedWriter {
+                            waited: started.elapsed(),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+        drop(wanted);
+        DB_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let previous: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        conn.pragma_update(None, "busy_timeout", DRAINED_TRUNCATE_BUSY_MS)?;
+        let out = Self::truncate(&conn, wal_bytes_before, || self.wal_bytes());
+        // Restore before anything can return: the writer's 5 s is what every
+        // ordinary write relies on.
+        let restored = conn.pragma_update(None, "busy_timeout", previous);
+        drop(conn);
+        let report = out?;
+        restored?;
+        Ok(DrainedTruncate::Truncated { drained_in, report })
+    }
+
+    /// The write connection's `journal_size_limit`, read off SQLite (WAL-1).
+    /// See [`JOURNAL_SIZE_LIMIT_BYTES`].
+    pub fn journal_size_limit(&self) -> Result<i64> {
+        let conn = self.conn()?;
+        Ok(conn.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
+    }
+
+    /// **TEST SEAM** (WAL-1): borrow a pooled read connection and hold a read
+    /// transaction on it until the returned [`HeldRead`] drops. Errors on a
+    /// store with no pool.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold_pooled_read(&self) -> Result<HeldRead> {
+        let Some(pool) = &self.reads else {
+            return Err(Error::Internal("this store has no read pool".into()));
+        };
+        let conn = pool.checkout()?;
+        let held = HeldRead(ReadConn {
+            pooled: Some((pool.clone(), Some(conn))),
+            writer: None,
+        });
+        held.0.execute_batch("BEGIN")?;
+        held.0
+            .query_row("SELECT count(*) FROM threads", [], |r| r.get::<_, i64>(0))?;
+        Ok(held)
     }
 
     /// **THE SHUTDOWN CHECKPOINT, WITH A CEILING ON HOW LONG IT WILL WAIT.**
@@ -3331,6 +3651,51 @@ impl Store {
         let rows = stmt.query_map(params![limit as i64], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Error::from)
+    }
+
+    /// **[`Self::recent_threads`], NARROWED TO THE THREADS SOME FACE STARTED** —
+    /// `settings_json` `$.app_id` one of `apps` (`crate::shapes::recent::FACE_APPS`).
+    /// The durable half of `threads/recent-updates`' face filter; the live half
+    /// is the fold's `faces` set, seeded by [`Self::threads_in_apps`] below.
+    ///
+    /// Same two columns and the same order. **Not served by an index**: the app
+    /// id lives inside the settings blob, so this parses `settings_json` on every
+    /// spoken-in row, which costs about twice the unfiltered form. Once per
+    /// epoch, never per event.
+    pub fn recent_threads_in(&self, limit: usize, apps: &[&str]) -> Result<Vec<(String, String)>> {
+        let conn = self.read()?;
+        let sql = format!(
+            "SELECT id, last_user_input_at FROM threads
+              WHERE last_user_input_at IS NOT NULL
+                AND {}
+              ORDER BY last_user_input_at DESC LIMIT ?1",
+            app_in(apps, 2)
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![];
+        let limit = limit as i64;
+        args.push(&limit);
+        for a in apps {
+            args.push(a);
+        }
+        let rows = stmt.query_map(args.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Error::from)
+    }
+
+    /// **EVERY THREAD WHOSE `app_id` IS ONE OF `apps`**, spoken in or not —
+    /// ids only. Seeds `threads/recent-updates`' live face filter once per
+    /// epoch.
+    pub fn threads_in_apps(&self, apps: &[&str]) -> Result<Vec<String>> {
+        let conn = self.read()?;
+        let sql = format!("SELECT id FROM threads WHERE {}", app_in(apps, 1));
+        let mut stmt = conn.prepare(&sql)?;
+        let args: Vec<&dyn rusqlite::ToSql> = apps.iter().map(|a| a as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(args.as_slice(), |r| r.get::<_, String>(0))?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Error::from)
     }
@@ -6835,4 +7200,15 @@ mod quiet_reads {
         sweep_read_dirs(b, me);
         assert!(!alive.exists());
     }
+}
+
+/// `settings_json`'s `$.app_id` is one of the parameters numbered from `?first`.
+/// A blob that is not valid JSON has no app and so is in no app set. An empty
+/// `apps` matches nothing (`IN ()` is legal SQLite and false).
+fn app_in(apps: &[&str], first: usize) -> String {
+    let marks: Vec<String> = (0..apps.len()).map(|i| format!("?{}", i + first)).collect();
+    format!(
+        "(CASE WHEN json_valid(settings_json) THEN json_extract(settings_json, '$.app_id') END) IN ({})",
+        marks.join(", ")
+    )
 }

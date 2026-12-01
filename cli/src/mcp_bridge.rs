@@ -28,8 +28,11 @@
 //! `ping` and `tools/list` itself from the compiled catalogue
 //! (`soup_door::catalogue`), so a session starts and sees every tool, and
 //! answers every `tools/call` with the typed refusal `service_down` naming
-//! the command that starts it. Nothing is read from a soup in the bridge:
-//! there is one way to a soup, through the service. A service that goes
+//! the command that starts it, except `soup_put`: that one the bridge lands
+//! itself, the way `cauldron soup import` writes offline, under the same
+//! grant, and says so (`crate::mcp_offline`; #10: an offload "must work
+//! whether the Cauldron is running or not"). Nothing is READ from a soup in
+//! the bridge: reads go through the service only. A service that goes
 //! away while a call is in flight (the connection lost after the request
 //! went out: killed, or crashed, mid-wait or mid-write) is answered the
 //! same way, `service_down` with the start command; a call that writes is
@@ -274,6 +277,14 @@ impl Unusable {
 }
 
 impl Bridge {
+    /// The context as it went out on `msg` (`_ctx`, set by [`Ctx::apply`]).
+    fn ctx_for(&self, msg: &Value) -> Ctx {
+        match msg.pointer(&format!("/params/arguments/{CTX_KEY}")).and_then(Value::as_object) {
+            Some(m) => Ctx(m.clone()),
+            None => self.ctx.clone(),
+        }
+    }
+
     fn write(&self, v: &Value) {
         let mut v = v.clone();
         // An `initialize` answer (it alone carries `instructions`) of a
@@ -340,6 +351,13 @@ impl Bridge {
                 self.write(&v)
             }
             Relayed::Nothing => {}
+            // A soup_put lands all the same (`crate::mcp_offline`); every
+            // other call is refused.
+            Relayed::Down(why) if crate::mcp_offline::is_put(&msg) => {
+                if let Some(v) = crate::mcp_offline::answer(e, &self.ctx_for(&msg), &msg, &why) {
+                    self.write(&v);
+                }
+            }
             Relayed::Down(why) => {
                 if let Some(v) = answer_down(&e.name, &why, &msg) {
                     self.write(&v);
@@ -537,8 +555,9 @@ impl Down {
             ),
             instructions: format!(
                 "This is cauldron's MCP door to the soups of environment `{env}`, answered by its stdio bridge because the \
-                 `mcp` service is not running: every tool call is refused as `service_down` until the owner starts it \
-                 (`{}`). Every cauldron is closed to the door until its owner grants it from a terminal (`cauldron mcp \
+                 `mcp` service is not running: soup_put still lands (the bridge writes the batch itself, all or nothing, \
+                 under the same grant, and its answer says `offline`; `partial` needs the service), and every other tool \
+                 call is refused as `service_down` until the owner starts it (`{}`). Every cauldron is closed to the door until its owner grants it from a terminal (`cauldron mcp \
                  grant`). A refusal is a tool result with isError and a typed code: read it; it is never an absence.",
                 crate::mcp_door::start_command(env)
             ),

@@ -842,8 +842,8 @@ impl Live {
             return Err("the threads daemon is not connected right now".into());
         }
         let verb = match &v {
-            crate::acts::AccountVerb::LoginBegin { .. } => "begin",
-            crate::acts::AccountVerb::LoginComplete { .. } => "complete",
+            crate::acts::AccountVerb::LoginPrepare { .. } => "prepare",
+            crate::acts::AccountVerb::LoginSettle { .. } => "settle",
             crate::acts::AccountVerb::LoginCancel { .. } => "cancel",
             crate::acts::AccountVerb::InPool { .. } => "in_pool",
         };

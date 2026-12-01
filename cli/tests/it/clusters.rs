@@ -270,6 +270,63 @@ fn cl4_a_region_a_cluster_and_its_claim_land_as_one_write_or_not_at_all() {
     assert_eq!(doc["outcome"], "landed", "{doc}");
 }
 
+/// `--agent` is a label the caller gives itself. It may not take a name real
+/// provenance uses (refused before anything is written), and the change feed
+/// shows it as declared by the caller. The default, `outside-agent`, written
+/// when no label is given, is marked as well: whatever the command line
+/// writes there is unchecked.
+#[test]
+fn cl14_an_agent_label_is_declared_by_the_caller_and_may_not_take_a_reserved_name() {
+    let s = scratch("cl14");
+    assert_eq!(run(&s, &["create", "kb", "--env", "dev"]).rc, 0);
+    let cur = soup(&s, &["changes"]).json()["cursor"].as_str().unwrap().to_string();
+    // The names, and spellings that only look like them: zero-width space,
+    // byte-order mark, word joiner, Cyrillic і and о, fullwidth letters.
+    for label in [
+        "ripple", "Ripple:run-7", "mcp:claude-code", "owner", "\u{200B}ripple", "\u{FEFF}owner", "\u{2060}mcp",
+        "r\u{0456}pple", "\u{043E}wner", "\u{FF52}\u{FF49}\u{FF50}\u{FF50}\u{FF4C}\u{FF45}",
+    ] {
+        let o = import(&s, "r.json", json!([region("r1", "Releases")]), &["--remint", "--agent", label]);
+        assert_ne!(o.rc, 0, "{label}: {}", o.out);
+        assert!(o.err.contains("--agent") && o.err.contains("Nothing was written"), "{label}: {}", o.err);
+    }
+    let d = soup(&s, &["changes", "--since", &cur]).json();
+    assert_eq!(d["changes"], json!([]), "a refused label wrote nothing: {d}");
+    land(&s, "a.json", json!([region("r1", "Releases"), cluster("k1", "Shipping", &[])]));
+    let o = import(&s, "b.json", json!([region("r2", "Packaging")]), &["--remint", "--agent", "my-script"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let o = soup(&s, &["claim", "CL-1", "R-2", "--agent", "ripple"]);
+    assert_ne!(o.rc, 0, "a claim's label is checked too: {}", o.out);
+    assert_eq!(soup(&s, &["claim", "CL-1", "R-2", "--agent", "planner"]).rc, 0);
+    let d = soup(&s, &["changes", "--since", &cur]).json();
+    let by: Vec<(Value, Value)> =
+        d["changes"].as_array().unwrap().iter().map(|c| (c["by"].clone(), c["by_declared_by_caller"].clone())).collect();
+    assert_eq!(
+        by,
+        [(json!("outside-agent"), json!(true)), (json!("my-script"), json!(true)), (json!("planner"), json!(true))],
+        "{d}"
+    );
+}
+
+/// A word wholly in one non-Latin script is a label like any other, even
+/// when its letters fold to a reserved name (`мир`, Russian "world", folds
+/// to `mcp`): it lands, marked as declared. The same word with a Latin
+/// letter in it (`мcр`) is an imitation and is refused.
+#[test]
+fn cl15_a_real_word_in_another_script_lands_and_an_imitation_does_not() {
+    let s = scratch("cl15");
+    assert_eq!(run(&s, &["create", "kb", "--env", "dev"]).rc, 0);
+    let cur = soup(&s, &["changes"]).json()["cursor"].as_str().unwrap().to_string();
+    let o = import(&s, "m.json", json!([region("r1", "Releases")]), &["--remint", "--agent", "\u{43C}c\u{440}"]);
+    assert_ne!(o.rc, 0, "an imitation landed: {}", o.out);
+    let o = import(&s, "w.json", json!([region("r1", "Releases")]), &["--remint", "--agent", "\u{43C}\u{438}\u{440}"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let d = soup(&s, &["changes", "--since", &cur]).json();
+    let by: Vec<(Value, Value)> =
+        d["changes"].as_array().unwrap().iter().map(|c| (c["by"].clone(), c["by_declared_by_caller"].clone())).collect();
+    assert_eq!(by, [(json!("\u{43C}\u{438}\u{440}"), json!(true))], "{d}");
+}
+
 #[test]
 fn cl5_soup_claim_claims_releases_and_says_so_again_without_writing() {
     let s = scratch("cl5");
@@ -649,4 +706,53 @@ fn cl13_a_refused_first_cluster_import_adds_no_pool() {
     assert!(!soup_dir.join(".adding-cauldron").exists());
     land(&s, "ok.json", json!([region("r1", "Releases"), cluster("k1", "Shipping", &["r1"])]));
     assert_eq!(pools(&soup_dir), ["cauldron.db", "spine.db", "ws.db"]);
+}
+
+/// **The kept history, read whole with `--detail`**, from a soup written by
+/// `$CAULDRON_OLDER_WRITER_BIN` (any older `cauldron`, e.g. 0.1.18's: what
+/// `detail` reads is the record every release writes, nothing stored for it)
+/// or, unset, by this build: `start` reads from the first write; a record
+/// that supersedes another shows that edge as a `link` delta of kind
+/// `supersedes`; a citation is a `set` of its field; no value is shown; the
+/// writer is named; and without `--detail` the answer is as it was.
+#[test]
+fn cl14_soup_changes_detail_reads_the_kept_history() {
+    let s = scratch("cl12");
+    let writer = std::env::var("CAULDRON_OLDER_WRITER_BIN").unwrap_or_else(|_| CAULDRON.to_string());
+    let w = |args: &[&str]| {
+        let mut a = args.to_vec();
+        a.extend_from_slice(&["--env", "dev", "--cauldron", "kb"]);
+        let o = run_with(&writer, &s, &a);
+        assert_eq!(o.rc, 0, "{writer} {args:?}: {}{}", o.out, o.err);
+        o.json()
+    };
+    assert_eq!(run_with(&writer, &s, &["create", "kb", "--env", "dev"]).rc, 0);
+    let task = |label: &str, handle: &str| json!({"id": label, "type": "task", "state": "ready", "handle": handle, "edges": [{"kind": "in_region", "to": "r1"}]});
+    let mut b = task("b", "Cl12 second version");
+    b["edges"].as_array_mut().unwrap().push(json!({"kind": "supersedes", "to": "a"}));
+    let p = s.file("h.json", &json!([region("r1", "Releases"), task("a", "Cl12 first version"), b]));
+    let landed = w(&["soup", "import", p.to_str().unwrap(), "--remint"]);
+    let (a, b) = (landed["id_map"]["a"].as_str().unwrap().to_string(), landed["id_map"]["b"].as_str().unwrap().to_string());
+    w(&["soup", "cite", &b, "--add", r#"{"kind":"url","url":"https://example.com/cl12-value"}"#]);
+
+    let start = soup(&s, &["changes"]).json()["start"].as_str().unwrap().to_string();
+    assert!(start.ends_with(".0.0"), "{start}");
+    let d = soup(&s, &["changes", "--since", &start, "--detail"]).json();
+    println!("cl14 (written by {writer}): {d}");
+    let ch = d["changes"].as_array().unwrap();
+    assert_eq!((ch[0]["seq"].clone(), d["more"].clone()), (json!(1), json!(false)), "{d}");
+    let made = ch.iter().find(|c| c["op"] == "create").expect("the import's create");
+    assert_eq!(made["writer"]["class"], "agent", "{made}");
+    let ds = made["deltas"].as_array().unwrap();
+    let sup = ds.iter().find(|x| x["kind"] == "supersedes").expect("the supersedes delta");
+    assert_eq!((sup["op"].clone(), sup["from"].clone(), sup["to"].clone()), (json!("link"), json!(b), json!(a)), "{made}");
+    assert!(ds.iter().any(|x| x["op"] == "create" && x["id"] == json!(a) && x["type"] == "task"), "{made}");
+    let cite = ch.last().unwrap();
+    assert_eq!(cite["op"], "update", "{cite}");
+    assert!(cite["deltas"].as_array().unwrap().iter().any(|x| x["op"] == "set" && x["id"] == json!(b)), "{cite}");
+    let all_deltas: String = ch.iter().map(|c| c["deltas"].to_string()).collect();
+    assert!(!all_deltas.contains("Cl12") && !all_deltas.contains("cl12-value"), "no value in a delta: {all_deltas}");
+    let plain = soup(&s, &["changes", "--since", &start]).json();
+    assert!(plain["changes"].as_array().unwrap().iter().all(|c| c.get("deltas").is_none() && c.get("writer").is_none()), "{plain}");
+    assert_eq!(plain["start"], json!(start));
 }

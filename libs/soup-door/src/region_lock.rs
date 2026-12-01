@@ -97,6 +97,12 @@ pub fn load(c: &env::Cauldron) -> Result<env::region_locks::Table> {
     })
 }
 
+/// The ripples journal of the cauldron's environment: where
+/// [`live_ripple_runs`] reads which runs may be live.
+pub fn journal_path(c: &env::Cauldron) -> std::path::PathBuf {
+    ripples_journal(c)
+}
+
 /// The ripples journal of the cauldron's environment.
 fn ripples_journal(c: &env::Cauldron) -> std::path::PathBuf {
     c.data_root.join("ripples").join("runs.jsonl")

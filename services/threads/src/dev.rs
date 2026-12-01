@@ -1006,6 +1006,10 @@ fn ensure_thread(store: &Store, id: &str, account: &str, r: &mut SeedReport) -> 
     // No injected preamble: the seeded ledger should read as what was written,
     // not as what a prompt builder would have added to it.
     settings.injection = crate::settings::Injection::NOTHING;
+    // A FACE's thread: `threads/recent-updates` orders only threads a face
+    // started (`shapes::recent::FACE_APPS`), and a dev daemon whose band is
+    // empty gives a face nothing to draw.
+    settings.app_id = Some("harness-tui".to_string());
     let settings_json = serde_json::to_string(&settings)
         .map_err(|e| Error::Config(format!("serialising dev thread settings: {e}")))?;
 

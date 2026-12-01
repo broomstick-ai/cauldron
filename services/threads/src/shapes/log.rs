@@ -713,6 +713,46 @@ impl Shape<Input> for Log {
         true
     }
 
+    /// **WHAT A FULL FIFO MAY DO WITH EACH INPUT** (R9.BP1) — see
+    /// [`shapewire::hub::Overflow`]. EXHAUSTIVE, WITH NO `_` ARM, like the fold
+    /// beside it, so a new input variant is a compile error here too.
+    ///
+    /// A ledger event is an APPEND to its thread's window, so it cannot coalesce:
+    /// the thread is the dirty key, refreshed by `hydrates_key` (one statement).
+    /// Every other input folds to nothing here.
+    fn overflow(input: &Stamped<Input>) -> shapewire::hub::Overflow {
+        use shapewire::hub::Overflow;
+        match &input.value {
+            Input::Push(Push::Event(se)) => Overflow::Key(se.thread_id.clone()),
+            Input::Push(Push::Status { .. })
+            | Input::Push(Push::Liveness { .. })
+            | Input::Push(Push::Progress { .. })
+            | Input::Push(Push::Lifecycle(_))
+            | Input::Push(Push::Info { .. })
+            | Input::Fact(Fact::Beat { .. })
+            | Input::Fact(Fact::GaugeObserved { .. })
+            | Input::Fact(Fact::LimitRecorded { .. })
+            | Input::Fact(Fact::LimitCleared { .. })
+            | Input::Fact(Fact::PoolShare { .. })
+            | Input::Fact(Fact::AccountDisabled { .. })
+            | Input::Fact(Fact::LoginHealth { .. })
+            | Input::Fact(Fact::CredentialChanged { .. })
+            | Input::Fact(Fact::AccountRegistered { .. })
+            | Input::Fact(Fact::AccountRemoved { .. })
+            | Input::Fact(Fact::Pressure { .. })
+            | Input::Fact(Fact::ThreadHeader { .. })
+            | Input::Fact(Fact::ThreadSettings { .. })
+            | Input::Fact(Fact::ThreadPlacement { .. })
+            | Input::Fact(Fact::ThreadSeen { .. })
+            | Input::Fact(Fact::ThreadCompaction { .. })
+            | Input::Fact(Fact::ThreadQueue { .. })
+            | Input::Fact(Fact::ThreadChildren { .. })
+            | Input::Fact(Fact::ThreadRolled { .. })
+            | Input::Fact(Fact::WarningsSampled { .. })
+            | Input::Fact(Fact::ThreadSubagents { .. })
+            | Input::Fact(Fact::ThreadChildActivity { .. }) => Overflow::Irrelevant,
+        }
+    }
     /// **EXHAUSTIVE, WITH NO `_` ARM**, so a new `Push` or `Fact` variant is a
     /// compile error here rather than a silent drop.
     ///

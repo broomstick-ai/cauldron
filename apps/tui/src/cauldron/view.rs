@@ -34,6 +34,7 @@ fn draw_face(frame: &mut Frame, app: &mut App) {
     // each frame, is what makes the switch live.
     palette::set_theme(app.theme());
     app.hits.clear();
+    app.select.clear_soft();
     let area = frame.area();
     // V1.1: two tab bars, the global one on top and the environment's
     // under it.
@@ -587,6 +588,14 @@ fn draw_dash(frame: &mut Frame, app: &mut App, area: Rect) {
                 tips = t;
             }
             (l, r, z)
+        }
+        CTab::Summary => {
+            let at = crate::cauldron::summary::SUMMARY_ROW;
+            let v = crate::cauldron::summary::view(&app.summary, w);
+            if app.rows[at] >= v.items.len() {
+                app.rows[at] = v.items.len().saturating_sub(1);
+            }
+            (v.lines, v.items, Vec::new())
         }
         CTab::Cauldron | CTab::Threads => unreachable!("drawn by draw_surface and draw_threads"),
     };
@@ -1162,16 +1171,28 @@ fn draw_modal_body(frame: &mut Frame, app: &mut App, area: Rect) {
             let inner = modal_box(frame, app, area, w, lines.len() as u16 + 4, &title);
             frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
         }
-        // V1.6: a login through the threads daemon. The code he types is
-        // drawn as one dot a character — never as itself.
+        // V1.6, #30: a login THIS face runs (the threads daemon prepares and
+        // checks it). Every step is words on screen — selectable and copyable
+        // like any other text (#34) — and the login script's own last lines
+        // are shown under it while it runs. The code he types is drawn as one
+        // dot a character — never as itself.
         Modal::Login { title, stage, code, .. } => {
             use crate::cauldron::accounts::{stage_lines, LoginStage};
-            let w = 72u16.min(area.width.saturating_sub(4));
+            let w = 84u16.min(area.width.saturating_sub(4));
             let tw = (w as usize).saturating_sub(6).max(10);
             let mut lines: Vec<Line> = Vec::new();
-            for (text, alarm) in stage_lines(&stage) {
-                for r in wrap_plain(&text, tw) {
-                    lines.push(Line::from(Span::styled(r, if alarm { palette::red() } else { palette::ink() })));
+            // Rows that only continue the row above (a long sign-in
+            // address cut to fit) are marked, so a selection copies the text
+            // whole, not with the face's line breaks in it.
+            let mut soft: Vec<(usize, &'static str)> = Vec::new();
+            for (text, alarm) in stage_lines(&stage, &app.login_bounds) {
+                for para in text.split('\n') {
+                    for (r, joiner) in wrap_joined(para, tw) {
+                        if let Some(j) = joiner {
+                            soft.push((lines.len(), j));
+                        }
+                        lines.push(Line::from(Span::styled(r, if alarm { palette::red() } else { palette::ink() })));
+                    }
                 }
             }
             let hint = match &stage {
@@ -1181,14 +1202,35 @@ fn draw_modal_body(frame: &mut Frame, app: &mut App, area: Rect) {
                         Span::styled("•".repeat(code.chars().count()), palette::ink()),
                         Span::styled("▏", palette::amber()),
                     ]));
-                    "Enter sign in · Esc cancel the login"
+                    "Enter sign in · Esc cancel the login · drag over text to copy it"
                 }
-                LoginStage::Done { .. } => "Enter or Esc close",
+                LoginStage::Done { .. } => "Enter or Esc close · drag over text to copy it",
+                LoginStage::Verifying { .. } => "Esc close (the check still finishes)",
                 _ => "Esc cancel the login",
             };
+            if matches!(stage, LoginStage::Running { .. } | LoginStage::AwaitCode { .. } | LoginStage::Exchanging { .. }) {
+                let said = app.login_said(5);
+                if !said.is_empty() {
+                    lines.push(Line::default());
+                    lines.push(Line::from(Span::styled("the login script says:", palette::muted())));
+                    for l in said {
+                        for (r, joiner) in wrap_joined(&l, tw) {
+                            if let Some(j) = joiner {
+                                soft.push((lines.len(), j));
+                            }
+                            lines.push(Line::from(Span::styled(r, palette::muted())));
+                        }
+                    }
+                }
+            }
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(hint, palette::muted())));
             let inner = modal_box(frame, app, area, w, lines.len() as u16 + 4, &title);
+            for (i, j) in soft {
+                if (i as u16) < inner.height {
+                    app.select.mark_soft(inner.y + i as u16, j);
+                }
+            }
             frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
         }
         Modal::NewCluster { parent, name, boundaries, at, caret, error } => {
@@ -1656,6 +1698,31 @@ pub(crate) fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// [`wrap_plain`] of one paragraph, each row after the first with how it
+/// joins the row above: `Some("")` when the cut fell inside a word, `Some(" ")`
+/// at a space. (A row that cannot be matched back is `None`: a line break.)
+pub(crate) fn wrap_joined(para: &str, width: usize) -> Vec<(String, Option<&'static str>)> {
+    let rows = wrap_plain(para, width);
+    let mut out = Vec::with_capacity(rows.len());
+    let mut rest = para;
+    let mut joiner: Option<&'static str> = None;
+    for (i, r) in rows.into_iter().enumerate() {
+        let j = if i == 0 { None } else { joiner };
+        joiner = None;
+        if let Some(after) = rest.strip_prefix(r.as_str()) {
+            if let Some(a) = after.strip_prefix(' ') {
+                rest = a;
+                joiner = Some(" ");
+            } else {
+                rest = after;
+                joiner = Some("");
+            }
+        }
+        out.push((r, j));
+    }
+    out
+}
+
 pub(crate) fn display_width(s: &str) -> usize {
     tui_render::compose::str_width(s)
 }
@@ -1725,15 +1792,21 @@ mod tests {
     fn d8_the_root_tabs_never_crop_at_60_columns() {
         for env in ["prod", "design"] {
             let mut a = app(env);
+            // Issue #11 added Summary to the bar: at 60 columns every tab is
+            // still whole and the environment still leads, its NAME cropped
+            // where the tabs leave it no room (the rule above); at 64 it is
+            // whole again.
             let (row, whole) = top(&mut a, 60);
             assert!(whole, "{env}: {row:?}");
-            assert!(row.ends_with("Cauldron|Threads|Status|Permissions|Settings"), "{env}: {row:?}");
-            assert!(row.trim_start().starts_with(&format!("{env} ")), "{env}: the environment leads, whole: {row:?}");
+            assert!(row.ends_with("Cauldron|Threads|Status|Permissions|Settings|Summary"), "{env}: {row:?}");
+            assert!(row.trim_start().starts_with(&env[..2]), "{env}: the environment leads: {row:?}");
+            let (row, whole) = top(&mut a, 64);
+            assert!(whole && row.trim_start().starts_with(&format!("{env} ")), "{env}: the environment leads, whole: {row:?}");
             let (row, whole) = bar_row(&mut a, 60, 0);
             assert!(whole && row.ends_with("TUI | Devices | Providers | Accounts"), "{env}: {row:?}");
             // Wide, the roomy strip it always had.
             let (row, whole) = top(&mut a, 120);
-            assert!(whole && row.ends_with("Cauldron | Threads | Status | Permissions | Settings"), "{env}: {row:?}");
+            assert!(whole && row.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{env}: {row:?}");
         }
     }
 

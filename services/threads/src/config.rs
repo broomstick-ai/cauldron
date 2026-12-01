@@ -275,6 +275,14 @@ pub struct Config {
     /// login identity no longer matches.
     #[serde(default = "default_gauge_bar_pct")]
     pub gauge_bar_pct: f64,
+    /// **WHICH APP IDS ARE FACES** — replaces the compiled
+    /// [`crate::settings::FACE_APPS`] for the recents window
+    /// (`threads/recent-updates`), so a new face, or a renamed app id, is
+    /// admitted by a config change and a restart instead of a rebuild. Absent
+    /// means the compiled list. An empty list, or a blank entry, is refused at
+    /// load: a daemon that admits no face would empty every face's recents.
+    #[serde(default)]
+    pub face_apps: Option<Vec<String>>,
 }
 
 /// 3600 — the IDLE cadence, one whole-pool sweep an hour. Justified in full on
@@ -356,6 +364,7 @@ impl Default for Config {
             // OFF: the repaired liveness accounting is observed, not acted on.
             turn_end_waits_for_subagents: false,
             gauge_bar_pct: default_gauge_bar_pct(),
+            face_apps: None,
         }
     }
 }
@@ -363,7 +372,26 @@ impl Default for Config {
 impl Config {
     /// Parse from TOML text.
     pub fn from_toml(s: &str) -> Result<Self> {
-        toml::from_str(s).map_err(|e| Error::Config(format!("parsing config.toml: {e}")))
+        let c: Self = toml::from_str(s).map_err(|e| Error::Config(format!("parsing config.toml: {e}")))?;
+        if let Some(apps) = &c.face_apps {
+            if apps.is_empty() || apps.iter().any(|a| a.trim().is_empty()) {
+                return Err(Error::Config(
+                    "config.toml: face_apps must name at least one app id and no blank one \
+                     (leave the key out for the compiled list)"
+                        .into(),
+                ));
+            }
+        }
+        Ok(c)
+    }
+
+    /// The app ids this daemon counts as faces: [`Config::face_apps`] when set,
+    /// otherwise [`crate::settings::FACE_APPS`].
+    pub fn face_apps(&self) -> Vec<&str> {
+        match &self.face_apps {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => crate::settings::FACE_APPS.to_vec(),
+        }
     }
 
     /// Load from a path; **a missing file is an EMPTY file, not `Default`.**
@@ -540,5 +568,15 @@ mod missing_file_tests {
         assert_eq!(legacy.chassis_port, DEFAULT_CHASSIS_PORT, "`port` must not move the bound port");
         let both = Config::from_toml("port = 3651\nchassis_port = 4999\n").unwrap();
         assert_eq!(both.chassis_port, 4999, "the file IS read — `chassis_port` lands");
+    }
+
+    /// **`face_apps` REPLACES THE COMPILED LIST, AND AN EMPTY ONE IS REFUSED.**
+    #[test]
+    fn face_apps_replaces_the_compiled_list_and_an_empty_one_is_refused() {
+        assert_eq!(Config::from_toml("").unwrap().face_apps(), crate::settings::FACE_APPS.to_vec());
+        let c = Config::from_toml("face_apps = [\"aui\", \"phone\"]\n").unwrap();
+        assert_eq!(c.face_apps(), vec!["aui", "phone"]);
+        assert!(Config::from_toml("face_apps = []\n").is_err(), "an empty list would admit no face");
+        assert!(Config::from_toml("face_apps = [\"aui\", \" \"]\n").is_err(), "a blank app id");
     }
 }

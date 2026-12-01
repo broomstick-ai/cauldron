@@ -92,6 +92,8 @@ mod mcp_door;
 mod merge;
 // `cauldron mcp stdio`: the bridge Claude Code launches.
 mod mcp_bridge;
+// #10 flow 1: `soup_put` landed by the bridge while the `mcp` service is down.
+mod mcp_offline;
 // The owner acts' one gate (`env::owner_acts`), on the command line.
 mod owner_acts;
 /// `cauldron soup grammar`: a cauldron's grammars, and user-defined ones.

@@ -336,6 +336,47 @@ mod tests {
         assert!(!sets("# K=1", "K"));
     }
 
+    /// The opt-in every suite in this repo uses before it reaches a keychain:
+    /// `CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1`. Without it the test says what it
+    /// would have touched and passes without doing it.
+    fn real_keychain_allowed(would: &str) -> bool {
+        if std::env::var_os("CAULDRON_TEST_ALLOW_REAL_KEYCHAIN").is_some_and(|v| v == "1") {
+            return true;
+        }
+        eprintln!("NOT RUN: this would {would}. Set CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1 to allow it.");
+        false
+    }
+
+    /// Every test in this file that creates or opens a keychain through the
+    /// Security framework passes the opt-in gate before it does. Read from the
+    /// source, so checking it reaches no keychain: a test that ran the
+    /// ungated code to prove the gate would be the thing the gate forbids.
+    #[test]
+    fn every_keychain_test_here_is_opt_in() {
+        let src = include_str!("route.rs");
+        let tests = &src[src.find("mod tests {").expect("the tests module")..];
+        let mut seen = 0;
+        for body in tests.split("\n    fn ").skip(1) {
+            let body = body.split("\n    }\n").next().unwrap_or(body);
+            let name = body.split('(').next().unwrap_or("?");
+            let touch = ["CreateOptions", "SystemKeychain::in_file", "SecKeychain::"]
+                .iter()
+                .filter_map(|m| body.find(m))
+                .min();
+            let Some(touch) = touch else { continue };
+            if name == "every_keychain_test_here_is_opt_in" {
+                continue;
+            }
+            seen += 1;
+            let gate = body.find("real_keychain_allowed(");
+            assert!(
+                gate.is_some_and(|g| g < touch),
+                "{name} reaches a keychain without first asking real_keychain_allowed()"
+            );
+        }
+        assert!(seen > 0, "found no keychain test, so this check would measure nothing");
+    }
+
     /// G5 at the REAL keychain path (V1.8-I F4): `SystemKeychain::set`, the
     /// code the face runs, stores the item — and updates it in place — in a
     /// throwaway keychain file, and no argv this module spawned holds either
@@ -344,6 +385,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn g5_the_system_keychain_stores_in_place_and_no_argv_holds_the_value() {
+        if !real_keychain_allowed("create a throwaway keychain file through securityd (the Security framework) and store two items in it") {
+            return;
+        }
         use security_framework::os::macos::keychain::CreateOptions;
         let d = scratch();
         let kc = CreateOptions::new().password("throwaway-test-keychain").prompt_user(false).create(d.join("t.keychain")).expect("create a throwaway keychain");

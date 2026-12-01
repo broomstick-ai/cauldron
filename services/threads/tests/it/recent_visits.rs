@@ -80,6 +80,8 @@ fn drain(f: &mut ConnFrames) -> Vec<Arc<ShapeFrame>> {
 fn a_thread(m: &ThreadManager, tmp: &std::path::Path) -> String {
     let mut s = ThreadSettings::new(tmp.to_string_lossy().to_string(), "fable".to_string());
     s.injection = threads::settings::Injection::NOTHING;
+    // A face's thread: `threads/recent-updates` orders only those.
+    s.app_id = Some("aui".to_string());
     m.create_thread(None, s).unwrap()
 }
 

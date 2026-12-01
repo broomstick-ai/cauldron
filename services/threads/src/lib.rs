@@ -99,6 +99,13 @@ pub mod health_check;
 /// **`/health` THAT CAN SAY NO** (R9.C6): a store-liveness heartbeat and the
 /// layer that answers `/health` 503 when it goes stale.
 pub mod liveness;
+/// **KC2: the ONE place that decides which `security` and which `claude` a
+/// process runs** — the real ones in production, never under test.
+pub mod keychain_program;
+mod keychain_ancestry;
+// `keychain_program` asks its parent module for the ancestry walk, so another
+// crate's tests can include that file with an ancestry stub of their own.
+use keychain_ancestry::{account_home, ancestors_hold_a_test_harness};
 pub mod ledger;
 pub mod login;
 pub mod managed;
@@ -150,6 +157,29 @@ pub fn build_manager(config: Config) -> Result<ThreadManager> {
     build_manager_noticing(config, &|_| {})
 }
 
+/// Boot-time WAL fold. Never fails the boot: a fold that
+/// cannot complete is logged and the daemon carries on exactly as before.
+fn boot_checkpoint(store: &Store) {
+    let before = store.wal_bytes();
+    if before < WAL_CHECKPOINT_FLOOR_BYTES {
+        return;
+    }
+    let t = std::time::Instant::now();
+    match store.checkpoint() {
+        // No frame counts here: `wal_checkpoint(TRUNCATE)` answers (0, 0, 0)
+        // once it has folded and reset the log, whatever it folded, so they
+        // would always read zero. The bytes before and after say what it did.
+        Ok(r) => tracing::warn!(
+            wal_bytes_before = before,
+            wal_bytes_after = r.wal_bytes_after,
+            busy = r.busy,
+            elapsed_ms = t.elapsed().as_millis() as u64,
+            "boot checkpoint: folded an oversized WAL before serving"
+        ),
+        Err(e) => tracing::warn!(error = %e, "boot checkpoint failed; continuing"),
+    }
+}
+
 /// [`build_manager`], telling `notice` before each store migration that has
 /// real work to do (R9.C7h; see `Store::open_noticing` and `crate::startup`).
 pub fn build_manager_noticing(config: Config, notice: &dyn Fn(&'static str)) -> Result<ThreadManager> {
@@ -158,6 +188,14 @@ pub fn build_manager_noticing(config: Config, notice: &dyn Fn(&'static str)) -> 
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| Error::Config(format!("creating {}: {e}", data_dir.display())))?;
     let store = Store::open_noticing(data_dir.join("threads.db"), notice)?;
+    // **FOLD AN OVERSIZED WAL BEFORE ANYTHING READS.**
+    // A WAL that survived a killed process (955 MB, once) makes every
+    // page read walk the WAL index, so budget metering, recovery and turn
+    // re-adoption hold the store for seconds each, every worker queues behind
+    // them, the runtime stalls, the supervisor kills the daemon at ~3 min, and
+    // the keeper (first tick at 300 s) never runs. Fold it here, off the
+    // reactor, while nothing else holds a connection.
+    boot_checkpoint(&store);
     let accounts_path = data_dir.join("accounts.toml");
     let mut registry = accounts::Registry::load(&accounts_path)?;
     // `registry.ensure_default()` USED TO RUN HERE, writing an `[accounts.default]`
@@ -398,6 +436,12 @@ pub async fn run_daemon(config: Config) -> Result<()> {
     // The drain door (R9.C7c) needs the manager after it moves into the server.
     let drain_door = spawn_drain_signals(manager.clone());
     let recovery_manager = manager.clone();
+    // #30: logins a previous run prepared and never settled are held
+    // again, so each is still judged and its parked copy never orphaned.
+    {
+        let logins = manager.logins.clone();
+        tokio::spawn(async move { logins.recover().await });
+    }
     // SH-A4: the attached-session pid reaper (`liveness::spawn_attach_reaper`).
     if let Some(period) = liveness::attach_reap_period_from_env() {
         let _reaper = liveness::spawn_attach_reaper(manager.clone(), period);
@@ -623,88 +667,182 @@ const SHUTDOWN_DRAIN_SECS: u64 = 45;
 /// [`Store::checkpoint_for_shutdown`].
 const SHUTDOWN_CHECKPOINT_BUDGET_SECS: u64 = 5;
 
-/// How often the WAL keeper folds the write-ahead log back and truncates it.
+/// How often the WAL keeper runs a PASSIVE checkpoint (WAL-1).
+///
+/// PASSIVE never waits on a reader and folds back only what no reader pins, so
+/// running it often costs one short hold of the write mutex and keeps the
+/// unfolded tail small for the TRUNCATE that follows it. It is also the keeper's
+/// tick: every other interval below is a multiple of this one.
+const WAL_PASSIVE_INTERVAL_SECS: u64 = 30;
+
+/// How often the WAL keeper attempts a drained TRUNCATE when the last one
+/// reclaimed the file.
 ///
 /// Five minutes is chosen against the cost of the operation, not against a
 /// growth rate: at the steady-state size (~4 MB, which is `wal_autocheckpoint`
-/// at 1000 pages) a TRUNCATE is milliseconds, so running it often is cheap and
-/// running it rarely is what let 87 MB accumulate.
+/// at 1000 pages) a TRUNCATE is milliseconds, and the drain in front of it
+/// parks readers for at most [`store::WAL_DRAIN_BOUND`].
 const WAL_CHECKPOINT_INTERVAL_SECS: u64 = 300;
 
-/// Below this, there is nothing worth taking the store mutex for.
+/// How often it tries again while the last attempt did NOT reclaim: a WAL
+/// that is not being reset grows for as long as nothing resets it, and 300 s
+/// of growth under load was measured at 70 MB on a large store.
+const WAL_RETRY_INTERVAL_SECS: u64 = 60;
+
+/// Below this, there is nothing worth draining the read pool for.
 ///
-/// Auto-checkpoint already holds the steady state near 4 MB. The keeper exists
-/// for the file that has grown PAST that and would otherwise stay grown, so it
-/// skips the ordinary case entirely rather than adding a log line every five
-/// minutes that says nothing.
+/// Auto-checkpoint already holds the steady state near 4 MB. The truncate
+/// exists for the file that has grown PAST that and would otherwise stay grown,
+/// so it skips the ordinary case entirely.
 const WAL_CHECKPOINT_FLOOR_BYTES: u64 = 8 * 1024 * 1024;
 
-/// A WAL still above this AFTER a truncate is a real problem, not a blip.
-///
-/// It means something is holding a read snapshot across checkpoints. Logged at
-/// WARN with the frame counts, because the whole lesson of the 87 MB episode is
-/// that a control which refuses quietly is a control nobody can act on.
-const WAL_ALARM_BYTES: u64 = 32 * 1024 * 1024;
+/// How many drained truncates in a row may fail to reclaim before the keeper
+/// says so at WARN. One is weather (a long read happened to be in flight);
+/// three in a row, at the retry interval, is a reader or a load that will not
+/// let the WAL go, and that is how the file grows without bound.
+const WAL_BUSY_WARN_STREAK: u32 = 3;
 
-/// Fold the WAL back on an interval, and say so when it does not work.
+/// The keeper's schedule and memory, separated from the loop so the decisions
+/// can be tested without a 30 s clock.
+#[derive(Debug, Default)]
+pub struct WalKeeperState {
+    /// Seconds since the last TRUNCATE attempt; `None` before the first.
+    since_truncate: Option<u64>,
+    /// Consecutive TRUNCATE attempts that did not reclaim.
+    busy_streak: u32,
+}
+
+impl WalKeeperState {
+    /// Advance by one tick and say whether a TRUNCATE is due, given the
+    /// current `-wal` size.
+    pub fn truncate_due(&mut self, tick_secs: u64, wal_bytes: u64) -> bool {
+        let since = self.since_truncate.map_or(u64::MAX, |s| s.saturating_add(tick_secs));
+        self.since_truncate = Some(since);
+        if wal_bytes < WAL_CHECKPOINT_FLOOR_BYTES {
+            return false;
+        }
+        let every = if self.busy_streak > 0 {
+            WAL_RETRY_INTERVAL_SECS
+        } else {
+            WAL_CHECKPOINT_INTERVAL_SECS
+        };
+        since >= every
+    }
+
+    /// Record an attempt. Returns the busy streak when it has reached
+    /// [`WAL_BUSY_WARN_STREAK`] — the caller's cue to WARN — else `None`.
+    pub fn attempted(&mut self, reclaimed: bool) -> Option<u32> {
+        self.since_truncate = Some(0);
+        if reclaimed {
+            self.busy_streak = 0;
+            return None;
+        }
+        self.busy_streak += 1;
+        (self.busy_streak >= WAL_BUSY_WARN_STREAK).then_some(self.busy_streak)
+    }
+
+    pub fn busy_streak(&self) -> u32 {
+        self.busy_streak
+    }
+}
+
+/// Keep the WAL bounded while the daemon runs, and say so when it cannot.
 ///
 /// **Why this exists.** `Store::checkpoint` ran only on the way out of
 /// [`run_daemon`], so the `-wal` file's high-water mark was permanent for the
-/// daemon's uptime. SQLite's own auto-checkpoint keeps the FRAME COUNT near
-/// `wal_autocheckpoint` but resets the write cursor in place — it never shrinks
-/// the file. One long transaction is therefore enough to inflate the file for
-/// days, and every WAL-index operation pays for the size.
+/// daemon's uptime. That once cost three days of growth to 87 MB, a health
+/// endpoint at 2.1s against tts's 0.03s, and finally a daemon too wedged to
+/// answer the SIGTERM whose checkpoint would have fixed it.
 ///
-/// On 2026-09-11 that cost three days of growth to 87 MB, a health endpoint at
-/// 2.1s against tts's 0.03s, and finally a daemon too wedged to answer the
-/// SIGTERM whose checkpoint would have fixed it — so the supervisor escalated
-/// to a kill, the checkpoint never ran, and the oversized WAL survived into the
-/// next boot. The loop below is the part that stops that from being silent.
+/// **Why it changed.** The first keeper ran a bare TRUNCATE every 300 s
+/// with the read pool still lending. Under load the pool's own readers overlap,
+/// so SQLite never got a moment with no read marks: the writer could not wrap
+/// the WAL and the TRUNCATE waited its 5 s holding the write mutex and returned
+/// `busy=1`. A large store reached 160 MB that way. Now:
+///
+/// * every [`WAL_PASSIVE_INTERVAL_SECS`], a PASSIVE checkpoint — never waits;
+/// * when the file is past the floor and a TRUNCATE is due, one behind a
+///   bounded reader drain ([`Store::truncate_drained`]) — the moment with no
+///   readers is made rather than waited for, and a drain that cannot finish in
+///   [`store::WAL_DRAIN_BOUND`] skips instead of blocking;
+/// * `journal_size_limit` on the writer ([`store::JOURNAL_SIZE_LIMIT_BYTES`]).
+///
+/// Every result is logged at DEBUG; [`WAL_BUSY_WARN_STREAK`] attempts in a row
+/// that did not reclaim are logged at WARN.
 pub fn spawn_wal_keeper(store: Store) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let period = std::time::Duration::from_secs(WAL_CHECKPOINT_INTERVAL_SECS);
+        // The first fold comes at 30 s, not 300 s, so an incarnation that
+        // dies young still gets one: the first tick is
+        // WAL_PASSIVE_INTERVAL_SECS = 30 s, and a fresh state makes a
+        // TRUNCATE due on that first tick whenever the file is past the floor.
+        let period = std::time::Duration::from_secs(WAL_PASSIVE_INTERVAL_SECS);
+        let mut state = WalKeeperState::default();
         loop {
             tokio::time::sleep(period).await;
 
-            // `checkpoint` is blocking and takes the store mutex; keep it off
-            // the async worker so a large fold cannot stall the reactor.
-            let store = store.clone();
-            let report =
-                match tokio::task::spawn_blocking(move || {
-                    if store.wal_bytes() < WAL_CHECKPOINT_FLOOR_BYTES {
-                        return Ok(None);
-                    }
-                    store.checkpoint().map(Some)
-                })
-                .await
-                {
-                    Ok(r) => r,
-                    // The blocking pool is gone, which happens during shutdown.
-                    // Nothing to report and nothing to fix.
-                    Err(_) => return,
-                };
-
-            match report {
-                Ok(None) => {}
-                Ok(Some(r)) if r.fully_reclaimed() && r.wal_bytes_after < WAL_ALARM_BYTES => {
-                    tracing::info!(
-                        log_frames = r.log_frames,
-                        wal_bytes_before = r.wal_bytes_before,
-                        wal_bytes_after = r.wal_bytes_after,
-                        "wal keeper: folded the WAL back and truncated it"
-                    );
-                }
-                Ok(Some(r)) => tracing::warn!(
+            // Both checkpoints are blocking; keep them off the async workers
+            // so a large fold cannot stall the reactor.
+            let s = store.clone();
+            let passive = match tokio::task::spawn_blocking(move || s.checkpoint_passive()).await
+            {
+                Ok(r) => r,
+                // The blocking pool is gone, which happens during shutdown.
+                Err(_) => return,
+            };
+            match passive {
+                Ok(r) => tracing::debug!(
+                    mode = "PASSIVE",
                     busy = r.busy,
                     log_frames = r.log_frames,
                     checkpointed_frames = r.checkpointed_frames,
-                    wal_bytes_before = r.wal_bytes_before,
-                    wal_bytes_after = r.wal_bytes_after,
-                    "wal keeper: the WAL did not fully reclaim — something is \
-                     holding a read snapshot across checkpoints. This is how the \
-                     file grows without bound and the daemon slows down."
+                    wal_bytes = r.wal_bytes_after,
+                    "wal keeper: checkpoint"
                 ),
-                Err(e) => tracing::warn!(error = %e, "wal keeper: checkpoint failed"),
+                Err(e) => tracing::warn!(error = %e, "wal keeper: PASSIVE checkpoint failed"),
+            }
+
+            if !state.truncate_due(WAL_PASSIVE_INTERVAL_SECS, store.wal_bytes()) {
+                continue;
+            }
+            let s = store.clone();
+            let truncated = match tokio::task::spawn_blocking(move || {
+                s.truncate_drained(store::WAL_DRAIN_BOUND)
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let t = match truncated {
+                Ok(t) => t,
+                Err(e) => {
+                    state.attempted(false);
+                    tracing::warn!(error = %e, "wal keeper: TRUNCATE failed");
+                    continue;
+                }
+            };
+            let r = t.report();
+            tracing::debug!(
+                mode = "TRUNCATE",
+                outcome = t.outcome(),
+                busy = r.map(|r| r.busy),
+                log_frames = r.map(|r| r.log_frames),
+                checkpointed_frames = r.map(|r| r.checkpointed_frames),
+                wal_bytes_before = r.map(|r| r.wal_bytes_before),
+                wal_bytes_after = r.map(|r| r.wal_bytes_after),
+                detail = ?t,
+                "wal keeper: checkpoint"
+            );
+            if let Some(streak) = state.attempted(t.reclaimed()) {
+                tracing::warn!(
+                    streak,
+                    outcome = t.outcome(),
+                    wal_bytes = store.wal_bytes(),
+                    detail = ?t,
+                    "wal keeper: the WAL has not been truncated for {streak} attempts in a \
+                     row — something is holding reads (or the write mutex) past the drain \
+                     bound every time. This is how the file grows without bound."
+                );
             }
         }
     })

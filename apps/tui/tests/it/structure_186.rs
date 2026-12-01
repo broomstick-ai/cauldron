@@ -162,7 +162,7 @@ fn contents_splash_and_bucket_are_the_words_on_screen() {
     // 8e4fca10 msg 457 renamed them Cauldron · Threads · Status · Config.
     // b964d571 msg 23: a `|` parts the menu items.
     // V1.1: the environment bar, row 1, under the global bar.
-    assert!(s.lines().nth(1).unwrap().ends_with("Cauldron | Threads | Status | Permissions | Settings"), "N1");
+    assert!(s.lines().nth(1).unwrap().ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "N1");
     assert!(!s.contains("Contents ·") && !s.contains("System"));
     assert_eq!(CTab::parse("cauldron"), Some(CTab::Cauldron));
     assert_eq!(CTab::parse("surface"), None, "renamed at the source (msg 457), no alias");

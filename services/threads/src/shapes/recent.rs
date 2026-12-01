@@ -99,6 +99,38 @@
 //! the window with never-spoken threads would hand a reconnecting consumer entries
 //! the live fold would never have produced.
 //!
+//! ## Whose threads: the ones a FACE started (`FACE_APPS`)
+//!
+//! **The order is over threads whose `settings.app_id` is one of
+//! [`FACE_APPS`]** — the audio interface (`aui`) and the terminal faces
+//! (`harness-tui`, `tui`). A thread another app created (an agent, a
+//! pipeline, any other app, or none at all) holds no place here, whoever spoke
+//! in it. The aim: every thread a person started from a face in the list, and
+//! none an agent or another app created. The list is overridable with
+//! `face_apps = [..]` in the daemon's `config.toml`.
+//!
+//! **Why the window and not the face.** Every face already filtered the window
+//! to its own apps, but the window is the 32 newest across the WHOLE fleet,
+//! and where agents and pipelines speak most they fill it, so a face could
+//! show only a few of its own threads. Filtering after a fixed-size window
+//! cannot recover what the window left out, so the filter moved here,
+//! and every deployed face benefits without a redeploy.
+//!
+//! Spelled twice, like the order, and the halves must agree:
+//!
+//! | half | where | what admits a thread |
+//! |---|---|---|
+//! | the live fold | `RecentRoot::faces`, seeded by `RecentFaces` at hydrate, grown and shrunk by `Fact::ThreadSettings` (emitted at a face's create and after every settings write) | `app_id` in [`FACE_APPS`] |
+//! | the durable order | `Store::recent_threads_in(_, FACE_APPS)` | the same predicate in SQL |
+//!
+//! **A failed seed is a failed hydrate**, exactly as a failed order read is: the
+//! cell goes `NotHydrated` with the reason, because an empty face set would
+//! silently freeze a window that still claimed to be complete.
+//!
+//! **A thread that loses its face app** leaves the set and stops moving; it
+//! stays where it sits until it is evicted or the next hydrate drops it. The
+//! `Recency` cell has no removal, deliberately (see the shapewire library).
+//!
 //! ## `recent-visited` is NOT here, and was dropped rather than deferred
 //!
 //! A sibling index of the threads a consumer had VISITED was considered and
@@ -153,27 +185,35 @@
 //!   subscriber receives history instead of only what happens next. That is what
 //!   `retain` is a parameter of, and `Sequence` has no `read` at all.
 //!
-//! ## The hydrate bound: `2 + RECENT_CAPACITY` statements, and why 32
+//! ## The hydrate bound: `2 + RECENT_CAPACITY` statements, and why 128
 //!
-//! **Two shape-level statements plus one per entry**, for 34 at
-//! [`RECENT_CAPACITY`] = 32:
+//! **Two shape-level statements plus one per entry**, for 130 at
+//! [`RECENT_CAPACITY`] = 128:
 //!
 //! | statements | read | cost |
 //! |---|---|---|
-//! | 1 | `store::recent_threads(32)` — the order | one scan + sort of `threads`, two columns; there is no index on `last_user_input_at` |
+//! | 1 | `store::recent_threads_in(128, FACE_APPS)` — the order | one scan + sort of `threads`; there is no index on `last_user_input_at`, and the face filter parses `settings_json` on every spoken-in row (60 ms at 13,097 rows) |
 //! | 1 | `store::list_thread_seen()` — every seen cursor | one scan of a small one-row-per-*interesting*-thread table |
-//! | 32 | `store::unread_count(id, seen)` — the roll-up | one index range on `(thread_id, seq)` per entry |
+//! | 128 | `store::unread_count(id, seen)` — the roll-up | one index range on `(thread_id, seq)` per entry |
+//!
+//! Beside the bound, and not counted in it because it is not `RecentOrder`'s:
+//! ONE more statement, `store::threads_in_apps(FACE_APPS)`, the face seed
+//! (ids only).
 //!
 //! **Flat in the fleet size**: the first two are one statement each whether the
 //! fleet is 5,417 or 500,000, and the third is `RECENT_CAPACITY` and not a
 //! function of anything. `tests/recent_hydrate_cost.rs` pins both axes, in its
 //! own binary because `store::db_trips()` is process-global.
 //!
-//! **Why 32 and not 500.** `RECENT_CAPACITY` is the only term in the bound that
-//! grows, so it is the whole of the cost decision. 32 is the window size this
-//! daemon already calls a window (`accounts.moves` 32 × 24 h, `threads.status`
-//! 32 × 24 h) and it is comfortably above the operator's *"the twenty most
-//! recently updated"*. At `MAX_ROWS_PER_SUBSCRIBE`'s 500 the cold subscribe
+//! **Why 128 and not 500.** `RECENT_CAPACITY` is the only term in the bound that
+//! grows, so it is the whole of the cost decision. It was 32; it is 128
+//! because once the order was narrowed to face threads, 32 still left out half
+//! of them on a large store (67 spoken-in face roots, all of which fit in
+//! 128). Measured read-only on that store: the 67 entries' unread roll-ups total 3,250 index entries, and
+//! a full 128-entry row exports at roughly 16 KB, well under the 128 KB
+//! per-cell warning. `recent-visits` shares this window (`VISITS_CAPACITY`) and
+//! grew with it; its hydrate is one statement whatever the capacity.
+//! At `MAX_ROWS_PER_SUBSCRIBE`'s 500 the cold subscribe
 //! would be 502 statements, and the per-entry `unread_count` is an index range
 //! over one thread's events above its seen cursor — 177,995 entries on the
 //! largest thread in the production store. A cold hydrate that can walk a
@@ -193,7 +233,7 @@
 //! know a thing"* forbids, so the reason it is here anyway is on the record:
 //!
 //! * The pool's `unread` exists only for keys a consumer has subscribed to. This
-//!   one exists for the 32 most recent threads whether or not any of them is
+//!   one exists for the 128 most recent threads whether or not any of them is
 //!   held — which is the whole ask, *"a counter of unread on each one ACROSS THE
 //!   FLEET"*, and the pool by construction cannot answer it.
 //! * **The two cannot disagree except by window, and the disagreement is
@@ -224,7 +264,7 @@
 //! pool's `unread` cell is fed from this same site with the same arithmetic, and a
 //! fold that skipped 58% of the ledger would make the two numbers disagree by
 //! construction. Those events reach `Recency::set` and never `touch`, so the cost
-//! of folding them is an in-place field write on at most one of 32 entries, behind
+//! of folding them is an in-place field write on at most one of 128 entries, behind
 //! the 100 ms row debounce — strictly less than the deque move it used to be.
 //!
 //! ## Version
@@ -257,7 +297,28 @@ pub const FLEET: &str = "fleet";
 /// **HOW MANY THREADS THE INDEX ORDERS**, and the producer's ceiling for
 /// `retain`. The module doc carries the arithmetic: it is the only term in the
 /// hydrate bound that grows.
-pub const RECENT_CAPACITY: usize = 32;
+pub const RECENT_CAPACITY: usize = 128;
+
+/// **THE APPS WHOSE THREADS THIS INDEX ORDERS BY DEFAULT** — the one compiled
+/// list, [`crate::settings::FACE_APPS`], re-exported here under its old path.
+/// What a running daemon admits is [`crate::runtime::ThreadManager::face_apps`],
+/// which `config.toml`'s `face_apps` can replace. See the module doc.
+pub use crate::settings::FACE_APPS;
+
+/// **DID A FACE START THIS THREAD?** `settings.app_id` is a string in the
+/// compiled [`FACE_APPS`].
+pub fn is_face_thread(settings: &Value) -> bool {
+    is_face_thread_in(settings, FACE_APPS)
+}
+
+/// **DID ONE OF `apps` START THIS THREAD?** `settings.app_id` is a string in
+/// `apps` — the predicate `Store::recent_threads_in` applies in SQL.
+pub fn is_face_thread_in<S: AsRef<str>>(settings: &Value, apps: &[S]) -> bool {
+    settings
+        .get("app_id")
+        .and_then(Value::as_str)
+        .is_some_and(|a| apps.iter().any(|x| x.as_ref() == a))
+}
 
 /// One entry: an id, a position, and a roll-up. **Never a row.**
 ///
@@ -307,6 +368,18 @@ pub struct RecentRoot {
     /// appended. A `user_message` on a thread in this set never moves the
     /// order. Lineage is write-once, so a held id is never wrong.
     pub children: std::collections::BTreeSet<String>,
+    /// **EVERY THREAD A FACE STARTED** (`app_id` in [`FACE_APPS`]). Seeded at
+    /// hydrate (`RecentFaces`), kept current by `Fact::ThreadSettings`. A
+    /// `user_message` on a thread NOT in this set never moves the order.
+    pub faces: std::collections::BTreeSet<String>,
+    /// **WHICH APP IDS COUNT AS FACES** for this root: the daemon's configured
+    /// list, copied in at hydrate ([`crate::runtime::ThreadManager::face_apps`]),
+    /// so the live fold and the durable read use the same list.
+    pub face_apps: Vec<String>,
+    /// `false` until a hydrate's face seed COMPLETED. While `false` the fold
+    /// admits nothing, so a failed seed leaves the cell `NotHydrated` with its
+    /// reason instead of letting live touches turn it `complete`.
+    pub faces_seeded: bool,
     shared_dirty: bool,
 }
 
@@ -316,6 +389,9 @@ impl Default for RecentRoot {
             pools: Map::new(),
             shape_version: Register::new(),
             children: Default::default(),
+            faces: Default::default(),
+            face_apps: FACE_APPS.iter().map(|s| s.to_string()).collect(),
+            faces_seeded: false,
             shared_dirty: false,
         }
     }
@@ -363,7 +439,11 @@ impl Root for RecentRoot {
             // compressed to four words, and it is published rather than
             // documented because "activity" — which this said until the fold
             // was fixed — is exactly the word that hid the defect.
-            "order": "last user input, most recent first",
+            //
+            // Widened to say WHOSE threads: the order is over the
+            // threads a face started, and a consumer reading only this string
+            // must not believe it holds the fleet's.
+            "order": "last user input, most recent first, of threads a face started (app_id aui, tui or harness-tui)",
             "orders": "threads",
         })
     }
@@ -423,6 +503,15 @@ pub struct RecentOrder;
 impl HydrateRequest for RecentOrder {
     const NAME: &'static str = "thread_recent_order";
     type Response = RecentRow;
+}
+
+/// **EVERY FACE-STARTED THREAD ID, READ ONCE PER EPOCH.** Seeds
+/// [`RecentRoot::faces`]. A failure here fails the hydrate; see the module doc.
+#[derive(Default)]
+pub struct RecentFaces;
+impl HydrateRequest for RecentFaces {
+    const NAME: &'static str = "thread_recent_faces";
+    type Response = String;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -513,14 +602,28 @@ impl Shape<Input> for Recent {
         for (child, _parent) in p.hydrate(crate::shapes::nonidle::NonIdleLineage).into_rows() {
             root.children.insert(child);
         }
+        // The face set, before the order, for the same reason. **A seed that
+        // did not complete fails the whole hydrate**: the fold admits only
+        // threads in this set, so a short set would silently freeze the order
+        // behind a cell that still said `complete`.
+        root.face_apps = p.face_apps().iter().map(|s| s.to_string()).collect();
+        let faces = p.hydrate(RecentFaces);
+        let seed_failed = (!faces.is_complete()).then(|| {
+            format!(
+                "the face-thread seed could not be read: {}",
+                faces.reason().unwrap_or_default()
+            )
+        });
+        root.faces_seeded = seed_failed.is_none();
+        root.faces = faces.into_rows().into_iter().collect();
         let got = p.hydrate(RecentOrder);
         let complete = got.is_complete();
-        let reason = got.reason();
+        let reason = seed_failed.clone().or(got.reason());
         let rows = got.into_rows();
         // **A FAILED READ IS NOT AN EMPTY POOL.** `Partial{got: []}` is the
         // handler's answer to a store error; an empty fleet comes back
         // `Complete(vec![])`, which is a complete answer of zero.
-        if rows.is_empty() && !complete {
+        if seed_failed.is_some() || (rows.is_empty() && !complete) {
             let why = reason.unwrap_or_else(|| "the recent order could not be read".into());
             root.pools.key(FLEET.to_string()).threads.mark_not_hydrated(why.clone());
             root.pools.mark_not_hydrated(why);
@@ -550,6 +653,50 @@ impl Shape<Input> for Recent {
         let _ = root.drain();
     }
 
+    /// **WHAT A FULL FIFO MAY DO WITH EACH INPUT** (R9.BP1) — see
+    /// [`shapewire::hub::Overflow`]. EXHAUSTIVE, WITH NO `_` ARM, like the fold
+    /// beside it, so a new input variant is a compile error here too.
+    ///
+    /// An event moves an unread COUNT and a seen-mark sets one against it,
+    /// lineage accumulates, and a settings fact grows or shrinks the FACE set
+    /// (`RecentRoot::faces`, the recents-face-apps fix): none of the four
+    /// coalesces, so the one key is dirty. Every other input folds to nothing
+    /// here. (`ThreadSettings` was `Irrelevant` when BP1 was written, before the
+    /// face filter folded it; discarding it under a full FIFO would leave a face
+    /// thread created in the overflow out of the window until the next hydrate.)
+    fn overflow(input: &Stamped<Input>) -> shapewire::hub::Overflow {
+        use shapewire::hub::Overflow;
+        match &input.value {
+            Input::Push(Push::Event(_))
+            | Input::Fact(Fact::ThreadSeen { .. })
+            | Input::Fact(Fact::ThreadChildren { .. })
+            | Input::Fact(Fact::ThreadSettings { .. }) => Overflow::Key(FLEET.to_string()),
+            Input::Push(Push::Status { .. })
+            | Input::Push(Push::Liveness { .. })
+            | Input::Push(Push::Progress { .. })
+            | Input::Push(Push::Lifecycle(_))
+            | Input::Push(Push::Info { .. })
+            | Input::Fact(Fact::Beat { .. })
+            | Input::Fact(Fact::GaugeObserved { .. })
+            | Input::Fact(Fact::LimitRecorded { .. })
+            | Input::Fact(Fact::LimitCleared { .. })
+            | Input::Fact(Fact::PoolShare { .. })
+            | Input::Fact(Fact::AccountDisabled { .. })
+            | Input::Fact(Fact::LoginHealth { .. })
+            | Input::Fact(Fact::CredentialChanged { .. })
+            | Input::Fact(Fact::AccountRegistered { .. })
+            | Input::Fact(Fact::AccountRemoved { .. })
+            | Input::Fact(Fact::Pressure { .. })
+            | Input::Fact(Fact::ThreadHeader { .. })
+            | Input::Fact(Fact::ThreadPlacement { .. })
+            | Input::Fact(Fact::ThreadCompaction { .. })
+            | Input::Fact(Fact::ThreadQueue { .. })
+            | Input::Fact(Fact::ThreadRolled { .. })
+            | Input::Fact(Fact::WarningsSampled { .. })
+            | Input::Fact(Fact::ThreadSubagents { .. })
+            | Input::Fact(Fact::ThreadChildActivity { .. }) => Overflow::Irrelevant,
+        }
+    }
     /// **EXHAUSTIVE, WITH NO `_` ARM.** ONE arm moves the order — a
     /// `user_message` and nothing else — one arm changes a roll-up WITHOUT moving
     /// it, and everything else says where it lives.
@@ -617,7 +764,7 @@ impl Shape<Input> for Recent {
                 //          ledger at ~50/s peak and carry no `message_id`, so
                 //          without this guard every one of them would reach
                 //          `Map::key`, dirty the row, and send a consumer the
-                //          whole 32-entry order with not one field different from
+                //          whole order with not one field different from
                 //          the copy it already holds.
                 //
                 //      Both are `return`s and not a cell call, because `Map::key`
@@ -632,6 +779,12 @@ impl Shape<Input> for Recent {
                 // its wakes — none of them moves this order, and the child
                 // never enters it. Its unread roll-up has no entry to land on.
                 if tx.children.contains(&se.thread_id) {
+                    return;
+                }
+                // **ONLY A THREAD A FACE STARTED IS IN THE RECENTS.** Same early
+                // return, before any reach: another app's fleet speaking into
+                // its own threads must not evict a face's.
+                if !tx.faces_seeded || !tx.faces.contains(&se.thread_id) {
                     return;
                 }
                 let spoke = se.event.is_user_message();
@@ -716,6 +869,19 @@ impl Shape<Input> for Recent {
                 }
             }
 
+            // ── which threads a face started, learned from the settings blob ──
+            //
+            // Not a move in the order, and no removal from it: a thread that
+            // gains a face app enters on its next `user_message`; one that loses
+            // it stops moving and ages out (see the module doc).
+            Input::Fact(Fact::ThreadSettings { thread_id, settings }) => {
+                if is_face_thread_in(settings, &tx.face_apps) {
+                    tx.faces.insert(thread_id.clone());
+                } else {
+                    tx.faces.remove(thread_id);
+                }
+            }
+
             // ── homed elsewhere, every one of them ───────────────────────
             //
             // **`Fact::ThreadHeader` IS A RENAME, AND A RENAME MUST NOT
@@ -750,7 +916,6 @@ impl Shape<Input> for Recent {
             | Input::Push(Push::Progress { .. })
             | Input::Push(Push::Lifecycle(_))
             | Input::Push(Push::Info { .. })
-            | Input::Fact(Fact::ThreadSettings { .. })
             | Input::Fact(Fact::ThreadPlacement { .. })
             | Input::Fact(Fact::ThreadCompaction { .. })
             // A queue row is not a move in the pool's ORDER. `at` on this index
@@ -785,6 +950,20 @@ impl Shape<Input> for Recent {
 // The producer's answer
 // ─────────────────────────────────────────────────────────────────────────────
 
+impl Handles<RecentFaces> for crate::runtime::ThreadManager {
+    /// One statement, ids only. A store error is `Partial{got: []}`, which the
+    /// hydrate turns into a `NotHydrated` cell.
+    fn hydrate(&self, _r: RecentFaces) -> Hydration<String> {
+        match self.store.threads_in_apps(&self.face_apps()) {
+            Ok(v) => Hydration::Complete(v),
+            Err(e) => Hydration::Partial {
+                got: Vec::new(),
+                reason: format!("{e}"),
+            },
+        }
+    }
+}
+
 impl Handles<RecentOrder> for crate::runtime::ThreadManager {
     /// `2 + RECENT_CAPACITY` statements — see the module doc's table.
     ///
@@ -806,7 +985,7 @@ impl Handles<RecentOrder> for crate::runtime::ThreadManager {
         let mg = self.managed();
         let mut limit = RECENT_CAPACITY;
         let order: Vec<(String, String)> = loop {
-            let got = match self.store.recent_threads(limit) {
+            let got = match self.store.recent_threads_in(limit, &self.face_apps()) {
                 Ok(v) => v,
                 Err(e) => {
                     return Hydration::Partial {

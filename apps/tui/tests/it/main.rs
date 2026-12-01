@@ -16,6 +16,9 @@ mod fake;
 mod fake9010;
 mod live_fixture;
 mod live_pool;
+mod login_fixture;
+mod login_in_face;
+mod l30i_adv;
 mod own_seed_fixture;
 
 mod adversarial_0215;
@@ -85,3 +88,4 @@ mod accounts_live;
 mod account_ids_v1acct;
 mod account_ids_v1acct2;
 mod install_key_v1acct3;
+mod summary_11;

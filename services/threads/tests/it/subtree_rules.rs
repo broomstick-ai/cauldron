@@ -131,6 +131,8 @@ impl Fx {
             "cwd": self.tmp.path().to_string_lossy(),
             "model": "sonnet",
             "account": {"named": "aa-owned"},
+            // A face's thread: `threads/recent-updates` orders only those.
+            "app_id": "aui",
         });
         self.m.create_thread(None, serde_json::from_value(settings).unwrap()).unwrap()
     }

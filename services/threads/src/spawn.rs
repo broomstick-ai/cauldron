@@ -11,11 +11,14 @@ use crate::settings::{Completion, ThreadSettings, ToolConfig};
 
 /// The claude binary the daemon invokes. Honors `THREADS_CLAUDE_BIN` (tests
 /// point it at a fake stream-json emitter); defaults to `claude` on PATH.
+/// KC2: under test, a REAL Claude Code CLI is never spawned
+/// ([`crate::keychain_program::claude_program`]); production is unchanged.
 pub fn claude_bin() -> String {
-    std::env::var("THREADS_CLAUDE_BIN")
+    let configured = std::env::var("THREADS_CLAUDE_BIN")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "claude".to_string())
+        .unwrap_or_else(|| "claude".to_string());
+    crate::keychain_program::claude_program(&configured)
 }
 
 /// **WHICH LOGIN A TURN SPAWNS AS** — the one thing that decides whose Claude

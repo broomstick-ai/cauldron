@@ -1,0 +1,87 @@
+#!/bin/bash
+# A FAKE `claude` for the account-login tests (#30). It never reaches the
+# network, never opens a browser and never touches a keychain: its "keychain"
+# is the directory $FAKE_KEYCHAIN_DIR, one file per item named by service,
+# holding `tok|<email>|<nonce>` (the format of the threads crate's
+# tests/it/support/fake_login.rs, so the daemon's guard reads it back).
+#
+#   claude auth login --claudeai [--email E]
+#       prints a banner, the URL on the line `If the browser didn't open,
+#       visit: ...`, then `Paste code here if prompted > ` with NO newline,
+#       then reads ONE line from stdin (after the prompt, as the real one).
+#       A code containing '#' "exchanges": the slot's item and .claude.json
+#       are written for <who> and it exits 0; any other code exits 1.
+#   claude auth status --json     logged in iff the slot's item exists
+#   claude -p /usage ...          a canned, spend-free answer
+#
+# <who> is $FAKE_CLAUDE_AS, else --email, else someone@example.test.
+# FAKE_CLAUDE_MODE picks a failure:
+#   ok        (default) as above
+#   nourl     prints the banner and never the URL; blocks
+#   slow      sleeps $FAKE_CLAUDE_DELAY seconds (default 5) before the URL
+#   dies      prints the URL and prompt, then exits 3 without reading
+#   dies-early  prints one line to stderr and exits 7 before the URL
+#   hang-after-code  reads the code, then never exits (an exchange that hangs)
+# Every call is appended to $FAKE_LOG when set (arguments only; never a code).
+set -u
+[ -n "${FAKE_LOG:-}" ] && printf 'claude %s\n' "$*" >> "$FAKE_LOG"
+KC="${FAKE_KEYCHAIN_DIR:-}"
+[ -n "$KC" ] && [ -d "$KC" ] || { echo "fake claude: FAKE_KEYCHAIN_DIR is not a directory" >&2; exit 90; }
+svc_for() { printf 'Claude Code-credentials-%s' "$(printf %s "$1" | shasum -a 256 | cut -c1-8)"; }
+
+if [ "${1:-}" = auth ] && [ "${2:-}" = status ]; then
+  dir="${CLAUDE_CONFIG_DIR:-}"
+  [ -n "$dir" ] && [ -f "$KC/$(svc_for "$dir")" ] || { echo '{"loggedIn":false}'; exit 1; }
+  who="$(cut -d'|' -f2 < "$KC/$(svc_for "$dir")")"
+  printf '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"%s"}\n' "$who"
+  exit 0
+fi
+if [ "${1:-}" = -p ]; then
+  echo '{"result":"Current session: 1% used (fake, no spend)"}'
+  exit 0
+fi
+[ "${1:-}" = auth ] && [ "${2:-}" = login ] || { echo "fake claude: unsupported: $*" >&2; exit 2; }
+
+EMAIL=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = --email ] && EMAIL="$a"
+  prev="$a"
+done
+WHO="${FAKE_CLAUDE_AS:-${EMAIL:-someone@example.test}}"
+MODE="${FAKE_CLAUDE_MODE:-ok}"
+DIR="${CLAUDE_CONFIG_DIR:-}"
+[ -n "$DIR" ] || { echo "fake claude: no CLAUDE_CONFIG_DIR" >&2; exit 91; }
+
+if [ "$MODE" = dies-early ]; then
+  echo "fake claude: crashed before the URL" >&2
+  exit 7
+fi
+echo "Opening browser to sign in…"
+if [ "$MODE" = nourl ]; then
+  sleep 3600
+  exit 0
+fi
+[ "$MODE" = slow ] && sleep "${FAKE_CLAUDE_DELAY:-5}"
+echo "If the browser didn't open, visit: https://claude.example.test/oauth/authorize?code=true&state=fake$$"
+printf 'Paste code here if prompted > '
+if [ "$MODE" = dies ]; then
+  exit 3
+fi
+IFS= read -r CODE || CODE=""
+echo
+case "$CODE" in
+  *'#'*)
+    [ "$MODE" = hang-after-code ] && sleep 3600
+    mkdir -p "$DIR"
+    printf 'tok|%s|%s-%s' "$WHO" "$$" "$RANDOM" > "$KC/$(svc_for "$DIR")"
+    uuid="$(printf %s "$WHO" | shasum -a 256 | cut -c1-32)"
+    printf '{"oauthAccount":{"emailAddress":"%s","accountUuid":"%s","organizationUuid":"org-fake","billingType":"max"}}\n' "$WHO" "$uuid" > "$DIR/.claude.json"
+    echo "Login successful."
+    exit 0
+    ;;
+  *)
+    echo "Login failed: Request failed with status code 400"
+    exit 1
+    ;;
+esac

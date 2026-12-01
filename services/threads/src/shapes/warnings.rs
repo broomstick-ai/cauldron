@@ -482,6 +482,48 @@ impl Shape<Input> for Warnings {
         let _ = root.drain();
     }
 
+    /// **WHAT A FULL FIFO MAY DO WITH EACH INPUT** (R9.BP1) — see
+    /// [`shapewire::hub::Overflow`]. EXHAUSTIVE, WITH NO `_` ARM, like the fold
+    /// beside it, so a new input variant is a compile error here too.
+    ///
+    /// A sample is a LEVEL — `apply` sets the held tally — so a full FIFO keeps
+    /// only the newest; every other input folds to nothing here.
+    fn overflow(input: &Stamped<Input>) -> shapewire::hub::Overflow {
+        use shapewire::hub::Overflow;
+        match &input.value {
+            Input::Fact(Fact::WarningsSampled { .. }) => Overflow::Latest {
+                token: "warnings".to_string(),
+                key: KEY_DAEMON.to_string(),
+            },
+            Input::Push(Push::Event(_))
+            | Input::Push(Push::Status { .. })
+            | Input::Push(Push::Liveness { .. })
+            | Input::Push(Push::Progress { .. })
+            | Input::Push(Push::Lifecycle(_))
+            | Input::Push(Push::Info { .. })
+            | Input::Fact(Fact::Beat { .. })
+            | Input::Fact(Fact::GaugeObserved { .. })
+            | Input::Fact(Fact::LimitRecorded { .. })
+            | Input::Fact(Fact::LimitCleared { .. })
+            | Input::Fact(Fact::PoolShare { .. })
+            | Input::Fact(Fact::AccountDisabled { .. })
+            | Input::Fact(Fact::LoginHealth { .. })
+            | Input::Fact(Fact::CredentialChanged { .. })
+            | Input::Fact(Fact::AccountRegistered { .. })
+            | Input::Fact(Fact::AccountRemoved { .. })
+            | Input::Fact(Fact::Pressure { .. })
+            | Input::Fact(Fact::ThreadHeader { .. })
+            | Input::Fact(Fact::ThreadSettings { .. })
+            | Input::Fact(Fact::ThreadPlacement { .. })
+            | Input::Fact(Fact::ThreadSeen { .. })
+            | Input::Fact(Fact::ThreadCompaction { .. })
+            | Input::Fact(Fact::ThreadQueue { .. })
+            | Input::Fact(Fact::ThreadChildren { .. })
+            | Input::Fact(Fact::ThreadRolled { .. })
+            | Input::Fact(Fact::ThreadSubagents { .. })
+            | Input::Fact(Fact::ThreadChildActivity { .. }) => Overflow::Irrelevant,
+        }
+    }
     /// **EXHAUSTIVE, WITH NO `_` ARM**, like the other six: a new input variant
     /// must be a compile error here rather than a silent non-fold.
     fn folds(&mut self, input: &Stamped<Input>, tx: &mut Tx<'_, DaemonWarningsRoot>) {

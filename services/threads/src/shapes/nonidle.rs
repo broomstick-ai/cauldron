@@ -144,6 +144,45 @@ use shapewire::wire::Paging;
 /// a pool with one fixed key.
 pub const FLEET: &str = "fleet";
 
+/// **THE ACCOUNT OF A NON-IDLE THREAD THE DAEMON CANNOT PLACE** (NONIDLE-1,
+/// TC-48): the empty string, never an invented name.
+///
+/// The roster is a COMPLETE inventory of the non-idle threads, and a face reads
+/// a thread absent from a complete roster as idle (TC-48). So a busy thread with
+/// no account must be ON it — leaving it off made it read idle while it ran.
+///
+/// Why `""` and not `null`: the field stays `Required`, because every seam
+/// reader (`shapewire::seam::view::roster` and `running`, and the TUI's copy)
+/// treats an entry with a missing or non-string `account` as a producer defect
+/// and refuses the WHOLE roster — one unplaced thread would blank the fleet.
+/// Why `""` and not `"?"`: no account is spelled `""`, so it cannot be taken
+/// for a placement on an account that exists, and the TUI's pool board already
+/// reads a missing account as `""`.
+pub const UNPLACED: &str = "";
+
+/// **THE TWO OWN ERROR WORDS** (NONIDLE-1 option B, TC-48): a thread the
+/// derivation calls `idle` whose LAST managed run reported `failed` or
+/// `interrupted` is in that error state — the rule `threads.rolled` applies
+/// (`crate::shapes::threads::rolled_rows`' word closure), and the outcome
+/// words `crate::ledger::spawn::Outcome::word` writes. Such a thread is ON the
+/// roster with its error word as `state`, so a thread ABSENT from a complete
+/// roster is plain `idle` and nothing else: the complement stays exact for
+/// every word a face shows.
+pub const ERROR_WORDS: &[&str] = &["failed", "interrupted"];
+
+/// **THE ROSTER'S DECLARED `state` VOCABULARY**: `crate::runtime::STATE_WORDS`
+/// in its order, then [`ERROR_WORDS`]. `idle` stays declared although no entry
+/// carries it (only `idle` without an error word REMOVES), so the generated
+/// seam const `state::IDLE` every consumer may name does not disappear.
+pub const ROSTER_WORDS: &[&str] =
+    &["active", "parked", "retrying", "queued", "idle", "failed", "interrupted"];
+
+/// The error word a last-run outcome puts a thread in, or `None` (`ok`,
+/// `cancelled`, unknown — a user's cancel is `idle`).
+pub fn error_word(outcome: &str) -> Option<&'static str> {
+    ERROR_WORDS.iter().copied().find(|w| *w == outcome)
+}
+
 /// One non-idle thread, and where it is placed.
 ///
 /// `id` is not a field here: it rides from the cell's own key in
@@ -253,6 +292,14 @@ pub struct NonIdleRoot {
     /// hydrate off the managed ledgers, grown by `Fact::ThreadChildren`.
     /// Lineage never changes, so a held pair is never wrong.
     pub lineage: std::collections::BTreeMap<String, String>,
+    /// child → its own error word ([`ERROR_WORDS`]) when its LAST managed run
+    /// reported one: seeded by the hydrate ([`NonIdleErrors`]), moved by
+    /// `Fact::ThreadChildren`. Read when a thread goes `idle`.
+    pub errors: std::collections::BTreeMap<String, String>,
+    /// thread → the account its newest placed status (or the hydrate) named, so
+    /// an entry added by `Fact::ThreadChildren` (which carries no placement) is
+    /// placed where the daemon last said, else [`UNPLACED`].
+    pub placed: std::collections::BTreeMap<String, String>,
     pub shape_version: Register<u32>,
     shared_dirty: bool,
 }
@@ -262,6 +309,8 @@ impl Default for NonIdleRoot {
         Self {
             pools: Map::new(),
             lineage: Default::default(),
+            errors: Default::default(),
+            placed: Default::default(),
             shape_version: Register::new(),
             shared_dirty: false,
         }
@@ -292,7 +341,7 @@ impl Root for NonIdleRoot {
             // and a predicate that lives only in a doc comment is a predicate
             // the consumer guesses. `idle` is the excluded word; the other four
             // of `crate::runtime::STATE_WORDS` are the set.
-            "membership": "every thread whose state is not `idle` — holding a lock, parked, retrying, or holding a queue row",
+            "membership": "every thread whose state is not `idle` — holding a lock, parked, retrying, or holding a queue row — plus every `idle` thread whose last managed run reported `failed` or `interrupted`, carried with that word as its `state`; placed or not (an unplaced thread's `account` is `\"\"`). A thread absent from a complete roster is `idle`.",
         })
     }
 
@@ -337,8 +386,12 @@ declare_cells! {
     pub NON_IDLE_CELLS = [
         ("threads", List(&Struct("PlacedThread")), Required, [
             ("id", Ref("thread"), Required),
+            // `""` ([`UNPLACED`]) for a non-idle thread the daemon cannot
+            // place: still `Required`, so no seam reader refuses the roster.
             ("account", Ref("account"), Required),
-            ("state", Enum(crate::runtime::STATE_WORDS), Required),
+            // [`ROSTER_WORDS`]: the derivation's five, then the two own error
+            // words (NONIDLE-1 option B).
+            ("state", Enum(ROSTER_WORDS), Required),
             ("executing", Sc(Bool), Required),
             // The per-card SUM the account board draws; see the module doc for
             // why this one roll-up rides here and `unread`/`detail` do not.
@@ -425,10 +478,28 @@ impl Shape<Input> for NonIdle {
         for (child, parent) in p.hydrate(NonIdleLineage).into_rows() {
             root.lineage.insert(child, parent);
         }
-        let got = p.hydrate(crate::shapes::accounts::ThreadRows);
-        let complete = got.is_complete();
+        // Own error words next (NONIDLE-1 option B), so an idle-in-error thread
+        // is on the first roster and the fold knows it when a thread goes idle.
+        let errs = p.hydrate(NonIdleErrors);
+        let errs_complete = errs.is_complete();
+        let errs = errs.into_rows();
+        root.errors = errs.iter().map(|e| (e.id.clone(), e.word.clone())).collect();
+        // **THE UNPLACED ROWS TOO (NONIDLE-1, TC-48).** `ThreadRows` carries
+        // only placed rows — right for `accounts`, which keys cards by account —
+        // and answered `Complete` without the unplaced ones, so a cold
+        // subscriber's "whole" roster drew a busy unplaced thread idle.
+        // [`NonIdleRows`] is the same read plus its `unplaced` rows.
+        let got = p.hydrate(NonIdleRows);
+        let mut complete = got.is_complete() && errs_complete;
         let reason = got.reason();
-        let rows = got.into_rows();
+        let mut rows = got.into_rows();
+        // An error-word thread not already a non-idle row is added only if the
+        // derivation confirms it `idle` (a non-idle one cut by the cap must not
+        // be re-labelled); a failed check makes the roster not whole.
+        match idle_error_rows(p, &rows, &errs) {
+            Ok(extra) => rows.extend(extra),
+            Err(_) => complete = false,
+        }
         // **A FAILED READ IS NOT AN EMPTY FLEET.** `Partial{got: []}` is the
         // handler's answer to a store error; a fleet with nothing running comes
         // back `Empty`, which `is_complete` calls complete — a statement of
@@ -447,6 +518,9 @@ impl Shape<Input> for NonIdle {
         {
             let pool = root.pools.key(FLEET.to_string());
             for t in rows {
+                if t.account != UNPLACED {
+                    root.placed.insert(t.thread_id.clone(), t.account.clone());
+                }
                 let e = pool.threads.key(t.thread_id.clone());
                 e.account = t.account.clone();
                 e.state = t.state.clone();
@@ -465,6 +539,71 @@ impl Shape<Input> for NonIdle {
         let _ = root.drain();
     }
 
+    /// **WHAT A FULL FIFO MAY DO WITH EACH INPUT** (R9.BP1) — see
+    /// [`shapewire::hub::Overflow`]. EXHAUSTIVE, WITH NO `_` ARM, like the fold
+    /// beside it, so a new input variant is a compile error here too.
+    ///
+    /// A `Status` is a LEVEL for its thread — the fold sets the entry, or removes
+    /// it on `idle` (unless the thread's last run failed or was interrupted),
+    /// from this input and the error map alone — so the newest status of a
+    /// thread replaces an older one. `ThreadChildren` accumulates lineage and
+    /// the FAILED/INTERRUPTED error words (`fold_child_errors`), so it cannot
+    /// coalesce: the fleet key is its debt.
+    fn overflow(input: &Stamped<Input>) -> shapewire::hub::Overflow {
+        use shapewire::hub::Overflow;
+        match &input.value {
+            Input::Push(Push::Status {
+                thread_id,
+                account: Some(_),
+                ..
+            }) => Overflow::Latest {
+                token: format!("status:{thread_id}"),
+                key: FLEET.to_string(),
+            },
+            // NONIDLE-1: an unplaced status is on the roster too, so it is a level
+            // as well — but under its OWN token. A placed status also writes
+            // `placed` (the account a later error row is filed under), which an
+            // unplaced one does not, so letting an unplaced status replace a
+            // queued placed one would lose that write. Two tokens keep both: the
+            // newest of each kind survives, in arrival order, so the entry still
+            // ends at the newest status and `placed` at the newest placed one.
+            Input::Push(Push::Status {
+                thread_id,
+                account: None,
+                ..
+            }) => Overflow::Latest {
+                token: format!("unplaced-status:{thread_id}"),
+                key: FLEET.to_string(),
+            },
+            Input::Fact(Fact::ThreadChildren { .. }) => Overflow::Key(FLEET.to_string()),
+            Input::Push(Push::Event(_))
+            | Input::Push(Push::Liveness { .. })
+            | Input::Push(Push::Progress { .. })
+            | Input::Push(Push::Lifecycle(_))
+            | Input::Push(Push::Info { .. })
+            | Input::Fact(Fact::Beat { .. })
+            | Input::Fact(Fact::GaugeObserved { .. })
+            | Input::Fact(Fact::LimitRecorded { .. })
+            | Input::Fact(Fact::LimitCleared { .. })
+            | Input::Fact(Fact::PoolShare { .. })
+            | Input::Fact(Fact::AccountDisabled { .. })
+            | Input::Fact(Fact::LoginHealth { .. })
+            | Input::Fact(Fact::CredentialChanged { .. })
+            | Input::Fact(Fact::AccountRegistered { .. })
+            | Input::Fact(Fact::AccountRemoved { .. })
+            | Input::Fact(Fact::Pressure { .. })
+            | Input::Fact(Fact::ThreadHeader { .. })
+            | Input::Fact(Fact::ThreadSettings { .. })
+            | Input::Fact(Fact::ThreadPlacement { .. })
+            | Input::Fact(Fact::ThreadSeen { .. })
+            | Input::Fact(Fact::ThreadCompaction { .. })
+            | Input::Fact(Fact::ThreadQueue { .. })
+            | Input::Fact(Fact::ThreadRolled { .. })
+            | Input::Fact(Fact::WarningsSampled { .. })
+            | Input::Fact(Fact::ThreadSubagents { .. })
+            | Input::Fact(Fact::ThreadChildActivity { .. }) => Overflow::Irrelevant,
+        }
+    }
     /// **EXHAUSTIVE, WITH NO `_` ARM.** One arm moves the roster — `Push::Status`
     /// and nothing else — and everything else says where it lives. A new `Push`
     /// or `Fact` variant is a compile error here, so ignoring it is a conscious
@@ -504,18 +643,26 @@ impl Shape<Input> for NonIdle {
                 if tx.pools.get(&FLEET.to_string()).is_none() {
                     return;
                 }
-                let Some(account) = account else {
-                    // `account: None` means the daemon genuinely does not know
-                    // where this thread is. An entry whose `account` is declared
-                    // `Required` may not be written without one, and inventing a
-                    // `"?"` placement would publish a thread as placed somewhere
-                    // that does not exist. `accounts` counts this case as
-                    // `unplaced_status`; it is the same input and the same
-                    // silence, and the number is already on `shapes.list`.
-                    return;
+                // **MEMBERSHIP IS DECIDED BY `state` ALONE, NEVER BY `account`**
+                // (NONIDLE-1, TC-48). This arm used to return on `account: None`
+                // before reading `state`, which had two consequences: a busy
+                // thread the daemon could not place never reached the roster, so
+                // a face trusting the complete roster drew it idle while it ran;
+                // and an entry whose thread later went idle with no account was
+                // never removed, so it stayed busy on every screen. An unplaced
+                // thread now rides as [`UNPLACED`].
+                let account = account.as_deref().unwrap_or(UNPLACED);
+                if account != UNPLACED {
+                    tx.placed.insert(thread_id.clone(), account.to_string());
+                }
+                // **AN IDLE THREAD IN AN OWN ERROR STATE STAYS, UNDER ITS ERROR
+                // WORD** (NONIDLE-1 option B): only plain `idle` removes.
+                let word = match state.as_str() {
+                    "idle" => tx.errors.get(thread_id).cloned(),
+                    _ => Some(state.clone()),
                 };
                 let pool = tx.pools.key(FLEET.to_string());
-                if state == "idle" {
+                let Some(state) = word else {
                     // **ONLY `idle` REMOVES.** Parked, retrying and queued stay:
                     // they are not free, and a roster that hid them would answer
                     // "nothing is going on" while three threads waited. This is
@@ -523,12 +670,12 @@ impl Shape<Input> for NonIdle {
                     // `shared` block publishes.
                     pool.threads.remove(thread_id);
                     return;
-                }
+                };
                 let parent = tx.lineage.get(thread_id).cloned();
                 let ancestors = ancestors_of(&tx.lineage, thread_id);
                 let pool = tx.pools.key(FLEET.to_string());
                 let e = pool.threads.key(thread_id.clone());
-                e.emit(at, account, state, *executing, *queued);
+                e.emit(at, account, &state, *executing, *queued);
                 e.parent_id = parent;
                 e.ancestors = ancestors;
             }
@@ -538,6 +685,7 @@ impl Shape<Input> for NonIdle {
                 for r in &row.runs {
                     tx.lineage.insert(r.id.clone(), thread_id.clone());
                 }
+                fold_child_errors(tx, at, row);
                 // A child already on the roster before its parent's fact
                 // arrived (hydrate raced the spawn) is corrected in place —
                 // and so is every roster entry BELOW it, whose `ancestors`
@@ -618,6 +766,196 @@ impl Shape<Input> for NonIdle {
 /// `crate::shapes::accounts` without reaching through that module. One read,
 /// two projections — see [`NonIdle::hydrates`].
 pub use crate::shapes::accounts::ThreadRows;
+
+/// **THE WHOLE NON-IDLE ROSTER, PLACED OR NOT** (NONIDLE-1, TC-48) — the read
+/// behind `ThreadRows` (`thread_rows_non_idle`), with its `unplaced` rows
+/// (`account: ""`, [`UNPLACED`]) added. The verdict rules are `ThreadRows`':
+/// truncated is `Partial`, nothing non-idle is `Empty`, a store error is
+/// `Partial` with no rows.
+#[derive(Default)]
+pub struct NonIdleRows;
+impl crate::shape::HydrateRequest for NonIdleRows {
+    const NAME: &'static str = "non_idle_rows";
+    type Response = crate::shapes::accounts::ThreadEntry;
+}
+
+impl Handles<NonIdleRows> for crate::runtime::ThreadManager {
+    fn hydrate(
+        &self,
+        _: NonIdleRows,
+    ) -> crate::shape::Hydration<crate::shapes::accounts::ThreadEntry> {
+        use crate::shape::Hydration;
+        match self.thread_rows_non_idle() {
+            Ok(n) => {
+                let mut rows = n.rows;
+                rows.extend(n.unplaced);
+                match n.truncated {
+                    Some(reason) => Hydration::Partial { reason, got: rows },
+                    None if rows.is_empty() => Hydration::Empty {
+                        reason: "no thread is running, queued, parked or retrying",
+                    },
+                    None => Hydration::Complete(rows),
+                }
+            }
+            Err(e) => Hydration::Partial {
+                got: Vec::new(),
+                reason: format!("{e}"),
+            },
+        }
+    }
+}
+
+/// **A PARENT'S CHILDREN LEVEL MOVES ITS CHILDREN'S OWN ERROR WORDS**
+/// (NONIDLE-1 option B). The LAST run of each child decides, as in
+/// `rolled_rows`: a finished `failed`/`interrupted` sets the word, anything
+/// else (an `ok`, a `cancelled`, a run still going) clears it. Only a child
+/// whose word CHANGED touches the roster, because `Map::key` dirties on reach:
+/// * on the roster under an error word (so the derivation had it `idle`):
+///   re-worded, or REMOVED when the word cleared;
+/// * absent (so `idle`, by the roster's own completeness) and now in error:
+///   ADDED under the word, placed where the daemon last said;
+/// * on the roster under a non-idle word: untouched — an error word applies
+///   only to an idle thread, and its `idle` status will read [`NonIdleRoot::errors`].
+fn fold_child_errors(
+    tx: &mut Tx<'_, NonIdleRoot>,
+    at: Timestamp,
+    row: &crate::shapes::threads::ChildrenRow,
+) {
+    let mut last: std::collections::BTreeMap<String, Option<&'static str>> = Default::default();
+    for r in &row.runs {
+        let w = r.finished.as_ref().and_then(|f| error_word(&f.outcome));
+        last.insert(r.id.clone(), w);
+    }
+    let mut changed: Vec<(String, Option<&'static str>)> = Vec::new();
+    for (id, w) in last {
+        let held = tx.errors.get(&id).map(String::as_str);
+        if held == w {
+            continue;
+        }
+        match w {
+            Some(w) => tx.errors.insert(id.clone(), w.to_string()),
+            None => tx.errors.remove(&id),
+        };
+        changed.push((id, w));
+    }
+    if changed.is_empty() || tx.pools.get(&FLEET.to_string()).is_none() {
+        return;
+    }
+    for (id, w) in changed {
+        let held = tx
+            .pools
+            .get(&FLEET.to_string())
+            .and_then(|p| p.threads.get(&id).map(|e| e.state.clone()));
+        let on_error_word = held.as_deref().is_some_and(|s| error_word(s).is_some());
+        match (held.is_some(), on_error_word, w) {
+            (true, true, None) => {
+                tx.pools.key(FLEET.to_string()).threads.remove(&id);
+            }
+            (true, true, Some(w)) | (false, _, Some(w)) => {
+                let account = tx.placed.get(&id).cloned().unwrap_or_else(|| UNPLACED.to_string());
+                let parent = tx.lineage.get(&id).cloned();
+                let ancestors = ancestors_of(&tx.lineage, &id);
+                let e = tx.pools.key(FLEET.to_string()).threads.key(id);
+                e.emit(at, &account, w, false, 0);
+                e.parent_id = parent;
+                e.ancestors = ancestors;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The error-word threads ([`NonIdleErrors`]) that are not already among the
+/// non-idle `rows`, as roster rows — each only if `thread_states` confirms it
+/// `idle`, under its error word, placed by `account_of` (else [`UNPLACED`]),
+/// `since` the run's finish.
+fn idle_error_rows(
+    p: &crate::runtime::ThreadManager,
+    rows: &[crate::shapes::accounts::ThreadEntry],
+    errs: &[ErrorRun],
+) -> crate::error::Result<Vec<crate::shapes::accounts::ThreadEntry>> {
+    let have: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.thread_id.as_str()).collect();
+    let missing: Vec<&ErrorRun> = errs.iter().filter(|e| !have.contains(e.id.as_str())).collect();
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> = missing.iter().map(|e| e.id.clone()).collect();
+    let states = p.thread_states(&ids)?;
+    Ok(missing
+        .into_iter()
+        .filter(|e| states.get(&e.id).is_some_and(|d| d.state == "idle"))
+        .map(|e| crate::shapes::accounts::ThreadEntry {
+            thread_id: e.id.clone(),
+            account: p.account_of(&e.id).unwrap_or_else(|| UNPLACED.to_string()),
+            state: e.word.clone(),
+            executing: false,
+            queued: states.get(&e.id).map(|d| d.queued).unwrap_or(0),
+            unread: 0,
+            detail: None,
+            since: chrono::DateTime::parse_from_rfc3339(&e.at)
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc)),
+        })
+        .collect())
+}
+
+/// One managed child whose LAST run reported an own error word.
+#[derive(Debug, Clone)]
+pub struct ErrorRun {
+    pub id: String,
+    /// One of [`ERROR_WORDS`].
+    pub word: String,
+    /// The run's `finished` stamp, RFC3339.
+    pub at: String,
+}
+
+/// **EVERY MANAGED CHILD WHOSE LAST RUN REPORTED `failed` OR `interrupted`**
+/// (NONIDLE-1 option B) — one load of each parent ledger the lineage names,
+/// each read through `children_row`, the builder `rolled_rows` reads. A ledger
+/// that cannot be loaded makes the answer `Partial`.
+#[derive(Default)]
+pub struct NonIdleErrors;
+impl crate::shape::HydrateRequest for NonIdleErrors {
+    const NAME: &'static str = "non_idle_errors";
+    type Response = ErrorRun;
+}
+
+impl Handles<NonIdleErrors> for crate::runtime::ThreadManager {
+    fn hydrate(&self, _: NonIdleErrors) -> crate::shape::Hydration<ErrorRun> {
+        use crate::shape::Hydration;
+        let mg = self.managed();
+        let parents: std::collections::BTreeSet<String> =
+            mg.lineage().into_iter().map(|(_, parent)| parent).collect();
+        let mut last: std::collections::BTreeMap<String, Option<(String, String)>> =
+            Default::default();
+        let mut failed: Option<String> = None;
+        for parent in parents {
+            match mg.load(&parent) {
+                Ok(Some(l)) => {
+                    for run in crate::shapes::threads::children_row(&l).runs {
+                        let w = run.finished.as_ref().and_then(|f| {
+                            error_word(&f.outcome).map(|w| (w.to_string(), f.at.clone()))
+                        });
+                        last.insert(run.id, w);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => failed = Some(format!("parent ledger {parent}: {e}")),
+            }
+        }
+        let got: Vec<ErrorRun> = last
+            .into_iter()
+            .filter_map(|(id, w)| w.map(|(word, at)| ErrorRun { id, word, at }))
+            .collect();
+        match failed {
+            Some(reason) => Hydration::Partial { got, reason },
+            None if got.is_empty() => Hydration::Empty {
+                reason: "no managed child's last run reported failed or interrupted",
+            },
+            None => Hydration::Complete(got),
+        }
+    }
+}
 
 /// **EVERY `(child, parent)` PAIR THE MANAGED LEDGERS RECORD** — the seed of
 /// [`NonIdleRoot::lineage`]. Whole, read once per hydrate.

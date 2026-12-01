@@ -14,6 +14,10 @@
 //! 4. **A MOVE IS A FIELD WRITE.** On `accounts` a placement change meant
 //!    scanning every account row for the thread somewhere else; here a thread
 //!    appears exactly once.
+//! 5. **MEMBERSHIP IS `state` ALONE** (NONIDLE-1, TC-48): a non-idle thread
+//!    with no account is on the roster (`account: ""`), and leaves it on idle.
+//! 6. **AN IDLE THREAD IN AN OWN ERROR STATE IS ON IT** (option B), under
+//!    `failed`/`interrupted`, so absence from a complete roster is plain idle.
 //!
 //! **Every test was forced red by a named mutation before it was believed**, and
 //! the mutation is in the test's own docstring.
@@ -364,23 +368,31 @@ async fn a_move_rewrites_the_account_and_never_duplicates_the_thread() {
     drop(tmp);
 }
 
-/// **A STATUS THE DAEMON CANNOT PLACE WRITES NOTHING** — no entry, and no `"?"`
-/// account. `account` is declared `Required` on an entry, so writing one without
-/// a placement would publish a thread as placed somewhere that does not exist.
-/// `accounts` counts this case as `unplaced_status` and the number is already on
-/// `shapes.list`.
+/// **A BUSY THREAD THE DAEMON CANNOT PLACE IS ON THE ROSTER** (NONIDLE-1,
+/// TC-48), with `account` spelled `""` (`nonidle::UNPLACED`), for every
+/// non-idle word — and `idle` takes it off.
 ///
-/// **THE MUTATION.** The fold's `let Some(account) = account else { return }`
-/// replaced by `let account = account.clone().unwrap_or_else(|| "?".into())`.
-/// The roster then grows an entry and the assertion fires.
+/// The roster is a COMPLETE inventory, and a face reads a thread absent from a
+/// complete roster as idle. The fold used to return on `account: None` before
+/// it read `state`, so a running unplaced thread was drawn idle.
+///
+/// `account` must still be a STRING: every seam reader (`view::roster`,
+/// `view::running`) refuses the whole roster on an entry whose `account` is not
+/// one, so `null` would blank the fleet. Asserted as `is_string()`.
+///
+/// **THE MUTATION (red on the code before this change).** The fold's old
+/// `let Some(account) = account else { return };` — the unplaced id never
+/// reaches the roster and the first `entry(..).unwrap_or_else` fires.
+/// **OPPOSED** by the placed thread, which must keep its own account `first`
+/// throughout (a fold that wrote `""` for everyone fails that), and by the
+/// final `idle`, which must remove (a fold that admitted every status fails it).
 #[tokio::test]
-async fn an_unplaced_status_mints_no_entry() {
+async fn a_busy_unplaced_thread_is_on_the_roster_until_it_goes_idle() {
     let (m, tmp) = start().await;
     let a = thread_on(&m, tmp.path());
     enqueue(&m, &a, 1);
     // A thread id that was never created: the property is about the FOLD's
-    // treatment of `account: None` and nothing else, so the fixture does not
-    // also depend on a second thread's lifecycle.
+    // treatment of `account: None` and nothing else.
     let unplaced = "00000000-0000-4000-8000-000000000000";
 
     let mut f = watch_roster(&m, 25).await;
@@ -394,30 +406,288 @@ async fn an_unplaced_status_mints_no_entry() {
         "POSITIVE SENTINEL: the unplaced id is not on the roster yet: {before:?}"
     );
 
-    m.hub.emit(status(unplaced, "active", true, None));
-    settle().await;
+    for state in ["active", "parked", "retrying", "queued"] {
+        m.hub.emit(status(unplaced, state, state == "active", None));
+        settle().await;
+        let r = roster(&drain(&mut f));
+        let e = entry(&r, unplaced).unwrap_or_else(|| {
+            panic!(
+                "a `{state}` thread with no account must be ON the roster — off a \
+                 complete roster a face draws it idle: {r:?}"
+            )
+        });
+        assert_eq!(e["state"], json!(state), "the state word follows: {e}");
+        assert!(e["account"].is_string(), "account stays a string: {e}");
+        // `""` spelled literally, not `nonidle::UNPLACED`, so this file
+        // compiles against the code before this change for the red run.
+        assert_eq!(e["account"], json!(""), "unplaced is `\"\"`: {e}");
+        assert_eq!(
+            entry(&r, &a).map(|e| e["account"].clone()),
+            Some(json!("first")),
+            "OPPOSING: the placed thread keeps its own account: {r:?}"
+        );
+        assert_eq!(r.len(), 2, "one entry each, never a duplicate: {r:?}");
+    }
 
-    // **THE ASSERTION IS THAT NOTHING WAS PUBLISHED AT ALL**, which is stronger
-    // than "no entry appeared" and is the honest shape of this property: the
-    // fold returns before touching the pool, so the roster is not re-exported
-    // and the consumer is told nothing — there is no frame to inspect.
-    //
-    // (Asserting it by re-reading a roster is what the first version of this
-    // test did, and it failed `no roster frame among 0 frames` — reading the
-    // absence of a frame as a broken rig when it was the property itself.)
-    let frames = drain(&mut f);
+    m.hub.emit(status(unplaced, "idle", false, None));
+    settle().await;
+    let r = roster(&drain(&mut f));
     assert!(
-        frames.is_empty(),
-        "a status the daemon cannot place must publish NOTHING — inventing a \
-         `\"?\"` placement would publish a thread as placed somewhere that does \
-         not exist, and `account` is declared Required on an entry. Got {} \
-         frame(s): {:?}",
-        frames.len(),
-        frames
-            .iter()
-            .map(|f| (f.wire.op.clone(), f.wire.key.clone()))
-            .collect::<Vec<_>>()
+        entry(&r, unplaced).is_none(),
+        "`idle` removes an unplaced thread too: {r:?}"
     );
+    assert!(entry(&r, &a).is_some(), "OPPOSING: the placed one stays: {r:?}");
+    drop(tmp);
+}
+
+/// **A THREAD THAT GOES IDLE WITHOUT AN ACCOUNT LEAVES THE ROSTER** (NONIDLE-1)
+/// — the second way the old early return lied: an entry already on the roster
+/// whose idle status arrived with `account: None` was never removed, so it
+/// stayed busy on every screen.
+///
+/// **THE MUTATION (red on the code before this change).** The old early return: the idle status is
+/// dropped and the final assertion fires. **OPPOSED** by the non-idle unplaced
+/// status before it, which must KEEP the thread (a fold that removed on any
+/// unplaced status fails there).
+#[tokio::test]
+async fn a_thread_going_idle_with_no_account_leaves_the_roster() {
+    let (m, tmp) = start().await;
+    let a = thread_on(&m, tmp.path());
+    enqueue(&m, &a, 1);
+
+    let mut f = watch_roster(&m, 27).await;
+    assert!(
+        entry(&roster(&drain(&mut f)), &a).is_some(),
+        "POSITIVE SENTINEL: it must be on the roster before it can leave"
+    );
+
+    m.hub.emit(status(&a, "parked", false, None));
+    settle().await;
+    let r = roster(&drain(&mut f));
+    let e = entry(&r, &a).unwrap_or_else(|| panic!("parked keeps it: {r:?}"));
+    assert_eq!(e["state"], json!("parked"), "the state word follows: {e}");
+
+    m.hub.emit(status(&a, "idle", false, None));
+    settle().await;
+    let r = roster(&drain(&mut f));
+    assert!(
+        entry(&r, &a).is_none(),
+        "an idle status with no account must still remove the thread: {r:?}"
+    );
+    drop(tmp);
+}
+
+/// **A COLD SUBSCRIBER'S FIRST ROSTER CARRIES A BUSY UNPLACED THREAD, AND IS
+/// STILL WHOLE** (NONIDLE-1, TC-48). The fold fix alone held only for live
+/// edges: the hydrate's read skipped a non-idle thread with no account and
+/// still answered `Complete`, so the first export called itself whole while
+/// missing it — the exact roster a face reads "absent means idle" off.
+///
+/// The unplaced thread is an id with a waiting queue row and no `threads` row:
+/// `thread_states` derives `queued` for it and `account_of` is `None`.
+///
+/// **THE MUTATION (red on the code before this change).** The read's
+/// `let Some(account) = self.account_of(id) else { continue };` — the export
+/// lacks the unplaced id and the `unwrap_or_else` fires. **OPPOSED** by the
+/// placed thread, which must arrive on `first` (a read that wrote `""` for all
+/// fails), and by `complete: true` (a fix that merely marked the read partial
+/// fails it — that would be honest but would leave every listed thread `…`).
+#[tokio::test]
+async fn a_busy_unplaced_thread_is_on_the_first_subscribers_roster() {
+    let (m, tmp) = start().await;
+    let a = thread_on(&m, tmp.path());
+    enqueue(&m, &a, 1);
+    let unplaced = "00000000-0000-4000-8000-000000000901";
+    enqueue(&m, unplaced, 2);
+
+    let mut f = watch_roster(&m, 28).await;
+    let frames = drain(&mut f);
+    let export = frames
+        .iter()
+        .find(|f| f.wire.op == Op::Read && f.wire.key.as_deref() == Some(nonidle::FLEET))
+        .unwrap_or_else(|| panic!("no export of `{}` among {} frames", nonidle::FLEET, frames.len()));
+    let r = export.wire.row.as_ref().expect("the export carries the row")["threads"]
+        .as_array()
+        .cloned()
+        .expect("the roster cell is a list");
+
+    let e = entry(&r, unplaced).unwrap_or_else(|| {
+        panic!(
+            "a busy thread with no account must be on the FIRST roster — the \
+             export says it is whole, so a face draws a missing thread idle: {r:?}"
+        )
+    });
+    assert_eq!(e["state"], json!("queued"), "{e}");
+    assert_eq!(e["account"], json!(""), "unplaced is `\"\"`, a string: {e}");
+    assert_eq!(
+        entry(&r, &a).map(|e| e["account"].clone()),
+        Some(json!("first")),
+        "OPPOSING: the placed thread keeps its account: {r:?}"
+    );
+    assert_eq!(r.len(), 2, "exactly the two non-idle threads: {r:?}");
+    let cell = &export.wire.cells.as_ref().expect("the export carries cell states")["threads"];
+    assert_eq!(cell["complete"], json!(true), "and the roster is whole: {cell}");
+    drop(tmp);
+}
+
+/// Write a managed parent `p_id` with ONE committed child `child`, whose run
+/// finished with `outcome` — the two ledgers `Managed::lineage` and
+/// `children_row` read, written where `Managed::load` looks.
+fn managed_child_with_outcome(
+    m: &ThreadManager,
+    p_id: &str,
+    child: &str,
+    outcome: threads::ledger::spawn::Outcome,
+) {
+    use threads::ledger::spawn::{self as lspawn, SpawnRequest, Spawned};
+    use threads::ledger::{Ledger, ThreadMeta};
+    let mut p = Ledger::new(ThreadMeta::root(p_id, threads::ledger::claude_code::RUNTIME, "2026-10-29T00:00:00Z"));
+    let req = SpawnRequest::new(&format!("rid-{child}"), child, "task").detail(json!({"wake": "end"}));
+    let Spawned::Created { child: c, .. } =
+        lspawn::spawn(&mut p, None, |_| None, &req, "2026-10-29T00:00:01Z").unwrap()
+    else {
+        panic!("a fresh request id creates the child")
+    };
+    lspawn::report(&mut p, child, outcome, "the run's words", "2026-10-29T00:00:09Z");
+    let dir = m.managed().dir().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    p.write_jsonl(&dir.join(format!("{p_id}.jsonl"))).unwrap();
+    c.write_jsonl(&dir.join(format!("{child}.jsonl"))).unwrap();
+    assert_eq!(
+        m.managed().parent_of(child).as_deref(),
+        Some(p_id),
+        "POSITIVE SENTINEL: the fixture's lineage is readable"
+    );
+}
+
+/// **THE FIRST ROSTER CARRIES A BUSY NO-ACCOUNT THREAD AND AN IDLE-FAILED ONE,
+/// AND IS WHOLE** (NONIDLE-1 option B, TC-48). With both on it, "absent from a
+/// complete roster" means plain `idle` and nothing else, for every word a face
+/// shows — including `error`, which no longer needs a per-key `threads.rolled`.
+///
+/// The failed thread is a managed child whose last run reported `failed` and
+/// that has no store row, so `thread_states` derives `idle` for it; the
+/// cancelled one is its opposite.
+///
+/// **THE MUTATIONS (each red on the code before this change, and each opposed).** On the base both new
+/// ids are missing (the `unwrap_or_else`s fire). With `error_word` returning
+/// `Some` for every outcome, the `cancelled` child is admitted and its
+/// `is_none` fires — so a constant "admit every finished child" fails. With
+/// `idle_error_rows` dropped, the failed child is missing.
+#[tokio::test]
+async fn the_first_roster_carries_unplaced_and_idle_failed_threads_and_is_whole() {
+    use threads::ledger::spawn::Outcome;
+    let (m, tmp) = start().await;
+    let a = thread_on(&m, tmp.path());
+    enqueue(&m, &a, 1);
+    let unplaced = "00000000-0000-4000-8000-000000000902";
+    enqueue(&m, unplaced, 2);
+    let failed = "00000000-0000-4000-8000-000000000903";
+    let cancelled = "00000000-0000-4000-8000-000000000904";
+    managed_child_with_outcome(&m, "p-failed", failed, Outcome::Failed);
+    managed_child_with_outcome(&m, "p-cancelled", cancelled, Outcome::Cancelled);
+
+    let mut f = watch_roster(&m, 29).await;
+    let frames = drain(&mut f);
+    let export = frames
+        .iter()
+        .find(|f| f.wire.op == Op::Read && f.wire.key.as_deref() == Some(nonidle::FLEET))
+        .unwrap_or_else(|| panic!("no export of `{}` among {} frames", nonidle::FLEET, frames.len()));
+    let r = export.wire.row.as_ref().expect("the export carries the row")["threads"]
+        .as_array()
+        .cloned()
+        .expect("the roster cell is a list");
+
+    let u = entry(&r, unplaced).unwrap_or_else(|| panic!("busy no-account thread on the first roster: {r:?}"));
+    assert_eq!(u["state"], json!("queued"), "{u}");
+    assert_eq!(u["account"], json!(""), "{u}");
+    let e = entry(&r, failed).unwrap_or_else(|| panic!("idle-failed thread on the first roster: {r:?}"));
+    assert_eq!(e["state"], json!("failed"), "an idle thread in error carries its word: {e}");
+    assert_eq!(e["executing"], json!(false), "{e}");
+    assert_eq!(e["parent_id"], json!("p-failed"), "{e}");
+    assert!(
+        entry(&r, cancelled).is_none(),
+        "OPPOSING: a cancelled run is the user's own act and plain idle: {r:?}"
+    );
+    assert_eq!(
+        entry(&r, &a).map(|e| e["account"].clone()),
+        Some(json!("first")),
+        "OPPOSING: the placed thread keeps its account: {r:?}"
+    );
+    assert_eq!(r.len(), 3, "exactly the queued, the unplaced and the failed: {r:?}");
+    let cell = &export.wire.cells.as_ref().expect("the export carries cell states")["threads"];
+    assert_eq!(cell["complete"], json!(true), "and the roster is whole: {cell}");
+    drop(tmp);
+}
+
+fn children_fact(parent: &str, child: &str, outcome: Option<&str>) -> threads::event::Fact {
+    use threads::shapes::threads::{ChildFinished, ChildRun, ChildrenRow};
+    threads::event::Fact::ThreadChildren {
+        thread_id: parent.to_string(),
+        row: ChildrenRow {
+            outstanding: Vec::new(),
+            runs: vec![ChildRun {
+                id: child.to_string(),
+                agent: None,
+                name: None,
+                wake: "end".to_string(),
+                started_at: "2026-10-29T00:00:01Z".to_string(),
+                request_id: format!("rid-{child}"),
+                finished: outcome.map(|o| ChildFinished {
+                    outcome: o.to_string(),
+                    at: "2026-10-29T00:00:09Z".to_string(),
+                }),
+                last_activity_at: None,
+            }],
+        },
+    }
+}
+
+/// **LIVE: A CHILD THAT GOES IDLE AFTER A FAILED RUN STAYS, UNDER `failed`;
+/// A LATER CLEAN RUN TAKES IT OFF** (NONIDLE-1 option B).
+///
+/// Running, the failed report leaves it `active` (an error word applies only to
+/// an idle thread). Its `idle` status then keeps it as `failed`, placed where
+/// its status said. A newer `ok` level clears the word and removes it.
+///
+/// **THE MUTATIONS.** The fold's idle arm reading `None` instead of
+/// `tx.errors` — removed on idle, the `failed` assertion fires. `fold_child_errors`
+/// skipping the removal — the final `is_none` fires. **OPPOSED** by the
+/// `active` check after the failed report (a fold that wrote the error word
+/// over a running thread fails there).
+#[tokio::test]
+async fn a_child_idle_after_a_failed_run_stays_as_failed_until_a_clean_run() {
+    let (m, tmp) = start().await;
+    let a = thread_on(&m, tmp.path());
+    enqueue(&m, &a, 1);
+    let c = "00000000-0000-4000-8000-000000000905";
+
+    let mut f = watch_roster(&m, 30).await;
+    let _ = drain(&mut f);
+
+    m.hub.emit(status(c, "active", true, Some("first")));
+    settle().await;
+    m.hub.emit_fact(children_fact("p-live", c, Some("failed")));
+    settle().await;
+    let r = roster(&drain(&mut f));
+    assert_eq!(
+        entry(&r, c).map(|e| e["state"].clone()),
+        Some(json!("active")),
+        "OPPOSING: a running thread keeps its own word: {r:?}"
+    );
+
+    m.hub.emit(status(c, "idle", false, Some("first")));
+    settle().await;
+    let r = roster(&drain(&mut f));
+    let e = entry(&r, c).unwrap_or_else(|| panic!("idle after a failed run stays on the roster: {r:?}"));
+    assert_eq!(e["state"], json!("failed"), "{e}");
+    assert_eq!(e["account"], json!("first"), "{e}");
+
+    m.hub.emit_fact(children_fact("p-live", c, Some("ok")));
+    settle().await;
+    let r = roster(&drain(&mut f));
+    assert!(entry(&r, c).is_none(), "a clean last run clears the word and the entry: {r:?}");
+    assert!(entry(&r, &a).is_some(), "OPPOSING: the queued thread stays: {r:?}");
     drop(tmp);
 }
 

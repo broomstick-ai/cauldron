@@ -556,10 +556,10 @@ fn the_worktrees_are_read_from_git_off_the_ui_thread_in_a_live_face() {
     let git = |dir: &Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "{args:?}");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "root"]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "root"]);
     let wt = root.join("repo-wt");
     git(&repo, &["worktree", "add", "-q", "-b", "feature", wt.to_str().unwrap()]);
-    git(&wt, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "ahead by one"]);
+    git(&wt, &["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "ahead by one"]);
     std::fs::write(wt.join("x.txt"), "dirty").unwrap();
     let read = tui::cauldron::artifacts::read_worktrees("repo", repo.to_str().unwrap(), "main").unwrap();
     assert_eq!(read.len(), 1, "the primary checkout is the repo, never a worktree");

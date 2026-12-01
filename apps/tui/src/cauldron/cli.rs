@@ -87,7 +87,9 @@ tui --cauldron — the Cauldron face (Threads is live; the rest is fake data); `
                  the mouse, at a cell of the frame (column,row from 0, on a frame of --size
                  drawn just before it): click:X,Y press:X,Y drag:X,Y release:X,Y — a press,
                  drags and a release select that text and copy it (a --dump writes no
-                 clipboard: it says what would be copied on stderr)
+                 clipboard: it says what would be copied on stderr); wait:MS lets the face
+                 tick for MS milliseconds (the daemon's answers, a login it runs); snap
+                 prints the frame at that point; paste:TEXT pastes TEXT (`+` is a space)
   --size         frame size for --dump (default 110x48)
   --scroll       page scroll offset for --dump
 
@@ -138,7 +140,7 @@ struct Args {
     parent: Option<String>,
     boundaries: Option<String>,
     bus: Option<super::bus::BusPage>,
-    keys: Vec<event::Event>,
+    keys: Vec<Step>,
     /// The bucket's flags, in the order given.
     dump_ops: Vec<DumpOp>,
     /// `--send` (RV1.S12a): send the bucket the flags built, through the
@@ -148,6 +150,18 @@ struct Args {
     thread: Option<String>,
     agent: Option<String>,
     settle: Duration,
+}
+
+/// One `--keys` step: an event a terminal would deliver, or (#30) a pause
+/// in which the face ticks as the live loop would, or a frame printed then.
+#[derive(Debug, Clone)]
+pub enum Step {
+    Ev(event::Event),
+    /// `wait:MS`: tick the face (the daemon's answers, a child it runs) for
+    /// this long.
+    Wait(Duration),
+    /// `snap`: print the frame as it is now, under a `── snap N ──` line.
+    Snap,
 }
 
 /// One bucket flag (`--draft`, `--note`, `--quote`, `--paste`), applied by
@@ -258,7 +272,7 @@ fn parse(argv: Vec<String>) -> anyhow::Result<Args> {
             }
             "--keys" => {
                 for k in val("--keys")?.split_whitespace() {
-                    a.keys.extend(key_events(k)?);
+                    a.keys.extend(steps(k)?);
                 }
             }
             "--scroll" => a.scroll = val("--scroll")?.parse().context("--scroll")?,
@@ -337,14 +351,50 @@ fn key_events(k: &str) -> anyhow::Result<Vec<event::Event>> {
     Ok(kinds.into_iter().map(|kind| event::Event::Mouse(MouseEvent { kind, column, row, modifiers: M::NONE })).collect())
 }
 
+/// One `--keys` token as its steps: `wait:MS`, `snap` and `paste:TEXT` (a
+/// bracketed paste of TEXT, `+` for a space) are the driver's own (#30);
+/// anything else is [`key_events`].
+fn steps(k: &str) -> anyhow::Result<Vec<Step>> {
+    if k == "snap" {
+        return Ok(vec![Step::Snap]);
+    }
+    if let Some(ms) = k.strip_prefix("wait:") {
+        return Ok(vec![Step::Wait(Duration::from_millis(ms.parse().with_context(|| format!("--keys: `{k}` is wait:MILLISECONDS"))?))]);
+    }
+    if let Some(text) = k.strip_prefix("paste:") {
+        return Ok(vec![Step::Ev(event::Event::Paste(text.replace('+', " ")))]);
+    }
+    Ok(key_events(k)?.into_iter().map(Step::Ev).collect())
+}
+
 /// Hand `--keys`' events to the face. A mouse event is resolved against the
 /// frame he would be looking at, so a frame of `--size` is drawn before each.
+/// A `wait:` ticks the face as the live loop does; a `snap` prints the frame.
 fn press_keys(app: &mut App, args: &Args) -> anyhow::Result<()> {
+    let mut snaps = 0;
     for k in &args.keys {
-        if matches!(k, event::Event::Mouse(_)) {
-            render_to_text(app, args.size.0, args.size.1)?;
+        match k {
+            Step::Ev(e) => {
+                if matches!(e, event::Event::Mouse(_)) {
+                    render_to_text(app, args.size.0, args.size.1)?;
+                }
+                app.handle(e.clone());
+            }
+            Step::Wait(d) => {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < *d {
+                    super::threads::tick(app);
+                    std::thread::sleep(crate::app::FRAME_INTERVAL);
+                }
+            }
+            Step::Snap => {
+                snaps += 1;
+                println!("── snap {snaps} ──");
+                for row in render_to_text(app, args.size.0, args.size.1)? {
+                    println!("{row}");
+                }
+            }
         }
-        app.handle(k.clone());
     }
     Ok(())
 }
@@ -519,6 +569,7 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
             CTab::Status => app.rows[0] = i,
             super::app::page_tabs!() => app.rows[super::menu::SETTINGS_ROW] = i,
             CTab::Threads => app.threads.list_item = i,
+            CTab::Summary => app.rows[super::summary::SUMMARY_ROW] = i,
         }
         app.focus = Focus::Content;
         app.reveal = true;
@@ -571,6 +622,14 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
         }
     }
     press_keys(&mut app, &args)?;
+    // Issue #11: a dump of the Summary tab waits for its reads' first answer
+    // (the live face never waits: it draws `reading the soups…` first).
+    if args.dump && app.ctab == CTab::Summary {
+        if !app.summary.is_started() {
+            app.summary.start(&app.env);
+        }
+        settle_dump(&mut app, args.settle.max(Duration::from_secs(10)), |a| a.summary.shown.is_some());
+    }
     // REL-6d: keys that switched cauldron (`App::switch_env` tore the old
     // connection down) or went to a tab that reads the daemon start the
     // shown environment's connection through the launch's door — what the
@@ -890,6 +949,11 @@ fn run(term: &mut term_shell::Tui, app: &mut App) -> anyhow::Result<()> {
             app.start_live();
             dirty = true;
         }
+        // The Summary tab shown with its reads not started (the face opened
+        // on it, or switched environment on it): start them.
+        if app.ctab == CTab::Summary && !app.summary.is_started() {
+            app.summary.start(&app.env);
+        }
         if dirty {
             term.draw(|f| view::draw(f, app))?;
             dirty = false;
@@ -924,6 +988,8 @@ fn run(term: &mut term_shell::Tui, app: &mut App) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{parse, USAGE};
+    use ratatui::crossterm::event;
+    use std::time::Duration;
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|x| x.to_string()).collect()
@@ -1006,6 +1072,19 @@ mod tests {
         assert!(matches!(super::key_events(":").unwrap()[..], [Event::Key(_)]));
         assert!(super::key_events("click:3").is_err() && super::key_events("drag:a,1").is_err());
         assert!(parse(v(&["--keys", "press:1,1 drag:5,1 release:5,1"])).is_ok());
+    }
+
+    /// #30: the driver's own steps — `wait:MS`, `snap`, `paste:TEXT` — and a
+    /// malformed wait is refused; anything else is still a key.
+    #[test]
+    fn the_drivers_wait_snap_and_paste_steps_parse() {
+        use super::Step;
+        assert!(matches!(super::steps("wait:250").unwrap()[..], [Step::Wait(d)] if d == Duration::from_millis(250)));
+        assert!(matches!(super::steps("snap").unwrap()[..], [Step::Snap]));
+        assert!(matches!(&super::steps("paste:a+b#c").unwrap()[..], [Step::Ev(event::Event::Paste(t))] if t == "a b#c"));
+        assert!(super::steps("wait:soon").is_err());
+        assert!(matches!(super::steps("enter").unwrap()[..], [Step::Ev(event::Event::Key(_))]));
+        assert!(parse(v(&["--keys", "down enter wait:10 snap paste:x esc"])).is_ok());
     }
 
     #[test]

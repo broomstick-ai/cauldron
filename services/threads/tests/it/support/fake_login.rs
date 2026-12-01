@@ -173,3 +173,84 @@ pub fn sign_in_verified(m: &threads::ThreadManager, label: &str, email: &str) {
     std::fs::write(parent.join(KC).join(service_of(&slot)), format!("tok|{email}|test")).unwrap();
     std::fs::write(slot.join("login-hint"), format!("{email}\n")).unwrap();
 }
+
+/// **PLAY THE INTERFACE** (#30): run the command a prepared login names, the
+/// way the terminal interface does — on pipes, the variables it names set on
+/// top, from its directory — read until the paste prompt, write `code` (or
+/// nothing), and wait for the exit. Returns the exit code (`None`: killed on
+/// the bound) and everything it printed.
+///
+/// `prepared` is the `accounts/login/prepare` payload's `command`, or a
+/// [`threads::login::LoginCommand`] rendered the same way by [`command_json`].
+pub fn run_as_interface(command: &serde_json::Value, code: Option<&str>) -> (Option<i32>, String) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut c = Command::new(command["program"].as_str().expect("a program"));
+    for a in command["args"].as_array().expect("args") {
+        c.arg(a.as_str().unwrap());
+    }
+    for (k, v) in command["env"].as_object().expect("env") {
+        c.env(k, v.as_str().unwrap());
+    }
+    c.current_dir(command["cwd"].as_str().expect("cwd"))
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().expect("the login command runs");
+    let mut out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut said = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stdin = child.stdin.take();
+    let mut written = false;
+    loop {
+        if !written && said.contains("Paste code here") {
+            if let (Some(code), Some(w)) = (code, stdin.as_mut()) {
+                let _ = w.write_all(format!("{code}\n").as_bytes());
+                let _ = w.flush();
+            }
+            written = true;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            while let Ok(b) = rx.recv_timeout(Duration::from_millis(50)) {
+                said.push_str(&String::from_utf8_lossy(&b));
+            }
+            let mut e = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut e);
+            said.push_str(&e);
+            return (st.code(), said);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (None, said);
+        }
+        if let Ok(b) = rx.recv_timeout(Duration::from_millis(20)) {
+            said.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+}
+
+/// A [`threads::login::LoginCommand`] as the `prepare` reply's `command`.
+pub fn command_json(c: &threads::login::LoginCommand) -> serde_json::Value {
+    let env: serde_json::Map<String, serde_json::Value> =
+        c.env.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect();
+    serde_json::json!({
+        "program": c.program.to_string_lossy(),
+        "args": c.args,
+        "env": env,
+        "cwd": c.cwd.to_string_lossy(),
+    })
+}

@@ -110,7 +110,7 @@ fn n1_n2_the_top_left_is_the_name_and_threads_is_a_tab() {
     // V1.1: the environment bar is row 1, under the global bar.
     let top = s.lines().nth(1).unwrap();
     assert!(top.starts_with("  prod  ▾"), "{top:?}");
-    assert!(top.trim_end().ends_with("Cauldron | Threads | Status | Permissions | Settings"), "{top:?}");
+    assert!(top.trim_end().ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{top:?}");
     let bar = render_bg_at(&mut a, 120, 60, 40, 1).unwrap();
     assert_eq!(render_bg_at(&mut a, 120, 60, 0, 1).unwrap(), bar, "the margin is the bar's own background");
     press_at(&mut a, 3, 1);

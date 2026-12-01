@@ -63,6 +63,11 @@ pub struct Select {
     /// The left press being held until it is known to be a click (released
     /// where it was pressed, no drag) or a selection (dragged).
     pending: Option<MouseEvent>,
+    /// Rows of the frame being drawn that CONTINUE the row above: text the
+    /// face wrapped to fit, not a line of its own. A selection joins such a
+    /// row to the one above with its joiner (`""` inside a word — a long
+    /// sign-in address — or `" "` at a space), never with a newline.
+    soft: Vec<(u16, &'static str)>,
 }
 
 /// What the face does with an event after the selection has seen it.
@@ -78,6 +83,16 @@ pub enum Then {
 }
 
 impl Select {
+    /// A row drawn as the continuation of the row above (see `soft`).
+    pub fn mark_soft(&mut self, row: u16, joiner: &'static str) {
+        self.soft.push((row, joiner));
+    }
+
+    /// Forget the previous frame's continuation rows (a frame starts).
+    pub fn clear_soft(&mut self) {
+        self.soft.clear();
+    }
+
     /// Whether cells are selected (a drag moved off its press).
     pub fn active(&self) -> bool {
         self.anchor.is_some() && self.head.is_some()
@@ -116,8 +131,9 @@ impl Select {
     /// the first shares taken off, lines joined with `\n` (blank lines at
     /// either end dropped).
     pub fn text(&self) -> String {
-        let lines: Vec<String> = self
-            .spans()
+        let spans = self.spans();
+        let rows: Vec<u16> = spans.iter().map(|(y, _, _)| *y).collect();
+        let lines: Vec<String> = spans
             .into_iter()
             .map(|(y, x0, x1)| {
                 let s: String = (x0..=x1).filter_map(|x| self.screen.cell((x, y)).map(|c| c.symbol().to_string())).collect();
@@ -130,7 +146,17 @@ impl Select {
         let lines: Vec<String> = lines.into_iter().enumerate().map(|(i, l)| if i == 0 || l.is_empty() { l } else { l[margin..].to_string() }).collect();
         let first = lines.iter().position(|l| !l.is_empty()).unwrap_or(lines.len());
         let last = lines.iter().rposition(|l| !l.is_empty()).map_or(first, |i| i + 1);
-        lines[first..last.max(first)].join("\n")
+        let mut out = String::new();
+        for i in first..last.max(first) {
+            if i > first {
+                match self.soft.iter().find(|(y, _)| *y == rows[i]) {
+                    Some((_, j)) => out.push_str(j),
+                    None => out.push('\n'),
+                }
+            }
+            out.push_str(&lines[i]);
+        }
+        out
     }
 }
 
@@ -278,7 +304,7 @@ mod tests {
 
     fn sel(rows: &[&str], a: Pos, h: Pos, clip: Option<Rect>) -> Select {
         let screen = screen(rows);
-        Select { anchor: Some(a), head: Some(h), clip: clip.unwrap_or(screen.area), done: true, screen, pending: None }
+        Select { anchor: Some(a), head: Some(h), clip: clip.unwrap_or(screen.area), done: true, screen, pending: None, soft: Vec::new() }
     }
 
     #[test]
@@ -318,6 +344,14 @@ mod tests {
         // A head dragged into the sidebar is held at the clip's edge.
         s.head = Some(s.clamp((0, 1)));
         assert_eq!(s.head, Some((6, 1)));
+    }
+
+    #[test]
+    fn a_row_marked_as_a_continuation_joins_without_a_newline() {
+        let mut s = sel(&["https://x.te", "st/a?b=c", "and then", "words"], (0, 0), (4, 3), None);
+        s.mark_soft(1, "");
+        s.mark_soft(3, " ");
+        assert_eq!(s.text(), "https://x.test/a?b=c\nand then words");
     }
 
     #[test]

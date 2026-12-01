@@ -104,7 +104,23 @@ pub fn import(t: &Target, records: &[Value], o: &ImportOptions) -> Result<Import
     Ok(out)
 }
 
+/// **[`import`], as the MCP door's `soup_put` lands a batch**, for the stdio
+/// bridge while the `mcp` service is down: `digest` is the batch's identity
+/// as the service takes it (the records as asked, with the call's own
+/// citation, BEFORE the session is cited), so the same batch is recognised
+/// whichever way, and from whichever session, it landed. A batch that landed
+/// also answers the change cursor right after it, read while the writer
+/// lock is still held (so no other write can come between). `records` must
+/// already be stripped of what a read adds.
+pub fn import_digested(t: &Target, records: &[Value], o: &ImportOptions, digest: &str) -> Result<(ImportOutcome, Option<String>)> {
+    import_with(t, records, o, Some(digest))
+}
+
 fn import_stripped(t: &Target, records: &[Value], o: &ImportOptions) -> Result<ImportOutcome> {
+    import_with(t, records, o, None).map(|(out, _)| out)
+}
+
+fn import_with(t: &Target, records: &[Value], o: &ImportOptions, digest: Option<&str>) -> Result<(ImportOutcome, Option<String>)> {
     // Before any lock or proof: a batch carrying a review flag, or ripple
     // provenance, is refused whatever holds the soup (`submit` checks again).
     crate::review::refuse_review_flags(records)?;
@@ -114,7 +130,7 @@ fn import_stripped(t: &Target, records: &[Value], o: &ImportOptions) -> Result<I
     let (e, c) = (&t.env, &t.cauldron);
     let soup = c.soup();
     let pool = o.pool_name();
-    let digest = batch_digest(&pool, records);
+    let digest = digest.map(str::to_string).unwrap_or_else(|| batch_digest(&pool, records));
 
     let _copy;
     let _writer_lock;
@@ -136,7 +152,7 @@ fn import_stripped(t: &Target, records: &[Value], o: &ImportOptions) -> Result<I
         if !o.allow_duplicate {
             let earlier = landed_before(&dir.0, &c.name, &digest)?;
             if !earlier.is_empty() {
-                return Ok(already_landed(t, &pool, &digest, o, records.len(), earlier));
+                return Ok((already_landed(t, &pool, &digest, o, records.len(), earlier), None));
             }
         }
         _copy = dir;
@@ -169,7 +185,7 @@ fn import_stripped(t: &Target, records: &[Value], o: &ImportOptions) -> Result<I
         if !o.allow_duplicate {
             let earlier = landed_before(&soup, &c.name, &digest)?;
             if !earlier.is_empty() {
-                return Ok(already_landed(t, &pool, &digest, o, records.len(), earlier));
+                return Ok((already_landed(t, &pool, &digest, o, records.len(), earlier), None));
             }
         }
         // 4. The spine's own open, checked: it must have done nothing.
@@ -194,10 +210,10 @@ fn import_stripped(t: &Target, records: &[Value], o: &ImportOptions) -> Result<I
         if crate::clusters::wants_pool(records) {
             if !crate::clusters::has_pool(c) {
                 let dry = ImportOptions { dry_run: true, ..o.clone() };
-                if let ImportOutcome::Judged { mut doc, ok: false } = import(t, records, &dry)? {
+                if let (ImportOutcome::Judged { mut doc, ok: false }, _) = import_with(t, records, &dry, Some(&digest))? {
                     doc["dry_run"] = json!(false);
                     doc["judged_on"] = json!(JUDGED_BEFORE_THE_POOL);
-                    return Ok(ImportOutcome::Judged { doc, ok: false });
+                    return Ok((ImportOutcome::Judged { doc, ok: false }, None));
                 }
             }
             crate::clusters::ensure_pool(&mut cauldron, c)?;
@@ -205,7 +221,15 @@ fn import_stripped(t: &Target, records: &[Value], o: &ImportOptions) -> Result<I
         cauldron
     };
     let (doc, ok) = submit(&cauldron, t, records, o, &digest)?;
-    Ok(ImportOutcome::Judged { doc, ok })
+    // The cursor right after this write, while the writer lock is held.
+    let cursor = match (o.dry_run, doc.get("landed").is_some()) {
+        (false, true) => match (cauldron.committed_commit_counter(), crate::dumps::counter(c)) {
+            (Ok(n), Ok(d)) => Some(crate::cursor::cursor(c, n, d)),
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok((ImportOutcome::Judged { doc, ok }, cursor))
 }
 
 /// **Judge and (unless a dry run) land `records`** through `cauldron`, a

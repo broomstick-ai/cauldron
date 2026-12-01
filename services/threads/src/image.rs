@@ -941,8 +941,14 @@ pub fn report(cx: &Context) -> Value {
     };
     #[cfg(not(target_os = "macos"))]
     let (cdhash_res, status_res, ident_res, team_res, blob_res) = {
-        let e = || Err("code signing identity is only readable on macOS".to_string());
-        (e(), e(), e(), e(), e().map(|_: String| Vec::new()))
+        const WHY: &str = "code signing identity is only readable on macOS";
+        (
+            Err::<String, String>(WHY.to_string()),
+            Err::<u32, String>(WHY.to_string()),
+            Err::<String, String>(WHY.to_string()),
+            Err::<String, String>(WHY.to_string()),
+            Err::<Vec<u8>, String>(WHY.to_string()),
+        )
     };
 
     let running_cdhash_hex = cdhash_res.as_ref().ok().cloned();
@@ -993,11 +999,9 @@ pub fn report(cx: &Context) -> Value {
     });
 
     // ── the text vnode ───────────────────────────────────────────────────
+    // Off macOS there is no text vnode to read; the two facts below say so.
     #[cfg(target_os = "macos")]
     let text = text_vnode::of_self();
-    #[cfg(not(target_os = "macos"))]
-    let text: Result<text_vnode_stub::TextVnode, String> =
-        Err("the executing text vnode is only readable on macOS".into());
 
     #[cfg(target_os = "macos")]
     let (text_inode, text_kernel_path) = match &text {

@@ -1044,6 +1044,11 @@ pub struct NonIdleThreads {
     /// `Some(reason)` when [`MAX_NON_IDLE_HYDRATE_ROWS`] was hit. The read is a
     /// statement about the read, so it becomes `Hydration::Partial`.
     pub truncated: Option<String>,
+    /// NONIDLE-1 (TC-48): the non-idle rows the daemon cannot place
+    /// (`account_of` is `None`), with `account: ""`. Kept apart from `rows` so
+    /// `accounts` (which keys cards by account) never sees them, while
+    /// `threads/non-idle` (a COMPLETE roster) carries them.
+    pub unplaced: Vec<crate::shapes::accounts::ThreadEntry>,
 }
 
 /// **THE ANSWER TO "IS THIS THREAD RUNNING", AND THE ONLY ONE.**
@@ -1691,6 +1696,17 @@ impl ThreadManager {
             }),
         );
         let data_dir_for_shadow = data_dir.clone();
+        // Every login outcome that leaves a slot holding something nobody
+        // verified marks its account, whatever ended the login (round 4).
+        let login_marker: crate::login::Marker = {
+            let store = store.clone();
+            Arc::new(move |account: &str, why: &str| {
+                let now = crate::clock::now().to_rfc3339();
+                if let Err(e) = store.set_account_health(account, Some((&now, why))) {
+                    tracing::error!(account, "could not mark the account not to be used: {e}");
+                }
+            })
+        };
         let mgr = Self {
             budgets: budgets.clone(),
             store,
@@ -1704,7 +1720,12 @@ impl ThreadManager {
             mcp_endpoint: Arc::new(StdMutex::new(None)),
             managed: Arc::new(crate::managed::Managed::new(&data_dir)),
             started_at: crate::store::now_rfc3339(),
-            logins: crate::login::LoginSessions::default(),
+            logins: {
+                let l = crate::login::LoginSessions::default();
+                l.set_home(&data_dir);
+                l.set_marker(login_marker);
+                l
+            },
             probe,
             update: UpdateGate::new(data_dir.clone()),
             teardown,
@@ -3345,6 +3366,26 @@ impl ThreadManager {
         // unchanged reason: those are ROW cells, the fold's `holds` guard drops
         // them for a key nobody holds, and the first consumer to name the key
         // reads them out of the store in `hydrates_key`.
+        //
+        // ── EXCEPT ONE, FOR ONE SHAPE ───────────────────────────────────
+        //
+        // `threads/recent-updates` keeps a shape-level set of the threads a
+        // FACE started (`app_id` in `FACE_APPS`) and admits only those to its
+        // order. A face's thread created after that shape's hydrate must be in
+        // the set before its first `user_message`, so a face-app create emits
+        // the settings blob — the same JSON `settings_of` would parse back out
+        // of the `settings_json` written above. `shapes::threads`' `holds`
+        // guard drops it for this not-yet-held key, as the paragraph above
+        // says. Other apps' creates emit nothing: the set is an allow-list.
+        if self.hub.any_tracking() {
+            let blob = serde_json::to_value(&settings).unwrap_or(Value::Null);
+            if crate::shapes::recent::is_face_thread_in(&blob, &self.face_apps()) {
+                self.hub.emit_fact(Fact::ThreadSettings {
+                    thread_id: id.clone(),
+                    settings: blob,
+                });
+            }
+        }
         self.emit_status(&id);
         // `changed` is unconditionally true: this function REFUSES an id that
         // already exists, so there is no re-assertion path to report.
@@ -4763,17 +4804,19 @@ impl ThreadManager {
         let last_seqs = self.store.last_seqs(&ids)?;
 
         let mut rows = Vec::new();
+        let mut unplaced = Vec::new();
         for id in &ids {
             let Some(d) = derived.get(id) else { continue };
             if d.state == "idle" {
                 continue;
             }
-            let Some(account) = self.account_of(id) else {
-                continue;
-            };
-            rows.push(crate::shapes::accounts::ThreadEntry {
+            // NONIDLE-1: an unplaced non-idle thread is NOT skipped — it goes
+            // to `unplaced`, so the non-idle roster stays whole.
+            let account = self.account_of(id);
+            let into = if account.is_some() { &mut rows } else { &mut unplaced };
+            into.push(crate::shapes::accounts::ThreadEntry {
                 thread_id: id.clone(),
-                account,
+                account: account.unwrap_or_default(),
                 state: d.state.to_string(),
                 executing: d.executing,
                 queued: d.queued,
@@ -4786,7 +4829,7 @@ impl ThreadManager {
                 since: since.get(id).copied(),
             });
         }
-        Ok(NonIdleThreads { rows, truncated })
+        Ok(NonIdleThreads { rows, truncated, unplaced })
     }
 
     /// Broadcast a status transition. Transient like liveness — never in the
@@ -8062,12 +8105,11 @@ impl ThreadManager {
         self.hub
             .register(crate::shapes::recent_visits::RecentVisits, self.clone());
         // The non-idle roster — the THIRD index under `threads`, so after the
-        // pool for the same parents-first reason. It hydrates from the SAME
-        // `ThreadRows` read `accounts` uses, so it must not be registered before
-        // `accounts`: nothing enforces that ordering mechanically (the request is
-        // the producer's, not a shape's), but reading one roster twice from two
-        // places is the thing sharing the request exists to prevent, and keeping
-        // the two registrations in one order keeps that visible.
+        // pool for the same parents-first reason. It hydrates from the SAME read
+        // `accounts` uses (`thread_rows_non_idle`), through its own request
+        // `NonIdleRows`, which adds that read's `unplaced` rows (NONIDLE-1) that
+        // `accounts`' `ThreadRows` leaves out. Kept after `accounts` so the two
+        // projections of one read stay visibly paired; nothing enforces the order.
         self.hub
             .register(crate::shapes::nonidle::NonIdle, self.clone());
         self.hub
@@ -15552,6 +15594,14 @@ impl ThreadManager {
     /// same tree the CLI reads, rather than each re-deriving it from config and
     /// drifting.
     /// The managed subagent runtime's handle (`crate::managed`).
+    /// **THE APP IDS THIS DAEMON COUNTS AS FACES** — `config.toml`'s
+    /// `face_apps` when it is set, otherwise the compiled
+    /// [`crate::settings::FACE_APPS`]. The recents window admits exactly the
+    /// threads these apps started.
+    pub fn face_apps(&self) -> Vec<&str> {
+        self.config.face_apps()
+    }
+
     pub fn managed(&self) -> &crate::managed::Managed {
         &self.managed
     }

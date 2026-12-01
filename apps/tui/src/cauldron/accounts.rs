@@ -14,15 +14,19 @@
 //!   `pools.{pool}.accounts.{account}.enabled` (default on), which every
 //!   cauldron's `cauldron.accounts.{pool}.{account}.allowed` inherits.
 //! - **Logged in once.** `+ add account` and an account's `log in` run the
-//!   daemon's piped login: `accounts/login/begin` → the URL in the modal → the
-//!   pasted code to `accounts/login/{session_id}/complete`, `cancel` on Esc.
-//!   The new account arrives on the shape (rule 2.4: the ack is never the row).
+//!   login HERE, in this session (#30): `accounts/login/prepare` (the daemon
+//!   snapshots the slot and names the command) → this face runs it
+//!   ([`crate::cauldron::login_child`]) → the URL in the modal → the pasted
+//!   code to the script's stdin → `accounts/login/{session_id}/settle` (the
+//!   daemon checks who signed in; refused and reverted when it is the wrong
+//!   account), `cancel` on Esc at every step before that. The new account
+//!   arrives on the shape (rule 2.4: the ack is never the row).
 //! - **No address is ever drawn whole.** An account keyed by an email is
 //!   shown through the ONE masker, `pool::model::shown_name` (twins told
 //!   apart by `shown_among`); anything the daemon says back is masked the
 //!   same way (`pool::model::masked_text`); the pasted code is drawn as dots,
-//!   is never printed by `{:?}` ([`LoginCode`]), and never leaves this module
-//!   but in the `complete` request's params.
+//!   is never printed by `{:?}` ([`LoginCode`]), and never leaves this face
+//!   but on the login script's stdin (#30: it no longer goes to the daemon).
 //!
 //! [`Act::InPool`]: crate::cauldron::manage::Act::InPool
 
@@ -34,6 +38,7 @@ use serde_json::Value;
 use crate::acts::AccountVerb;
 use crate::cauldron::app::{App, Modal};
 use crate::cauldron::live::AccountReply;
+use crate::cauldron::login_child;
 
 use crate::pool::model::{masked_text, shown_among};
 
@@ -65,32 +70,92 @@ impl std::ops::DerefMut for LoginCode {
     }
 }
 
-/// Where a login in the modal stands.
+/// Where a login in the modal stands (#30: this face runs the login).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginStage {
-    /// `begin` is asked; nothing back yet.
+    /// `prepare` is asked: the threads daemon snapshots the account's slot.
     Starting,
-    /// The daemon's login is waiting for the code: open `url`, paste it.
+    /// The login script runs here, in this session; its address is awaited.
+    Running { session_id: String, command: String },
+    /// The script is waiting for the code: open `url`, paste it.
     AwaitCode { session_id: String, url: String },
-    /// The code went to the daemon.
+    /// The code went to the script, which exchanges it.
     Exchanging { session_id: String },
-    /// Finished, either way: what the daemon said, masked.
+    /// The script is done; the daemon checks who the slot signs in as.
+    Verifying { session_id: String },
+    /// Finished, either way: what was said, masked.
     Done { ok: bool, said: String },
 }
 
-/// The login modal's own words for its stage — the view draws these; none
-/// carries the code.
-pub fn stage_lines(stage: &LoginStage) -> Vec<(String, bool)> {
+/// The modal's own words for its stage — the view draws these, each a run
+/// of selectable text; none carries the code.
+pub fn stage_lines(stage: &LoginStage, bounds: &LoginBounds) -> Vec<(String, bool)> {
     match stage {
-        LoginStage::Starting => vec![("asking the threads daemon to start the login (its login script can take up to a minute to print the address)…".into(), false)],
-        LoginStage::AwaitCode { url, .. } => vec![
-            ("1. open this address and sign in:".into(), false),
-            (url.clone(), false),
-            ("2. paste the code it gives you, then Enter:".into(), false),
+        LoginStage::Starting => vec![(format!("step 1 of 4: asking the threads daemon to snapshot the account before the login, so a wrong-account sign-in can be undone (it answers within {}s)…", PREPARE_TIMEOUT.as_secs()), false)],
+        LoginStage::Running { command, .. } => vec![
+            (format!("step 2 of 4: running the login here, in this terminal's session (waiting up to {}s for its sign-in address):", bounds.url.as_secs()), false),
+            (command.clone(), false),
+            ("if macOS asks for keychain access, the dialog is on this screen".into(), false),
         ],
-        LoginStage::Exchanging { .. } => vec![("handing the code to the threads daemon…".into(), false)],
+        LoginStage::AwaitCode { url, .. } => vec![
+            ("step 3 of 4: open this address and sign in:".into(), false),
+            (url.clone(), false),
+            ("then paste the code it gives you, and Enter:".into(), false),
+        ],
+        LoginStage::Exchanging { .. } => vec![(format!("step 3 of 4: the login script is exchanging the code (waiting up to {}s)…", bounds.exchange.as_secs()), false)],
+        LoginStage::Verifying { .. } => vec![(format!("step 4 of 4: the threads daemon is checking which account the login signed in as (waiting up to {}s)…", SETTLE_TIMEOUT.as_secs()), false)],
         LoginStage::Done { ok: true, said } => vec![(said.clone(), false)],
         LoginStage::Done { ok: false, said } => vec![(said.clone(), true)],
+    }
+}
+
+/// How long the face waits for `prepare` (the daemon's snapshot is bounded
+/// at 20 s): `crate::seam::commands::LOGIN_PREPARE_TIMEOUT`.
+pub const PREPARE_TIMEOUT: std::time::Duration = crate::seam::commands::LOGIN_PREPARE_TIMEOUT;
+/// How long the face waits for `settle` (the server's identity read):
+/// `crate::seam::commands::LOGIN_SETTLE_TIMEOUT`.
+pub const SETTLE_TIMEOUT: std::time::Duration = crate::seam::commands::LOGIN_SETTLE_TIMEOUT;
+
+/// **THE LOGIN THIS FACE IS RUNNING** (#30): the child, for the modal with
+/// the same `tag`, and the daemon's session it settles into.
+#[derive(Debug)]
+pub struct LoginRun {
+    pub tag: u64,
+    pub session_id: String,
+    pub child: login_child::LoginChild,
+    /// Past this, no code was pasted: the child is ended well before the
+    /// daemon's own hold expires.
+    pub code_by: std::time::Instant,
+    /// What the face saw end the script (an exit status, a timeout), for
+    /// the verdict's words.
+    pub note: String,
+}
+
+/// **HOW LONG THE LOGIN WAITS FOR EACH THING** (#30), each said in the
+/// words of the timeout it ends in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginBounds {
+    /// For the script to print the sign-in address.
+    pub url: std::time::Duration,
+    /// For the script to finish once the code is written.
+    pub exchange: std::time::Duration,
+    /// For a code to be pasted (ended a minute before the daemon's hold).
+    pub code: std::time::Duration,
+}
+
+impl LoginBounds {
+    /// The defaults, or `TUI_LOGIN_URL_SECS`, `TUI_LOGIN_EXCHANGE_SECS`,
+    /// `TUI_LOGIN_CODE_SECS` (seconds), for a driven run that cannot wait
+    /// a minute.
+    pub fn from_env() -> LoginBounds {
+        fn var(name: &str, default: std::time::Duration) -> std::time::Duration {
+            std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0).map_or(default, std::time::Duration::from_secs)
+        }
+        LoginBounds {
+            url: var("TUI_LOGIN_URL_SECS", login_child::URL_TIMEOUT),
+            exchange: var("TUI_LOGIN_EXCHANGE_SECS", login_child::EXCHANGE_TIMEOUT),
+            code: var("TUI_LOGIN_CODE_SECS", CODE_WAIT),
+        }
     }
 }
 
@@ -240,8 +305,9 @@ impl App {
     }
 
     /// **START A LOGIN** for `account` — a new slot's name (from `+ add
-    /// account`) or an existing account's key (its `log in`): `begin` goes to
-    /// the daemon and the modal waits for its URL.
+    /// account`) or an existing account's key (its `log in`). #30: the
+    /// threads daemon is asked to PREPARE (snapshot the slot, name the
+    /// command); this face then runs the login itself ([`Self::account_tick`]).
     pub fn start_login(&mut self, account: &str) {
         let account = account.trim().to_string();
         // #35: an address is case-insensitive and names ONE slot.
@@ -259,45 +325,75 @@ impl App {
                 return;
             }
         }
+        // One login at a time in this face: a run still open is ended first,
+        // and named to the daemon as the one this replaces (any OTHER
+        // live login for the account refuses this one).
+        let supersedes = self.end_login_run(true);
         let tag = LOGIN_TAG.fetch_add(1, Ordering::SeqCst);
         let title = format!("Log in {}", self.shown_key(&account));
-        match self.live.account(AccountVerb::LoginBegin { account: account.clone() }, tag) {
+        match self.live.account(AccountVerb::LoginPrepare { account: account.clone(), supersedes }, tag) {
             Ok(()) => self.modal = Some(Modal::Login { title, stage: LoginStage::Starting, code: LoginCode::default(), tag }),
             Err(why) => self.modal = Some(Modal::Login { title, stage: LoginStage::Done { ok: false, said: format!("not started: {}", crate::pool::model::masked_in(&why, &account)) }, code: LoginCode::default(), tag }),
         }
     }
 
+    /// End the login this face is running, if any: its child is killed (the
+    /// whole process group) and, when `cancel`, the daemon is told, so it
+    /// puts back whatever landed and drops its snapshot. Returns the session
+    /// it ended, if one ran.
+    fn end_login_run(&mut self, cancel: bool) -> Option<String> {
+        let mut run = self.login_run.take()?;
+        run.child.kill();
+        if cancel {
+            let _ = self.live.account(AccountVerb::LoginCancel { session_id: run.session_id.clone() }, run.tag);
+        }
+        Some(run.session_id)
+    }
+
     /// Keys while the login modal is open: the code is typed or pasted into
-    /// its field, Enter hands it over, Esc leaves (and cancels a login the
-    /// daemon is holding).
+    /// its field, Enter hands it to the login script, Esc leaves — and at
+    /// every step before the daemon's verdict, cancels the login.
     pub(crate) fn login_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let Some(Modal::Login { stage, code, tag, .. }) = &mut self.modal else { return };
+        let Some(Modal::Login { stage, code, .. }) = &mut self.modal else { return };
         match (key.code, stage.clone()) {
-            (KeyCode::Esc | KeyCode::Left, LoginStage::AwaitCode { session_id, .. } | LoginStage::Exchanging { session_id }) => {
+            (KeyCode::Esc | KeyCode::Left, LoginStage::Running { .. } | LoginStage::AwaitCode { .. } | LoginStage::Exchanging { .. }) => {
                 code.clear();
-                let tag = *tag;
                 self.modal = None;
-                let _ = self.live.account(AccountVerb::LoginCancel { session_id }, tag);
-                self.notice = Some("login cancelled".into());
+                self.end_login_run(true);
+                self.notice = Some("login cancelled: the login script was stopped, and the threads daemon puts the account back as it was before".into());
             }
             (KeyCode::Esc | KeyCode::Left, LoginStage::Starting) => {
-                // `begin` is still out: its session is cancelled when its
-                // reply finds the modal gone (`account_tick`).
+                // `prepare` is still out: its session is cancelled when its
+                // reply finds the modal gone (`account_reply`).
                 self.modal = None;
                 self.notice = Some("login cancelled".into());
             }
-            (KeyCode::Esc | KeyCode::Left | KeyCode::Enter | KeyCode::Right, LoginStage::Done { .. }) => self.modal = None,
+            (KeyCode::Esc | KeyCode::Left, LoginStage::Verifying { .. }) => {
+                // The script is done; the daemon's check runs to its end
+                // either way (a crossed login is still reverted).
+                self.modal = None;
+                self.login_run = None;
+                self.notice = Some("closed; the threads daemon is still checking the login, and the account's row shows the result".into());
+            }
+            (KeyCode::Esc | KeyCode::Left | KeyCode::Enter | KeyCode::Right, LoginStage::Done { .. }) => {
+                self.modal = None;
+                self.login_run = None;
+            }
             (KeyCode::Enter | KeyCode::Right, LoginStage::AwaitCode { session_id, .. }) => {
                 let c = std::mem::take(&mut **code).trim().to_string();
                 if c.is_empty() {
                     return;
                 }
-                let tag = *tag;
-                *stage = LoginStage::Exchanging { session_id: session_id.clone() };
-                if let Err(why) = self.live.account(AccountVerb::LoginComplete { session_id, code: c }, tag) {
-                    if let Some(Modal::Login { stage, .. }) = &mut self.modal {
-                        *stage = LoginStage::Done { ok: false, said: format!("not signed in: {}", masked_text(&why)) };
+                let sent = match &mut self.login_run {
+                    Some(run) => run.child.send_code(&c),
+                    None => Err("the login script is no longer running".into()),
+                };
+                match sent {
+                    Ok(()) => *stage = LoginStage::Exchanging { session_id },
+                    Err(why) => {
+                        *stage = LoginStage::Done { ok: false, said: format!("not signed in: {why}") };
+                        self.end_login_run(true);
                     }
                 }
             }
@@ -305,28 +401,122 @@ impl App {
                 code.pop();
             }
             (KeyCode::Char('u'), LoginStage::AwaitCode { .. }) if ctrl => code.clear(),
-            (KeyCode::Char(ch), LoginStage::AwaitCode { .. }) if !ctrl => code.push(ch),
+            (KeyCode::Char(ch), LoginStage::AwaitCode { .. }) if !ctrl && code.len() < login_child::MAX_CODE_BYTES => code.push(ch),
             _ => {}
         }
     }
 
     /// A paste into the login modal: the code field takes it, trimmed.
+    /// A paste longer than any code is not taken: it is said, and the
+    /// field keeps what it had.
     pub(crate) fn login_paste(&mut self, s: &str) {
         if let Some(Modal::Login { stage: LoginStage::AwaitCode { .. }, code, .. }) = &mut self.modal {
-            code.push_str(s.trim());
+            let s = s.trim();
+            if code.len() + s.len() > login_child::MAX_CODE_BYTES {
+                self.notice = Some(format!(
+                    "that paste is {} KiB, and a sign-in code is under 1 KiB: it was not taken. Paste only the code the sign-in page shows.",
+                    s.len().div_ceil(1024)
+                ));
+                return;
+            }
+            code.push_str(s);
         }
     }
 
-    /// **WHAT THE DAEMON ANSWERED** an account verb, folded into the modal
-    /// (or a notice). Called on every tick; returns how many replies moved
-    /// something.
+    /// What the login script has said, its last lines (masked but for the
+    /// account's own name), for the modal to show under its step.
+    pub fn login_said(&self, n: usize) -> Vec<String> {
+        let Some(run) = &self.login_run else { return Vec::new() };
+        let own = match &self.modal {
+            Some(Modal::Login { title, .. }) => title.strip_prefix("Log in ").unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        run.child.tail(n).into_iter().map(|l| crate::pool::model::masked_in(&l, &own)).collect()
+    }
+
+    /// **WHAT THE DAEMON ANSWERED, AND WHERE THE LOGIN SCRIPT IS**, folded
+    /// into the modal (or a notice). Called on every tick; returns how many
+    /// things moved.
     pub fn account_tick(&mut self) -> usize {
         let replies = self.live.take_account_replies();
-        let n = replies.len();
+        let mut n = replies.len();
         for r in replies {
             self.account_reply(r);
         }
+        n += self.login_child_tick();
         n
+    }
+
+    /// Read the login script this face runs, and move the modal with it.
+    fn login_child_tick(&mut self) -> usize {
+        let (tag, session_id) = match &self.login_run {
+            Some(r) => (r.tag, r.session_id.clone()),
+            None => return 0,
+        };
+        let stage = match &self.modal {
+            Some(Modal::Login { tag: t, stage, .. }) if *t == tag => stage.clone(),
+            _ => {
+                // The modal is gone (or another login's): end this one.
+                self.end_login_run(true);
+                return 1;
+            }
+        };
+        if matches!(stage, LoginStage::Verifying { .. } | LoginStage::Done { .. }) {
+            return 0;
+        }
+        let run = self.login_run.as_mut().expect("checked above");
+        let poll = run.child.poll();
+        let late = matches!(stage, LoginStage::AwaitCode { .. }) && std::time::Instant::now() >= run.code_by;
+        match poll {
+            login_child::Poll::Pending if late => {
+                let secs = self.login_bounds.code.as_secs();
+                let within = if secs >= 120 { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
+                self.end_login_run(true);
+                self.set_login_stage(LoginStage::Done { ok: false, said: format!("timed out waiting for the code: none was pasted within {within}, so the login script was stopped and the login cancelled. Log in again when ready.") });
+                1
+            }
+            login_child::Poll::Pending => 0,
+            login_child::Poll::Url(url) => {
+                self.set_login_stage(LoginStage::AwaitCode { session_id, url });
+                1
+            }
+            login_child::Poll::Exited(code) => {
+                let shown = code.map_or_else(|| "by a signal".to_string(), |c| c.to_string());
+                let printed = self.login_run.as_ref().is_some_and(|r| r.child.printed_url());
+                let note = if matches!(stage, LoginStage::Running { .. }) && !printed {
+                    format!("the login script stopped before it printed the sign-in address (exit {shown})")
+                } else if code == Some(0) {
+                    String::new()
+                } else if matches!(stage, LoginStage::Exchanging { .. }) {
+                    format!("the login script exited {shown} after the code was pasted")
+                } else {
+                    format!("the login script exited {shown} before a code was pasted")
+                };
+                self.settle_login(tag, session_id, code, note);
+                1
+            }
+            login_child::Poll::TimedOut(why) => {
+                self.settle_login(tag, session_id, None, why);
+                1
+            }
+        }
+    }
+
+    fn set_login_stage(&mut self, next: LoginStage) {
+        if let Some(Modal::Login { stage, .. }) = &mut self.modal {
+            *stage = next;
+        }
+    }
+
+    /// The script is done (or was stopped): ask the daemon for its verdict.
+    fn settle_login(&mut self, tag: u64, session_id: String, exit_code: Option<i32>, note: String) {
+        if let Some(run) = &mut self.login_run {
+            run.note = note;
+        }
+        self.set_login_stage(LoginStage::Verifying { session_id: session_id.clone() });
+        if let Err(why) = self.live.account(AccountVerb::LoginSettle { session_id, exit_code }, tag) {
+            self.set_login_stage(LoginStage::Done { ok: false, said: format!("the login script finished, but the threads daemon could not be asked to check it: {why}. The daemon checks it on its own when its hold expires.") });
+        }
     }
 
     fn account_reply(&mut self, r: AccountReply) {
@@ -340,36 +530,100 @@ impl App {
         if !current {
             // He left this login: a session the daemon opened for it after
             // he did is cancelled, so nothing is left holding a login open.
-            if r.verb == "begin" {
+            if r.verb == "prepare" {
                 if let Some(session_id) = r.result.as_ref().ok().and_then(|p| p.get("session_id")).and_then(Value::as_str) {
                     let _ = self.live.account(AccountVerb::LoginCancel { session_id: session_id.to_string() }, r.tag);
                 }
             }
             return;
         }
-        let Some(Modal::Login { stage, title, .. }) = &mut self.modal else { return };
+        let Some(Modal::Login { title, .. }) = &self.modal else { return };
         // The account's own name, kept in full in the daemon's words (#35
         // round 2): only ANOTHER address in them is masked.
         let own = title.strip_prefix("Log in ").unwrap_or("").to_string();
         let masked_text = |t: &str| crate::pool::model::masked_in(t, &own);
-        *stage = match (r.verb, r.result) {
-            ("begin", Ok(p)) => match (p.get("session_id").and_then(Value::as_str), p.get("url").and_then(Value::as_str)) {
-                (Some(s), Some(u)) => LoginStage::AwaitCode { session_id: s.to_string(), url: u.to_string() },
-                _ => LoginStage::Done { ok: false, said: "the threads daemon started no login (no session or address came back)".into() },
-            },
-            ("begin", Err(why)) => LoginStage::Done { ok: false, said: format!("the threads daemon refused the login: {}", masked_text(&why)) },
-            ("complete", Ok(p)) if p.get("ok").and_then(Value::as_bool) == Some(true) => {
-                LoginStage::Done { ok: true, said: "signed in. The account is listed here when the threads daemon lists it.".into() }
+        let next = match (r.verb, r.result) {
+            ("prepare", Ok(p)) => {
+                let session_id = p.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
+                match login_child::LoginCommand::from_prepare(&p) {
+                    Err(why) if session_id.is_empty() => LoginStage::Done { ok: false, said: format!("the threads daemon prepared no login ({why})") },
+                    Err(why) => {
+                        let _ = self.live.account(AccountVerb::LoginCancel { session_id }, r.tag);
+                        LoginStage::Done { ok: false, said: format!("not started: {why}") }
+                    }
+                    Ok(cmd) => match login_child::LoginChild::spawn_with(&cmd, self.login_bounds.url, self.login_bounds.exchange, &self.login_env) {
+                        Err(why) => {
+                            let _ = self.live.account(AccountVerb::LoginCancel { session_id }, r.tag);
+                            LoginStage::Done { ok: false, said: format!("not started: {}", masked_text(&why)) }
+                        }
+                        Ok(child) => {
+                            // ONE SOURCE: the daemon's hold. The code is
+                            // waited for until the hold, less the whole
+                            // exchange and a minute, so every wait of this
+                            // face ends inside the hold.
+                            let held = p.get("expires_in_secs").and_then(Value::as_u64).map(std::time::Duration::from_secs).unwrap_or(crate::cauldron::accounts::DEFAULT_HOLD);
+                            let wait = self.login_bounds.code.min(code_wait_within(held, self.login_bounds.exchange));
+                            self.login_run = Some(LoginRun { tag: r.tag, session_id: session_id.clone(), child, code_by: std::time::Instant::now() + wait, note: String::new() });
+                            LoginStage::Running { session_id, command: cmd.shown() }
+                        }
+                    },
+                }
             }
-            ("complete", Ok(p)) => {
-                let why = p.get("refused").and_then(Value::as_str).map(|t| masked_text(t)).unwrap_or_else(|| "the login script refused, or the exchange failed".into());
-                LoginStage::Done { ok: false, said: format!("not signed in: {why}") }
+            ("prepare", Err(why)) if why.starts_with(crate::seam::commands::UNKNOWN_METHOD_PREFIX) => LoginStage::Done { ok: false, said: OLD_DAEMON.into() },
+            ("prepare", Err(why)) => LoginStage::Done { ok: false, said: format!("the threads daemon did not prepare the login: {}", masked_text(&why)) },
+            ("settle", Ok(p)) => {
+                let note = self.login_run.as_ref().map(|r| r.note.clone()).unwrap_or_default();
+                let said = self.login_said(8);
+                self.login_run = None;
+                if p.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let who = p.get("identity").and_then(Value::as_str).map(|e| format!(" as {}", masked_text(e))).unwrap_or_default();
+                    LoginStage::Done { ok: true, said: format!("signed in{who}: the threads daemon checked it with the server. The account is listed here when the daemon lists it.") }
+                } else {
+                    let daemon = p.get("refused").and_then(Value::as_str).or(p.get("output").and_then(Value::as_str)).map(|t| masked_text(t)).unwrap_or_else(|| "the login did not complete".into());
+                    let mut out = String::from("not signed in: ");
+                    if !note.is_empty() {
+                        out.push_str(&masked_text(&note));
+                        out.push_str(". ");
+                    }
+                    out.push_str("The threads daemon: ");
+                    out.push_str(&daemon);
+                    if !said.is_empty() && !note.contains("The last it said") {
+                        out.push_str("\nThe login script's last lines:\n");
+                        out.push_str(&said.join("\n"));
+                    }
+                    LoginStage::Done { ok: false, said: out }
+                }
             }
-            ("complete", Err(why)) => LoginStage::Done { ok: false, said: format!("not signed in: {}", masked_text(&why)) },
+            ("settle", Err(why)) => {
+                self.login_run = None;
+                LoginStage::Done { ok: false, said: format!("the login script finished, but the threads daemon's check did not answer: {}. The daemon still checks this login when its hold ends, and puts the slot back if it is not the right account; the account's row then shows the result.", masked_text(&why)) }
+            }
             (_, _) => return,
         };
+        if let Some(Modal::Login { stage, .. }) = &mut self.modal {
+            *stage = next;
+        }
     }
 }
+
+/// How long the modal waits for a pasted code before it ends the login, at
+/// most: the daemon's own hold decides ([`code_wait_within`]).
+pub const CODE_WAIT: std::time::Duration = std::time::Duration::from_secs(11 * 60);
+
+/// The daemon's hold when its reply names none (its `SESSION_TTL`).
+pub const DEFAULT_HOLD: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// **THE CODE WAIT, INSIDE THE HOLD**: the hold, less the whole
+/// exchange and a minute's margin, so a code pasted at the last moment still
+/// finishes its exchange (and is settled) while the daemon holds the login.
+pub fn code_wait_within(hold: std::time::Duration, exchange: std::time::Duration) -> std::time::Duration {
+    hold.saturating_sub(exchange).saturating_sub(std::time::Duration::from_secs(60))
+}
+
+/// What a face says when the daemon is older than it (#30): it serves no
+/// `accounts/login/prepare`.
+pub const OLD_DAEMON: &str = "not started: this threads daemon is older than this interface. It does not offer accounts/login/prepare, so it cannot hand the login to this interface (older daemons run the login themselves, without a terminal: issue #30). Upgrade threads to the same release (re-run the installer with --replace-running), or log in from a terminal with `claude-accounts login <address>`.";
+
 
 /// **An account name that is an email address** (#35), by the rule the
 /// threads daemon and the helper scripts share (`accounts::is_address_label`):

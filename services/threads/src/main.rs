@@ -116,6 +116,12 @@ async fn main() {
         println!("security: {}", threads::accounts::security_command().get_program().to_string_lossy());
         std::process::exit(0);
     }
+    // Hidden, read-only (KC2): which `claude` this process would spawn for a
+    // turn (`spawn::claude_bin`). Spawns nothing.
+    if args.iter().any(|a| a == "--claude-guard") {
+        println!("claude: {}", threads::spawn::claude_bin());
+        std::process::exit(0);
+    }
     tracing_subscriber_init();
     let config_path = parse_flag(&mut args, "--config");
     let as_json = take_flag(&mut args, "--json");

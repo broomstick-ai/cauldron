@@ -18,9 +18,10 @@ use crate::refusal;
 /// The longest a waiting call sleeps between two looks at the store.
 pub const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// `soup_changes` without a wait.
-pub fn changes(t: &Target, since: Option<&str>, limit: Option<usize>) -> Result<Value, Refusal> {
-    soup_door::changes::changes(t, since, limit).map_err(refusal)
+/// `soup_changes` without a wait. `budget` (the call's `max_chars`, as the
+/// reply bound counts it) bounds the work as well as the answer.
+pub fn changes(t: &Target, since: Option<&str>, limit: Option<usize>, detail: bool, budget: usize) -> Result<Value, Refusal> {
+    soup_door::changes::changes_within(t, since, limit, detail, Some(budget)).map_err(refusal)
 }
 
 /// `soup_changes` with `wait_secs` (and `since`): see the module docs.
@@ -31,6 +32,8 @@ pub fn waiting(
     wait_secs: u64,
     pulse: &Pulse,
     allowed: &mut dyn FnMut() -> Result<(), Refusal>,
+    detail: bool,
+    budget: usize,
 ) -> Result<Value, Refusal> {
     // The door's own refusal is kept whole and handed back as it was.
     let mut stopped: Option<Refusal> = None;
@@ -42,7 +45,7 @@ pub fn waiting(
             Err(e)
         }
     };
-    let out = soup_door::changes::changes_waiting(t, since, limit, std::time::Duration::from_secs(wait_secs), pulse, LOOK, &mut gate);
+    let out = soup_door::changes::changes_waiting(t, since, limit, std::time::Duration::from_secs(wait_secs), pulse, LOOK, &mut gate, detail, Some(budget));
     match (out, stopped) {
         (Err(_), Some(r)) => Err(r),
         (out, _) => out.map_err(refusal),

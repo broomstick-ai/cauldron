@@ -2680,3 +2680,722 @@ mod promises {
         );
     }
 }
+
+/// # NEVER DROP: a full shape FIFO coalesces, sheds and repairs — it does not
+/// lose (R9.BP1)
+///
+/// The defect (measured on a large store under load): the per-shape input FIFO
+/// dropped the NEWEST input when full. A drop outside the 5 s floor re-inited the
+/// whole shape (every mirror re-exported at a new epoch — the dashboard flicker);
+/// a drop inside the floor was answered with `publish()` and nothing else, a gap
+/// no frame ever repaired.
+///
+/// The fixture is a producer with a STORE written before every emit — exactly
+/// `threads`' ordering, a db write then an emit — so "the subscriber's final
+/// state equals the producer's" has a referent that is not the hub's own root:
+/// the store is written by the test, and the mirror is built only from frames.
+/// Two different things, compared.
+///
+/// Inputs carry a per-key `seq`, and the fold refuses `seq <= held` the way
+/// `threads/log` refuses a replay, so a refresh that reads the store AHEAD of the
+/// queue is not double-counted by the queued inputs folding after it.
+mod never_drop {
+    use crate::hub::*;
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{json, Value};
+
+    use crate::cell::Cells;
+    use crate::fold::{Outbox, Root};
+    use crate::mirror::Mirror;
+    use crate::operation::{DType::Scalar, Presence::Required, Scalar::Int};
+    use crate::wire::{CellState, ShapeInfo, Stamped, Timestamp};
+
+    #[derive(Clone, Debug)]
+    enum Ev {
+        /// A LEVEL: `level := v`. Coalescable, latest wins.
+        Set { key: String, seq: u64, v: u64 },
+        /// A COUNTER STEP: `total += n`. Not coalescable; its key is the debt.
+        Add { key: String, seq: u64, n: u64 },
+        /// A counter step the shape declines to name: the whole shape is the debt.
+        Opaque { key: String, seq: u64, n: u64 },
+        /// Folds to nothing on this shape.
+        Noise,
+    }
+    impl Kind for Ev {
+        fn kind(&self) -> &'static str {
+            "ev"
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Val {
+        level: u64,
+        total: u64,
+        seq: u64,
+    }
+
+    fn as_row(v: &Val) -> Value {
+        json!({ "level": v.level, "total": v.total, "seq": v.seq })
+    }
+
+    /// **THE PRODUCER'S STORE** — the truth a refresh reads and a test compares
+    /// the mirror against. Written BEFORE the emit, every time.
+    #[derive(Clone, Default)]
+    struct Store(Arc<Mutex<BTreeMap<String, Val>>>);
+
+    impl Store {
+        fn snapshot(&self) -> BTreeMap<String, Val> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// Writes the store, then emits — the `threads` order.
+    struct Producer {
+        hub: Arc<Hub<Ev>>,
+        store: Store,
+        seq: BTreeMap<String, u64>,
+    }
+
+    impl Producer {
+        fn next(&mut self, k: &str) -> u64 {
+            let s = self.seq.entry(k.to_string()).or_insert(0);
+            *s += 1;
+            *s
+        }
+        fn set(&mut self, k: &str, v: u64) {
+            let seq = self.next(k);
+            {
+                let mut st = self.store.0.lock().unwrap();
+                let e = st.entry(k.to_string()).or_default();
+                e.level = v;
+                e.seq = seq;
+            }
+            self.hub.emit(Ev::Set {
+                key: k.to_string(),
+                seq,
+                v,
+            });
+        }
+        fn add(&mut self, k: &str, n: u64) {
+            let seq = self.write_add(k, n);
+            self.hub.emit(Ev::Add {
+                key: k.to_string(),
+                seq,
+                n,
+            });
+        }
+        fn opaque(&mut self, k: &str, n: u64) {
+            let seq = self.write_add(k, n);
+            self.hub.emit(Ev::Opaque {
+                key: k.to_string(),
+                seq,
+                n,
+            });
+        }
+        fn write_add(&mut self, k: &str, n: u64) -> u64 {
+            let seq = self.next(k);
+            let mut st = self.store.0.lock().unwrap();
+            let e = st.entry(k.to_string()).or_default();
+            e.total += n;
+            e.seq = seq;
+            seq
+        }
+        fn noise(&self) {
+            self.hub.emit(Ev::Noise);
+        }
+    }
+
+    #[derive(Default)]
+    struct Vals {
+        rows: BTreeMap<String, Val>,
+        dirty: BTreeSet<String>,
+        added: Vec<String>,
+    }
+
+    impl Root for Vals {
+        fn keys(&self) -> Vec<String> {
+            self.rows.keys().cloned().collect()
+        }
+        fn row(&self, k: &str) -> Option<Value> {
+            self.rows.get(k).map(as_row)
+        }
+        fn cells(&self, k: &str) -> Option<Value> {
+            self.rows.contains_key(k).then(|| {
+                let known = CellState::Known {
+                    complete: true,
+                    folded_at: chrono::Utc::now(),
+                    since_init: false,
+                    covers_since: None,
+                };
+                json!({ "level": known, "total": known, "seq": known })
+            })
+        }
+        fn shared(&self) -> Value {
+            json!({})
+        }
+        fn shared_cells(&self) -> Value {
+            json!({})
+        }
+        fn drain(&mut self) -> Outbox {
+            Outbox {
+                rows: std::mem::take(&mut self.dirty).into_iter().collect(),
+                added: std::mem::take(&mut self.added),
+                ..Default::default()
+            }
+        }
+        fn mark_dead(&mut self, _: &str) {}
+    }
+
+    crate::declare_cells! {
+        VAL_CELLS = [
+            ("level", Scalar(Int), Required, []),
+            ("total", Scalar(Int), Required, []),
+            ("seq", Scalar(Int), Required, []),
+        ]
+    }
+
+    fn fold_into(root: &mut Vals, ev: &Ev) {
+        let (key, seq) = match ev {
+            Ev::Noise => return,
+            Ev::Set { key, seq, .. } | Ev::Add { key, seq, .. } | Ev::Opaque { key, seq, .. } => {
+                (key, *seq)
+            }
+        };
+        let new = !root.rows.contains_key(key);
+        let r = root.rows.entry(key.clone()).or_default();
+        // The replay guard: a refresh may have read the store past this input.
+        if seq <= r.seq {
+            return;
+        }
+        match ev {
+            Ev::Set { v, .. } => r.level = *v,
+            Ev::Add { n, .. } | Ev::Opaque { n, .. } => r.total += *n,
+            Ev::Noise => unreachable!(),
+        }
+        r.seq = seq;
+        root.dirty.insert(key.clone());
+        if new {
+            root.added.push(key.clone());
+        }
+    }
+
+    fn classify(st: &Stamped<Ev>) -> Overflow {
+        match &st.value {
+            Ev::Noise => Overflow::Irrelevant,
+            Ev::Set { key, .. } => Overflow::Latest {
+                token: format!("set:{key}"),
+                key: key.clone(),
+            },
+            Ev::Add { key, .. } => Overflow::Key(key.clone()),
+            Ev::Opaque { .. } => Overflow::Unknown,
+        }
+    }
+
+    /// `Whole`, hydrated from the store, refreshable per key. `slow_ms` is the
+    /// synthetic starvation of test 3: the fold sleeps, in THIS process only.
+    struct Counted {
+        store: Store,
+        slow_ms: u64,
+    }
+
+    impl Shape<Ev> for Counted {
+        const NAME: &'static str = "counted";
+        const TRACKING: Tracking = Tracking::Lazy;
+        const CELLS: Cells = VAL_CELLS;
+        const SHARED: Cells = Cells::NONE;
+        type Producer = ();
+        type Root = Vals;
+        fn root(&self) -> Vals {
+            Vals::default()
+        }
+        fn hydrates(&mut self, _: &(), root: &mut Vals, _: Timestamp) {
+            root.rows = self.store.snapshot();
+            let _ = root.drain();
+        }
+        fn hydrates_key(&mut self, _: &(), root: &mut Vals, key: &str, _: Timestamp) -> bool {
+            let Some(v) = self.store.snapshot().get(key).copied() else {
+                return false;
+            };
+            root.rows.insert(key.to_string(), v);
+            let _ = root.drain();
+            true
+        }
+        fn folds(&mut self, st: &Stamped<Ev>, tx: &mut Tx<'_, Vals>) {
+            if self.slow_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.slow_ms));
+            }
+            fold_into(&mut **tx, &st.value);
+        }
+        fn overflow(st: &Stamped<Ev>) -> Overflow {
+            classify(st)
+        }
+    }
+
+    fn info(hub: &Hub<Ev>) -> ShapeInfo {
+        hub.list()
+            .into_iter()
+            .find(|s| s.name == "counted")
+            .expect("the shape")
+    }
+
+    fn fifo_counts(hub: &Hub<Ev>) -> (u64, u64) {
+        let slots = hub.shapes.read().unwrap();
+        let s = slots.iter().find(|s| s.name == "counted").unwrap();
+        (s.fifo.coalesced(), s.fifo.shed())
+    }
+
+    /// Every frame buffered so far, applied to the mirror. Answers how many.
+    fn drain_into(frames: &mut ConnFrames, m: &mut Mirror) -> usize {
+        let mut n = 0;
+        while let Ok(f) = frames.try_recv() {
+            let _ = m.apply(&f.wire);
+            n += 1;
+        }
+        n
+    }
+
+    /// The comparison that matters: every key the producer holds, as the
+    /// subscriber's mirror holds it. Names both sides in the failure.
+    fn assert_mirror_equals_store(m: &Mirror, store: &Store, why: &str) {
+        let truth = store.snapshot();
+        assert!(!truth.is_empty(), "the store must hold something to compare");
+        for (k, v) in &truth {
+            assert_eq!(
+                m.row(k),
+                &as_row(v),
+                "{why}: key `{k}` — mirror (left) vs producer's store (right)"
+            );
+        }
+    }
+
+    async fn setup(cap: usize, slow_ms: u64) -> (Arc<Hub<Ev>>, Producer, ConnFrames, Mirror) {
+        let hub = Arc::new(Hub::<Ev>::new());
+        let store = Store::default();
+        let mut p = Producer {
+            hub: hub.clone(),
+            store: store.clone(),
+            seq: BTreeMap::new(),
+        };
+        // The world before anybody subscribes: three keys.
+        {
+            let mut st = store.0.lock().unwrap();
+            for k in ["a", "b", "c"] {
+                st.insert(k.to_string(), Val::default());
+            }
+        }
+        p.seq.clear();
+        hub.register(
+            Counted {
+                store: store.clone(),
+                slow_ms,
+            },
+            (),
+            cap,
+        );
+        let mut frames = hub.connect(1);
+        let mut m = Mirror::new("counted");
+        m.learn(&info(&hub));
+        hub.subscribe("counted", None, 1, None).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drain_into(&mut frames, &mut m);
+        assert_eq!(m.row("a"), &as_row(&Val::default()), "the fixture needs a hydrated mirror first");
+        (hub, p, frames, m)
+    }
+
+    /// **(1) AN OVERFLOW OF UPDATES TO A FEW KEYS: THE SUBSCRIBER ENDS EQUAL TO
+    /// THE PRODUCER, WITH NO GAP AND NO WHOLE-SHAPE RE-INIT.**
+    ///
+    /// A current-thread runtime, so the burst below runs to completion before the
+    /// shape task is polled once: the FIFO (capacity 8) is full after its eighth
+    /// input, deterministically, whatever the machine's load. 200 rounds of: a
+    /// LEVEL on `a` and on `b` (coalesce), a STEP on `c` (cannot coalesce — its key
+    /// is the debt), three irrelevant inputs (shed).
+    ///
+    /// **Waits 5.5 s, outlasting the 5 s re-init floor and the 250 ms key-repair
+    /// interval**: a whole-shape re-init deferred to the floor's end
+    /// would land inside a shorter wait and `reinit == 0` would be a sentence that
+    /// could not fail.
+    ///
+    /// Red on the code before this change (these tests over the old behaviour): the
+    /// base dropped the newest input and re-inited — `reinit == 1`.
+    #[tokio::test]
+    async fn an_overflow_of_a_few_keys_coalesces_to_the_producers_state_without_a_reinit_outlasting_the_5s_floor(
+    ) {
+        let (hub, mut p, mut frames, mut m) = setup(8, 0).await;
+        for i in 1..=200u64 {
+            p.set("a", i);
+            p.set("b", 1000 + i);
+            p.add("c", 1);
+            p.noise();
+            p.noise();
+            p.noise();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+        drain_into(&mut frames, &mut m);
+
+        let i = info(&hub);
+        assert!(i.epoch.lost > 0, "the scenario requires a real overflow: {:?}", i.epoch);
+        assert_mirror_equals_store(&m, &p.store, "after an overflow, the subscriber's state");
+        assert_eq!(
+            i.epoch.reinit, 0,
+            "a per-key refresh sufficed (c is named by its key), so the shape must \
+             NOT have re-inited — a re-init re-exports every key at a new epoch, \
+             which is the dashboard flicker: {:?}",
+            i.epoch
+        );
+        // Checked LAST, so a run over base behaviour goes red on the guard above
+        // and not on these counters, which base does not have.
+        let (coalesced, shed) = fifo_counts(&hub);
+        assert!(
+            coalesced > 0 && shed > 0,
+            "and every class was exercised — coalesced (a/b levels) {coalesced}, \
+             shed (noise) {shed}"
+        );
+    }
+
+    /// **(2) A NON-COALESCABLE OVERFLOW INSIDE THE 5 s FLOOR REFRESHES ITS KEY —
+    /// AND AN UNNAMEABLE ONE IS DEFERRED TO THE FLOOR'S END, NOT SKIPPED.**
+    ///
+    /// Phase 1 forces a whole-shape re-init (an `Opaque` overflow) so the floor is
+    /// running. Phase 2, 600 ms later and so well inside the floor, overflows `c`
+    /// with steps: the base answered that with `publish()` and nothing else and
+    /// the mirror kept a stale `c` for ever; the fix refreshes `c` alone within
+    /// the 250 ms repair interval, and the shape does NOT re-init again. Phase 3,
+    /// still inside the floor, overflows with `Opaque` again: no key names it, so
+    /// the whole shape re-inits — when the floor ends, which the test outlasts
+    /// (5.6 s after phase 1).
+    #[tokio::test]
+    async fn a_non_coalescable_overflow_inside_the_5s_floor_refreshes_its_key_and_an_unnamed_one_reinits_at_the_floor_end(
+    ) {
+        let (hub, mut p, mut frames, mut m) = setup(8, 0).await;
+
+        // ── phase 1: the floor starts ────────────────────────────────────────
+        for _ in 0..40 {
+            p.opaque("a", 1);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drain_into(&mut frames, &mut m);
+        assert_eq!(info(&hub).epoch.reinit, 1, "phase 1 must re-init once to start the floor");
+        assert_mirror_equals_store(&m, &p.store, "after the phase-1 re-init");
+
+        // ── phase 2: a keyed overflow, inside the floor ──────────────────────
+        //
+        // The floor is measured from the RE-INIT ITSELF (`epoch.init_at`, which
+        // `reinit_now` stamps), not from a test-side clock, so a loaded machine
+        // that delays the task cannot make "inside the floor" a guess.
+        let reinit_at = info(&hub).epoch.init_at.expect("phase 1 re-inited");
+        let floor = chrono::Duration::seconds(REINIT_FLOOR_SECS);
+        for _ in 0..50 {
+            p.add("c", 1);
+        }
+        // Poll until the mirror holds the producer's `c` — bounded by the floor,
+        // so a base that never repairs falls through to the failing assertion.
+        let observed_at = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drain_into(&mut frames, &mut m);
+            let now = chrono::Utc::now();
+            let c = p.store.snapshot()["c"];
+            if m.row("c") == &as_row(&c) || now - reinit_at >= floor - chrono::Duration::milliseconds(300) {
+                break now;
+            }
+        };
+        assert_mirror_equals_store(
+            &m,
+            &p.store,
+            "a step overflow inside the 5 s floor must be refreshed, not left as a gap",
+        );
+        assert!(
+            observed_at - reinit_at < floor,
+            "and the refresh must have been observed INSIDE the floor, or it proves \
+             nothing about the floor: {} ms after the re-init",
+            (observed_at - reinit_at).num_milliseconds()
+        );
+        assert_eq!(
+            info(&hub).epoch.reinit,
+            1,
+            "and refreshed per key — the shape must not have re-inited for it"
+        );
+
+        // ── phase 3: an unnamed overflow, inside the floor ───────────────────
+        for _ in 0..40 {
+            p.opaque("b", 1);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let probed_at = chrono::Utc::now();
+        let reinits_inside = info(&hub).epoch.reinit;
+        if probed_at - reinit_at < floor - chrono::Duration::milliseconds(100) {
+            assert_eq!(
+                reinits_inside, 1,
+                "inside the floor the whole-shape repair waits (the floor still \
+                 bounds re-inits to one per 5 s)"
+            );
+        }
+        // Outlast the floor's end by 600 ms, measured from the re-init itself.
+        let left = (reinit_at + floor + chrono::Duration::milliseconds(600)) - chrono::Utc::now();
+        if left > chrono::Duration::zero() {
+            tokio::time::sleep(left.to_std().unwrap()).await;
+        }
+        drain_into(&mut frames, &mut m);
+        assert_eq!(
+            info(&hub).epoch.reinit,
+            2,
+            "an overflow inside the floor that no key names must re-init at the \
+             floor's end — the base skipped it and left the gap for ever"
+        );
+        assert_mirror_equals_store(&m, &p.store, "after the deferred re-init");
+    }
+
+    /// **(3) SYNTHETIC STARVATION, BOUNDED TO THIS PROCESS: A SLOW SHAPE TASK, A
+    /// FLOODING PRODUCER AND A THROTTLED READER — AND STILL NOTHING IS LOST.**
+    ///
+    /// The fold sleeps 2 ms per input (the shape task can fold ~500/s, a stand-in
+    /// for a starved daemon) while a producer THREAD emits in bursts of 40 with a
+    /// 1 ms pause — far faster than the fold — for 300 bursts, against a FIFO of 64. The
+    /// reader sleeps 15 ms per frame. No other process is loaded: every delay here
+    /// is a sleep inside this test.
+    ///
+    /// **Waits 5.6 s after the flood, outlasting the 5 s floor and the 250 ms
+    /// repair interval**, then drains the reader and compares.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_starved_task_a_flood_and_a_throttled_reader_still_end_equal_outlasting_the_5s_floor_and_the_repair_interval(
+    ) {
+        let (hub, p, frames, m) = setup(64, 2).await;
+        let store = p.store.clone();
+        let mirror = Arc::new(Mutex::new(m));
+        let lost_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        // The throttled reader.
+        let reader = {
+            let mirror = mirror.clone();
+            let lost_frames = lost_frames.clone();
+            let mut frames = frames;
+            tokio::spawn(async move {
+                while let Some(f) = frames.recv().await {
+                    let _ = mirror.lock().unwrap().apply(&f.wire);
+                    lost_frames.fetch_add(frames.take_lost(), std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            })
+        };
+
+        // The flood, from a plain thread.
+        let flood = std::thread::spawn(move || {
+            let mut p = p;
+            // COUNTED, not timed: a loaded machine slows the flood and the fold
+            // alike, and a timed flood then measured how busy the box was.
+            let mut i = 0u64;
+            for _ in 0..300 {
+                for _ in 0..10 {
+                    i += 1;
+                    p.set("a", i);
+                    p.set(&format!("k{}", i % 4), i);
+                    p.add("c", 1);
+                    p.noise();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            i
+        });
+        let rounds = tokio::task::spawn_blocking(move || flood.join().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5_600)).await;
+        // Let the throttled reader catch up with what is already buffered.
+        // Bounded (10 s): it stops early only on the very predicate asserted
+        // below, so a timeout falls through to a failing assertion, never a pass.
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let done = {
+                let m = mirror.lock().unwrap();
+                store.snapshot().iter().all(|(k, v)| m.row(k) == &as_row(v))
+            };
+            if done {
+                break;
+            }
+        }
+
+        let i = info(&hub);
+        assert!(
+            rounds > 100 && i.epoch.lost > 0,
+            "the starvation must have been real: {rounds} rounds, lost {}",
+            i.epoch.lost
+        );
+        assert_eq!(
+            lost_frames.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the CONNECTION channel must not have overflowed — that is the server's \
+             repair, a different queue, and a loss there would make this test about it"
+        );
+        assert_mirror_equals_store(
+            &mirror.lock().unwrap(),
+            &store,
+            "a starved shape under a flood, read by a throttled consumer",
+        );
+        assert_eq!(
+            i.epoch.reinit, 0,
+            "every input here is nameable by key, so no whole-shape re-init: {:?}",
+            i.epoch
+        );
+        let (coalesced, shed) = fifo_counts(&hub);
+        assert!(
+            coalesced > 0 && shed > 0,
+            "and every class was exercised — coalesced {coalesced}, shed {shed}"
+        );
+        reader.abort();
+    }
+
+    /// `Counted`, plus a count of its per-key store reads.
+    struct CountedReads {
+        inner: Counted,
+        key_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Shape<Ev> for CountedReads {
+        const NAME: &'static str = "counted";
+        const TRACKING: Tracking = Tracking::Lazy;
+        const CELLS: Cells = VAL_CELLS;
+        const SHARED: Cells = Cells::NONE;
+        type Producer = ();
+        type Root = Vals;
+        fn root(&self) -> Vals {
+            Vals::default()
+        }
+        fn hydrates(&mut self, p: &(), root: &mut Vals, at: Timestamp) {
+            self.inner.hydrates(p, root, at)
+        }
+        fn hydrates_key(&mut self, p: &(), root: &mut Vals, key: &str, at: Timestamp) -> bool {
+            self.key_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.hydrates_key(p, root, key, at)
+        }
+        fn folds(&mut self, st: &Stamped<Ev>, tx: &mut Tx<'_, Vals>) {
+            self.inner.folds(st, tx)
+        }
+        fn overflow(st: &Stamped<Ev>) -> Overflow {
+            classify(st)
+        }
+    }
+
+    /// **(6) ROW FRAMES DO NOT PILE UP ON A CONNECTION THAT HAS STOPPED READING;
+    /// IT GETS EACH ROW AT ITS LATEST STATE WHEN IT READS AGAIN.**
+    ///
+    /// No overflow here at all: the producer updates `a` and `b` steadily and
+    /// every debounced flush is a row frame (on `threads/log`, the whole retained
+    /// window). A connection that never reads used to queue up to
+    /// [`CONN_FRAME_CAPACITY`] of them — the memory a stalled face pinned. Now a
+    /// key's rows stop once its oldest unread one has waited
+    /// [`CONN_ROW_STALL_MS`] (and never more than [`CONN_ROW_FRAMES_UNREAD`] in
+    /// all), nothing is dropped (no lost
+    /// frame, no re-subscribe needed), and once it has read them it receives
+    /// each owed row ONCE, at its latest state: the mirror equals the producer.
+    ///
+    /// Red on the code before this change: 80 row frames queued.
+    #[tokio::test]
+    async fn row_frames_for_a_connection_that_stopped_reading_are_bounded_and_coalesced_to_the_latest() {
+        let (hub, mut p, mut frames, mut m) = setup(1024, 0).await;
+        // 120 rounds x 60 ms = 7.2 s, outlasting the stall time.
+        for i in 1..=120u64 {
+            p.set("a", i);
+            p.set("b", 100 + i);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut queued = Vec::new();
+        while let Ok(f) = frames.try_recv() {
+            queued.push(f);
+        }
+        let rows = queued.iter().filter(|f| carries_row(f)).count();
+        // Three subscribe answers, then `a` and `b` rows only until the first
+        // subscribe answer has waited the stall time; the flush is every 60 ms.
+        let per_key = (CONN_ROW_STALL_MS / 60 + 2) as usize;
+        let bound = (3 + 2 * per_key).min(CONN_ROW_FRAMES_UNREAD);
+        assert!(
+            rows <= bound,
+            "a connection that stopped reading holds {rows} unread row frames; the bound is {bound}"
+        );
+        assert_eq!(frames.take_lost(), 0, "nothing was dropped: the rows are owed, not lost");
+        for f in &queued {
+            let _ = m.apply(&f.wire);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let owed = drain_into(&mut frames, &mut m);
+        assert!(owed >= 1 && owed <= 3, "each owed row once, at its latest state: {owed} frames");
+        assert_mirror_equals_store(&m, &p.store, "after the stalled connection read again");
+        let _ = &hub;
+    }
+
+    /// **(5) A SUBSCRIBER THAT HAS STOPPED READING COSTS NOTHING THAT GROWS: ITS
+    /// REPAIR WAITS, COALESCED TO THE LATEST STATE, AND IT IS RESYNCED ON RETURN.**
+    ///
+    /// The only holder's frame channel is full (a face that stopped reading: a
+    /// suspended process, a sleeping laptop). A keyed overflow then makes `c` a
+    /// debt. A repair export to that connection can never land, so the repair
+    /// must not re-read the store and rebuild the whole retained window for it
+    /// every interval. Instead the key stays owed, and once the connection has
+    /// room the key is read ONCE, at its latest state, and exported. Nothing is
+    /// dropped: the mirror ends equal to the producer, with no re-subscribe.
+    ///
+    /// Red on the code before this change: the repair read `c` from the store
+    /// on every interval while nobody could receive it (`key_reads > 0`).
+    #[tokio::test]
+    async fn a_stalled_subscriber_is_not_repaired_into_a_full_channel_and_is_repaired_when_it_reads_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hub = Arc::new(Hub::<Ev>::new());
+        let store = Store::default();
+        let mut p = Producer { hub: hub.clone(), store: store.clone(), seq: BTreeMap::new() };
+        {
+            let mut st = store.0.lock().unwrap();
+            for k in ["a", "b", "c"] {
+                st.insert(k.to_string(), Val::default());
+            }
+        }
+        let key_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        hub.register(
+            CountedReads { inner: Counted { store: store.clone(), slow_ms: 0 }, key_reads: key_reads.clone() },
+            (),
+            8,
+        );
+        let mut frames = hub.connect(2);
+        let mut m = Mirror::new("counted");
+        m.learn(&info(&hub));
+        hub.subscribe("counted", None, 2, None).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let first = frames.try_recv().expect("the subscribe's export");
+        let _ = m.apply(&first.wire);
+
+        // The connection stops reading: its channel fills to capacity.
+        {
+            let conns = hub.conns.read().unwrap();
+            let sink = conns.get(&2).expect("the connection's sink");
+            while sink.tx.try_send(Arc::clone(&first)).is_ok() {}
+        }
+        let _ = frames.take_lost();
+
+        // A keyed overflow while it is stalled: `c` becomes a debt.
+        for _ in 0..200u64 {
+            p.add("c", 1);
+            p.noise();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        assert!(info(&hub).epoch.lost > 0, "the scenario requires a real overflow");
+        assert_eq!(
+            key_reads.load(SeqCst),
+            0,
+            "while every holder's channel is full, the repair must not re-read the \
+             key and rebuild its export: it could not be delivered"
+        );
+
+        // It reads again: drain everything; the owed repair follows by itself.
+        let n = drain_into(&mut frames, &mut m);
+        assert!(n >= CONN_FRAME_CAPACITY, "the stalled backlog is still there to read: {n}");
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        drain_into(&mut frames, &mut m);
+        assert_mirror_equals_store(&m, &p.store, "after the stalled subscriber read again");
+        assert!(
+            key_reads.load(SeqCst) >= 1,
+            "once it has room, the owed key is read (once) and exported"
+        );
+    }
+}

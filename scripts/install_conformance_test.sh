@@ -1421,9 +1421,16 @@ cp "$(ENVT "${T}/home34")" "${T}/env35.before"; : >"${CLOG}"; : >"${EXEC_LOG}"
 RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN}.tar.gz"
 if [[ ${RC} -eq 2 ]] && has "REFUSED: a cauldron job for environment 'prod' is already loaded" && [[ ! -s "${CLOG}" ]] && cmp -s "${T}/env35.before" "$(ENVT "${T}/home34")" && no_stage "${T}/home34"; then ok "35a: refused at 2b; no cauldron call, env.toml byte-identical, nothing staged"; else bad "35a: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
 # F7: a staging copy a killed earlier run left behind.
-mkdir -p "${T}/home34/.cauldron/share/cauldron/scripts/.threads.new.99999"
+mkdir -p "${T}/home34/.cauldron/share/cauldron/scripts/.threads.new.99999" "${T}/home34/.cauldron/share/cauldron/scripts/.threads.ready.99998"
 RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN}.tar.gz" --replace-running
 R2="$(REL "${T}/home34" "${PBC2:0:12}")"
+# F7: the swap. The finished staging copy is first renamed to
+# .threads.ready.<pid> (one rename, so a ready copy is always complete), then
+# threads/ goes to threads.prev and the ready copy takes its place. A kill
+# between those two leaves the ready copy, which the daemon names.
+mvline() { printf '%s\n' "${OUT}" | /usr/bin/grep -n "^install: \$ mv .*$1" | /usr/bin/head -1 | /usr/bin/cut -d: -f1 || true; }
+s1="$(mvline '/\.threads\.new\.[0-9]* .*/\.threads\.ready\.[0-9]*$')"; s2="$(mvline '/scripts/threads .*/scripts/threads\.prev$')"; s3="$(mvline '/\.threads\.ready\.[0-9]* .*/scripts/threads$')"
+if [[ -n "${s1}" && -n "${s2}" && -n "${s3}" && ${s1} -lt ${s2} && ${s2} -lt ${s3} ]] && [[ -z "$(find "${T}/home34/.cauldron/share/cauldron/scripts" -maxdepth 1 -name '.threads.ready.*' -print -quit)" ]]; then ok "35b (F7): staging is renamed ready before the swap, then threads -> threads.prev, then ready -> threads; no ready copy is left (a killed run's too)"; else bad "35b: swap order or a ready copy left (${s1:-none} ${s2:-none} ${s3:-none})" "$(ls -la "${T}/home34/.cauldron/share/cauldron/scripts")$(printf '%s\n' "${OUT}" | /usr/bin/grep 'install: \$ mv')"; fi
 if [[ -z "$(find "${T}/home34/.cauldron/share/cauldron/scripts" -maxdepth 1 -name '.threads.new.*' -print -quit)" ]]; then ok "35b (F7): a staging copy a killed run left is removed; none of this run's is left"; else bad "35b: staging left" "$(ls -la "${T}/home34/.cauldron/share/cauldron/scripts")"; fi
 want35="$(printf '%s\n' "--env prod build threads --json --env-copy --artifact ${R2}/libexec/threads" "--env prod pin threads ${L2}+prod" "--env prod build mcp --json --env-copy --artifact ${R2}/libexec/cauldron-mcp" "--env prod pin mcp ${L2}+prod" '--env prod install --replace-running' '--env prod mcp grants')"
 if [[ ${RC} -eq 0 && "$(cat "${CLOG}")" == "${want35}" ]] && has "mcp is pinned at ${L1}+prod, which is NOT this bundle's build" && has "threads is pinned at ${L1}+prod, which is NOT this bundle's build"; then ok "35b: threads and mcp installed from the new bundle and re-pinned (threads without --addr); install --replace-running"; else bad "35b: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi

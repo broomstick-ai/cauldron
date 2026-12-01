@@ -151,7 +151,15 @@ cauldron soup — a cauldron's soup, offline
         the carried ids would collide and the import would be refused; --allow-duplicate
         skips this check. Each import records the batch's digest in its own spine row, so
         batches landed by an earlier release are not recognised. --agent records who wrote
-        (default `outside-agent`). Every refused batch prints one shape: `outcome`
+        (default `outside-agent`). It is a label the caller gives itself, and nothing checks
+        it: a name cauldron's own provenance uses (ripple, ripples, owner, mcp, cli, tty,
+        core_mechanical, external), alone or before `:`, `.`, a space and the like, is
+        refused on every verb that takes --agent, compared as it reads: invisible and
+        control characters are dropped, and look-alike letters (Cyrillic, Greek, fullwidth
+        and the like) count as the letters they look like, when the word also holds a
+        Latin letter or the label an invisible character (a word wholly in another script,
+        such as мир, is allowed); and `soup changes` marks the label
+        `by_declared_by_caller`. Every refused batch prints one shape: `outcome`
         `refused`, a one-word `refusal` (`records-refused`, `landing-refused` or
         `batch-already-landed`), `accepted`, `refused` and `records` (empty when the batch
         was refused before any record was judged).
@@ -301,7 +309,7 @@ cauldron soup — a cauldron's soup, offline
         matches. Only `meta.cites` is written. Idempotent: `already-cited`, `not-cited`.
         Written directly, or sent to the `mcp` service.
     cauldron soup changes [--cauldron <name>] [--env <env>] [--since <cursor>] [--wait <secs>]
-                          [--limit N] [--max-chars N]
+                          [--limit N] [--max-chars N] [--detail]
         What landed since a cursor, oldest first, as `soup_changes` answers it: `changes`
         (each write: `op` create, link, unlink or update, with the ids it touched; cluster
         and claim writes included, on the same cursor), `dumps`, and `cursor` to pass as
@@ -312,7 +320,14 @@ cauldron soup — a cauldron's soup, offline
         no lock. --max-chars bounds the whole answer. A cursor of another cauldron is
         refused (`cursor_unknown`), one ahead of the soup too (`cursor_stale`). The set of
         `op` values can grow in a later release: a program reading this must ignore an op
-        it does not know.
+        it does not know. A change's `by` is the writer's label as stored: `mcp:<client>…`
+        for a write through the `mcp` service; with `by_declared_by_caller: true`, a label a
+        command-line write gave itself (--agent, or the default `outside-agent`), which
+        nothing checks. A ripple's writes carry no `by`. Every answer carries `start`, the
+        cursor before the cauldron's first write: --since <start> reads the whole kept
+        history. --detail adds to each change `writer` (who wrote it) and `deltas` (each
+        node made, field set, edge added or removed, in order; field names and edge kinds,
+        never values).
     cauldron soup dump <file|-> [--cauldron <name>] [--env <env>] [--title <t>] [--source <s>]
                        [--wait-secs N]
         Keep the file's text (or stdin's, with -) as a dump in the cauldron's dumps store,
@@ -497,6 +512,7 @@ struct Args {
     remove: Option<String>,
     since: Option<String>,
     wait: Option<usize>,
+    detail: bool,
     pos: Vec<String>,
 }
 
@@ -525,7 +541,11 @@ fn parse(verb: &str, args: &[String], allow: &[&str]) -> Result<Args> {
             "--env" => a.env = Some(take(&mut it)?),
             "--cauldron" | "-c" => a.cauldron = Some(take(&mut it)?),
             "--pool" => a.pool = Some(soup_door::reads::checked_pool(&take(&mut it)?)?),
-            "--agent" => a.agent = Some(take(&mut it)?),
+            "--agent" => {
+                let label = take(&mut it)?;
+                soup_door::writer_label::refuse_reserved(&label).map_err(anyhow::Error::msg)?;
+                a.agent = Some(label);
+            }
             "--max-chars" => a.max_chars = Some(count(flag, &take(&mut it)?)?),
             "--limit" => a.limit = Some(count(flag, &take(&mut it)?)?),
             "--depth" => a.depth = Some(count(flag, &take(&mut it)?)?),
@@ -556,6 +576,7 @@ fn parse(verb: &str, args: &[String], allow: &[&str]) -> Result<Args> {
             "--turn-offset" => a.turn_offset = Some(count(flag, &take(&mut it)?)?),
             "--wait-secs" => a.wait_secs = Some(count(flag, &take(&mut it)?)?),
             "--release" => a.release = true,
+            "--detail" => a.detail = true,
             "--since" => a.since = Some(take(&mut it)?),
             "--wait" => a.wait = Some(count(flag, &take(&mut it)?)?),
             "--note" => a.note = Some(take(&mut it)?),
@@ -872,7 +893,7 @@ fn forward(t: &Target, records: &[Value], o: &ImportOptions, pid: u32, ignored: 
 /// that many seconds for something to land after `--since`; this process
 /// writes nothing, so it looks at the store twice a second while it waits.
 fn changes(args: &[String]) -> Result<i32> {
-    let a = parse("changes", args, &["--env", "--cauldron", "-c", "--since", "--wait", "--limit", "--max-chars"])?;
+    let a = parse("changes", args, &["--env", "--cauldron", "-c", "--since", "--wait", "--limit", "--max-chars", "--detail"])?;
     if let Some(p) = a.pos.first() {
         bail!("`cauldron soup changes` takes no arguments (got `{p}`); give the cursor as --since");
     }
@@ -888,8 +909,12 @@ fn changes(args: &[String]) -> Result<i32> {
             &soup_door::changes::Sleep,
             std::time::Duration::from_millis(500),
             &mut || Ok(()),
+            a.detail,
+            a.max_chars.map(|m| soup_door::budget::clamp(Some(m))),
         )?,
-        (since, _) => soup_door::changes::changes(&t, since.as_deref(), a.limit)?,
+        // --max-chars bounds the work too: the changes are built only until
+        // the answer is full.
+        (since, _) => soup_door::changes::changes_within(&t, since.as_deref(), a.limit, a.detail, a.max_chars.map(|m| soup_door::budget::clamp(Some(m))))?,
     };
     let doc = match a.max_chars {
         None => doc,

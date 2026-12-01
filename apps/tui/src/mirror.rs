@@ -345,6 +345,11 @@ impl Handle {
                 name,
             } => self.create(&thread, settings, name.as_deref()).await,
             Verb::Name { thread, name } => self.name(&thread, &name).await,
+            Verb::Model { thread, model } => {
+                seam::commands::update(&self.seam, &thread, json!({ "model": model }))
+                    .await
+                    .map_err(refusal)
+            }
         }
     }
 
@@ -356,8 +361,8 @@ impl Handle {
     pub async fn account(&self, v: crate::acts::AccountVerb) -> Result<seam::commands::Ack, String> {
         use crate::acts::AccountVerb;
         match v {
-            AccountVerb::LoginBegin { account } => seam::commands::login_begin(&self.seam, &account).await,
-            AccountVerb::LoginComplete { session_id, code } => seam::commands::login_complete(&self.seam, &session_id, &code).await,
+            AccountVerb::LoginPrepare { account, supersedes } => seam::commands::login_prepare(&self.seam, &account, supersedes.as_deref()).await,
+            AccountVerb::LoginSettle { session_id, exit_code } => seam::commands::login_settle(&self.seam, &session_id, exit_code).await,
             AccountVerb::LoginCancel { session_id } => seam::commands::login_cancel(&self.seam, &session_id).await,
             AccountVerb::InPool { account, on } => seam::commands::account_in_pool(&self.seam, &account, on).await,
         }

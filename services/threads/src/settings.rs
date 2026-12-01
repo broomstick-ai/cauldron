@@ -713,9 +713,13 @@ impl Injection {
     /// cauldron's TUI actually sends (`apps/tui/src/acts.rs`, `route_new_thread`
     /// — deliberately not `aui`). With only `tui` here, no thread the TUI
     /// started ever got the default. `tui` stays for a face that spells it so.
-    /// `tests/injection_flags.rs` reads the TUI's source for the literal, so the
-    /// two cannot drift apart silently.
-    pub const CONTEXT_ID_BY_DEFAULT_FOR: &'static [&'static str] = &["aui", "tui", "harness-tui"];
+    ///
+    /// It IS [`FACE_APPS`], the compiled list, and not the configured one: the
+    /// default is applied when a stored blob is read, where no daemon config is
+    /// in reach. A face that is not in the compiled list asks for the context
+    /// id explicitly at create (`inject_context_id`). The TUI holds a contract
+    /// test that the `app_id` it creates threads with is in [`FACE_APPS`].
+    pub const CONTEXT_ID_BY_DEFAULT_FOR: &'static [&'static str] = FACE_APPS;
 
     /// Switch off every line of the per-message metadata block, and the queue
     /// lead-in that was part of the same presentation. This is precisely what
@@ -1017,6 +1021,19 @@ pub struct InjectionPatch {
     /// Retired; still accepted. See [`InjectionWire`].
     pub metadata_level: Option<LegacyMetadataLevel>,
 }
+
+/// **THE APP IDS OF THE FACES** — the audio interface (`aui`) and
+/// the terminal interface (`tui`, and `harness-tui`, the id cauldron's TUI
+/// actually sends). The one compiled list the daemon names faces by: the
+/// recents window admits threads these apps started, and new threads these
+/// apps start get the context id by default
+/// ([`Injection::CONTEXT_ID_BY_DEFAULT_FOR`]).
+///
+/// The recents window's list can be REPLACED without a rebuild through
+/// `face_apps = [..]` in the daemon's `config.toml`
+/// ([`crate::config::Config::face_apps`]); this is the default when the key is
+/// absent.
+pub const FACE_APPS: &[&str] = &["aui", "tui", "harness-tui"];
 
 /// The `--effort` levels the CLI accepts (`claude --help`, 2026-10-15:
 /// "low, medium, high, xhigh, max"). A spawn naming anything else is refused

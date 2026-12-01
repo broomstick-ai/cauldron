@@ -5,6 +5,10 @@
 
 mod isolate;
 
+// KC2: every child this binary spawns inherits CAULDRON_ISOLATED=1, so it is
+// under test for `threads::keychain_program` even when it re-parents.
+test_isolation::install!();
+
 mod account_disable;
 mod account_disable_restart;
 mod account_limit_subject;
@@ -25,6 +29,7 @@ mod attached_sessions;
 mod bar_retraction;
 mod bind_first_recovery;
 mod boot_requeue;
+mod boot_wal_fold;
 mod boot_shape;
 mod budget_meter_cost;
 mod budgets_e2e;
@@ -77,6 +82,7 @@ mod injection_flags;
 mod injection_parity;
 mod keychain_no_login;
 mod keychain_tripwire;
+mod keychain_program_census;
 mod kill_latch_durable;
 mod lag_repair;
 mod last_word_stall;
@@ -185,5 +191,6 @@ mod turn_mcp_door;
 mod two_records;
 mod wake_retry;
 mod wal_checkpoint;
+mod wal_keeper_first_fold;
 mod warnings_shape;
 mod ws_protocol;

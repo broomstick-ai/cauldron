@@ -99,8 +99,8 @@ pub mod methods {
     // face that logs an account in once, or takes one out of the pool, says it
     // through this door and not a second connection. Vocabulary, as with the
     // thread verbs: a face that never calls them pays nothing.
-    pub const LOGIN_BEGIN: Method<0> = served::ACCOUNTS_LOGIN_BEGIN;
-    pub const LOGIN_COMPLETE: Method<1> = served::ACCOUNTS_LOGIN_COMPLETE;
+    pub const LOGIN_PREPARE: Method<0> = served::ACCOUNTS_LOGIN_PREPARE;
+    pub const LOGIN_SETTLE: Method<1> = served::ACCOUNTS_LOGIN_SETTLE;
     pub const LOGIN_CANCEL: Method<1> = served::ACCOUNTS_LOGIN_CANCEL;
     pub const ACCOUNT_ENABLE: Method<1> = served::ACCOUNTS_ENABLE;
     pub const ACCOUNT_DISABLE: Method<1> = served::ACCOUNTS_DISABLE;
@@ -120,8 +120,8 @@ pub mod methods {
         "threads/{thread_id}/seen",
         "threads/{thread_id}/event",
         "threads/{thread_id}/cancel",
-        "accounts/login/begin",
-        "accounts/login/{session_id}/complete",
+        "accounts/login/prepare",
+        "accounts/login/{session_id}/settle",
         "accounts/login/{session_id}/cancel",
         "accounts/{account}/enable",
         "accounts/{account}/disable",
@@ -163,13 +163,13 @@ pub mod methods {
          template in TEMPLATES, in the producer's own spelling.",
     );
     const _: () = assert!(
-        lists(TEMPLATES, LOGIN_BEGIN.template()),
-        "the `login begin` method token's template is not in TEMPLATES. WHAT IS MISSING: \
+        lists(TEMPLATES, LOGIN_PREPARE.template()),
+        "the `login prepare` method token's template is not in TEMPLATES. WHAT IS MISSING: \
          this template in TEMPLATES, in the producer's own spelling.",
     );
     const _: () = assert!(
-        lists(TEMPLATES, LOGIN_COMPLETE.template()),
-        "the `login complete` method token's template is not in TEMPLATES. WHAT IS \
+        lists(TEMPLATES, LOGIN_SETTLE.template()),
+        "the `login settle` method token's template is not in TEMPLATES. WHAT IS \
          MISSING: this template in TEMPLATES, in the producer's own spelling.",
     );
     const _: () = assert!(
@@ -368,37 +368,49 @@ pub async fn event(
 // Rule 2.4 holds here as for the thread verbs: each answers an ack, and the
 // FACT — an account added by a login, a `disabled` cell flipped — arrives on
 // the `accounts` shape, which every face already holds as a standing entry
-// (`held::STANDING`), so there is nothing to hold first. `begin` is the one
-// whose ack carries an ADDRESS it minted: the `session_id` (and the URL the
-// person opens), as `create` mints a `thread_id`. The pasted code goes out in
-// the params of `complete` and nowhere else: never logged here, never kept.
+// (`held::STANDING`), so there is nothing to hold first. `prepare` is the one
+// whose ack carries an ADDRESS it minted: the `session_id` (and the command the
+// face runs), as `create` mints a `thread_id`. The pasted code never goes out
+// here at all (#30): the face writes it to the login script it runs.
 
-/// How long `begin` may take. The daemon waits up to 60s for the login
-/// script to print its URL (`login::URL_TIMEOUT`), after snapshotting the
-/// slot; the face waits longer, so the daemon's own answer arrives (#30).
-pub const LOGIN_BEGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// How long `complete` may take: the daemon gives the exchange and its
-/// distinct-account checks up to 180s (`login::COMPLETE_TIMEOUT`).
-pub const LOGIN_COMPLETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
+/// How long `prepare` may take: the daemon bounds its pre-login keychain
+/// snapshot at 20s (`login::SNAPSHOT_TIMEOUT`); the face waits longer, so the
+/// daemon's own answer arrives (#30).
+pub const LOGIN_PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+/// How long `settle` may take: the daemon's identity read and, on a crossed
+/// login, its revert.
+pub const LOGIN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// `accounts/login/begin`: start the daemon's piped login for `account` (a
-/// new slot's name, or an existing account's). The ack's payload carries
-/// `session_id` and `url`.
-pub async fn login_begin(s: &Seam, account: &str) -> Result<Ack, Refusal> {
+/// How a refusal this face cannot act on reads once it is words
+/// (`code: message`): a producer that serves no such method.
+pub const UNKNOWN_METHOD_PREFIX: &str = "unknown_method:";
+
+/// `accounts/login/prepare`: the daemon snapshots `account`'s slot and names
+/// the command the face runs in the person's session (#30). The ack's
+/// payload carries `session_id` and `command`.
+/// `supersedes`: this face's own earlier login for the account, which this
+/// one replaces (any other live login refuses it).
+pub async fn login_prepare(s: &Seam, account: &str, supersedes: Option<&str>) -> Result<Ack, Refusal> {
+    let mut params = json!({ "account": account });
+    if let Some(id) = supersedes {
+        params["supersedes"] = json!(id);
+    }
     let payload = s
         .link
-        .request_within(methods::LOGIN_BEGIN.at(), json!({ "account": account }), LOGIN_BEGIN_TIMEOUT)
+        .request_within(methods::LOGIN_PREPARE.at(), params, LOGIN_PREPARE_TIMEOUT)
         .await?;
-    Ok(Ack::of("login_begin", Some(account.to_string()), payload, s))
+    Ok(Ack::of("login_prepare", Some(account.to_string()), payload, s))
 }
 
-/// `accounts/login/{session_id}/complete`: hand back the code he pasted.
-pub async fn login_complete(s: &Seam, session_id: &str, code: &str) -> Result<Ack, Refusal> {
+/// `accounts/login/{session_id}/settle`: the script the face ran is done
+/// (`exit_code`: its status, `None` when it was stopped); the daemon judges
+/// who signed in. The pasted code never travels here.
+pub async fn login_settle(s: &Seam, session_id: &str, exit_code: Option<i32>) -> Result<Ack, Refusal> {
     let payload = s
         .link
-        .request_within(methods::LOGIN_COMPLETE.at(session_id), json!({ "code": code }), LOGIN_COMPLETE_TIMEOUT)
+        .request_within(methods::LOGIN_SETTLE.at(session_id), json!({ "exit_code": exit_code }), LOGIN_SETTLE_TIMEOUT)
         .await?;
-    Ok(Ack::of("login_complete", None, payload, s))
+    Ok(Ack::of("login_settle", None, payload, s))
 }
 
 /// `accounts/login/{session_id}/cancel`: he left the login half done.

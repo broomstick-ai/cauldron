@@ -44,6 +44,12 @@
 //!   after each of its steps reads `removing`, never `removed`, until one
 //!   re-run or one writer's open finishes it, after which no byte of the
 //!   cauldron holds its text.
+//! - **B7** with the service down, `soup_put` still lands: the bridge
+//!   writes it as `soup import` writes offline, under the grant (an
+//!   ungranted cauldron, or a grant without `write`, is `not_granted`),
+//!   cites the session, audits the call and says `offline`; the same batch
+//!   from another session, or later through the service, is
+//!   `batch_already_landed`; `partial` is still `service_down`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1715,7 +1721,7 @@ impl Service {
 /// whenever the workspace version is not this constant, so every release
 /// bump makes someone check rv3 and rv4 against the new relation and move
 /// it.
-const OLDER_SERVICE_TESTS_CHECKED_AT: &str = "0.1.20";
+const OLDER_SERVICE_TESTS_CHECKED_AT: &str = "0.1.21";
 
 #[test]
 fn rv0_the_older_service_tests_were_checked_against_the_workspace_version() {
@@ -2945,6 +2951,107 @@ fn b7_mcp_config_never_carries_owner_acts_into_a_project() {
     assert!(o.out.is_empty(), "{}", o.out);
 }
 
+// --------------------------------------------------------------------- B7
+
+/// **With the `mcp` service down, `soup_put` still lands** (#10, flow 1:
+/// "This must work whether the Cauldron is running or not"): the bridge
+/// writes the batch the way `cauldron soup import` writes offline, under the
+/// grant the service would have checked, cites the session, audits the call,
+/// answers the service's shape plus `offline`, and is recognised as the same
+/// batch by the service once it is back. Every other call is still
+/// `service_down`.
+#[test]
+fn b7_with_the_service_down_soup_put_still_lands_through_the_bridge_and_says_so() {
+    let s = Scratch::new("b7", &["kb", "other"]);
+    assert_eq!(s.import("kb", &s.write("example.json", &json!(example())), &[], &[]).rc, 0);
+    assert_eq!(s.import("other", &s.write("example2.json", &json!(example())), &[], &[]).rc, 0);
+    s.grant("kb");
+    let sub = s.project().join("sub");
+    let before = s.node_count("kb");
+    let calls_before = s.calls().len();
+
+    let mut b = Bridge::start(&s, &sub, &[], &[("CLAUDE_CODE_SESSION_ID", "sess-b7")], &[]);
+    let i = init(&mut b);
+    let instr = i["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains("soup_put still lands"), "the session is told soup_put works while the service is down: {instr}");
+    // Every other call is still refused.
+    assert_eq!(refused(&b.call(1, "soup_status", json!({}))).0, "service_down");
+    assert_eq!(refused(&b.call(2, "soup_link", json!({"from": "R-1", "kind": "ref", "to": "R-1"}))).0, "service_down");
+
+    let c0 = s.run(&["soup", "changes", "--env", "dev", "--cauldron", "kb"], &[]).json()["cursor"].as_str().unwrap().to_string();
+    // The put lands, and says how.
+    let args = json!({"remint": true, "records": [task("t", "Written while the service is down")], "cite": {"kind": "url", "url": "https://example.com/b7"}});
+    let put = b.call(3, "soup_put", args.clone());
+    assert_eq!(put["isError"], json!(false), "{put}");
+    let doc = &put["structuredContent"];
+    assert_eq!(doc["outcome"], "landed", "{doc}");
+    assert_eq!(doc["accepted"], 1, "{doc}");
+    assert_eq!(doc["offline"]["landed_by"], "the stdio bridge", "{doc}");
+    assert!(doc["offline"]["why"].as_str().unwrap().contains("not running"), "{doc}");
+    assert!(doc["cursor"].as_str().unwrap().starts_with("v1."), "{doc}");
+    assert_eq!(doc["resolved_from"], json!(format!("project:{}", s.project().display())), "{doc}");
+    let id = doc["id_map"]["t"].as_str().unwrap().to_string();
+    assert_eq!(s.node_count("kb"), before + 1);
+    assert!(lock_free(&s, "kb"), "the bridge let the writer lock go");
+    // Both citations are on the record.
+    let got = s.run(&["soup", "get", &id, "--env", "dev", "--cauldron", "kb"], &[]);
+    assert_eq!(got.rc, 0, "{}", got.err);
+    let cites = got.json()["records"][0]["meta"]["cites"].clone();
+    assert!(cites.as_array().unwrap().contains(&json!({"kind": "session", "id": "sess-b7"})), "{cites}");
+    assert!(cites.as_array().unwrap().contains(&json!({"kind": "url", "url": "https://example.com/b7"})), "{cites}");
+    // The change feed shows it as the session's write.
+    let ch = s.run(&["soup", "changes", "--env", "dev", "--cauldron", "kb", "--since", &c0], &[]);
+    assert_eq!(ch.rc, 0, "{}", ch.err);
+    assert!(ch.out.contains(&id), "{}", ch.out);
+    // Audited as the service audits it.
+    let lines = s.calls();
+    let line = lines.iter().skip(calls_before).filter(|l| l["tool"] == "soup_put").last().expect("an audit line");
+    assert_eq!((line["client"].clone(), line["session"].clone(), line["cauldron"].clone()), (json!("claude-code"), json!("sess-b7"), json!("kb")), "{line}");
+    assert_eq!(line["outcome"], "landed", "{line}");
+    assert_eq!(line["counts"]["accepted"], 1, "{line}");
+
+    // The same batch from another session is the same batch.
+    let mut b2 = Bridge::start(&s, &sub, &[], &[("CLAUDE_CODE_SESSION_ID", "sess-b7b")], &[]);
+    init(&mut b2);
+    assert_eq!(refused(&b2.call(1, "soup_put", args.clone())).0, "batch_already_landed");
+    assert_eq!(s.node_count("kb"), before + 1);
+    b2.finish();
+
+    // A dry run judges and writes nothing.
+    let dry = b.call(4, "soup_put", json!({"remint": true, "dry_run": true, "records": [task("d", "Only judged")]}));
+    assert_eq!(dry["structuredContent"]["outcome"], "validated", "{dry}");
+    assert_eq!(s.node_count("kb"), before + 1);
+    // A record the grammar refuses refuses the batch, in the service's shape.
+    let bad = b.call(5, "soup_put", json!({"remint": true, "records": [task("a", "Fine"), {"id": "b", "type": "no-such-type", "handle": "x"}]}));
+    let (code, _) = refused(&bad);
+    assert_eq!(code, "records_refused", "{bad}");
+    assert_eq!(bad["structuredContent"]["refused"]["detail"]["outcome"], "refused", "{bad}");
+    assert_eq!(s.node_count("kb"), before + 1);
+    // `partial` needs the service; an unknown argument is `usage`.
+    let (code, msg) = refused(&b.call(6, "soup_put", json!({"remint": true, "partial": true, "records": [task("p", "Partial")]})));
+    assert_eq!(code, "service_down", "{msg}");
+    assert!(msg.contains("partial"), "{msg}");
+    assert_eq!(refused(&b.call(7, "soup_put", json!({"records": [task("u", "U")], "bogus": 1}))).0, "usage");
+    assert_eq!(s.node_count("kb"), before + 1);
+
+    // A cauldron with no grant, and a grant without `write`, are refused.
+    let other = s.node_count("other");
+    assert_eq!(refused(&b.call(8, "soup_put", json!({"cauldron": "other", "remint": true, "records": [task("o", "O")]}))).0, "not_granted");
+    soup_door::grants::grant(&s.env(), "other", &[Scope::Read], &[], "tty").unwrap();
+    assert_eq!(refused(&b.call(9, "soup_put", json!({"cauldron": "other", "remint": true, "records": [task("o", "O")]}))).0, "not_granted");
+    assert_eq!(s.node_count("other"), other);
+    let (rc, _, err) = b.finish();
+    assert_eq!(rc, 0, "{err}");
+
+    // Once the service is back, the batch that landed offline is known to it.
+    let svc = Service::start(&s);
+    let mut b = Bridge::start(&s, &sub, &[], &[("CLAUDE_CODE_SESSION_ID", "sess-b7c")], &[svc.pid()]);
+    init(&mut b);
+    assert_eq!(refused(&b.call(1, "soup_put", args)).0, "batch_already_landed");
+    assert_eq!(s.node_count("kb"), before + 1);
+    b.finish();
+    svc.stop();
+}
 // ------------------------------------------------------- user grammars (U1)
 
 const READING_LIST: &str = include_str!("../../../schema/soup/examples/reading-list.grammar.json");

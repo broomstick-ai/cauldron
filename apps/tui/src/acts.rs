@@ -30,6 +30,12 @@
 //! layer down.** It would be a stub that pretends to work, which the stub
 //! doctrine forbids by name.
 //!
+//! **Amendment:** sending ONLY to the AUI was its own silent no-op,
+//! because the AUI applies its override only to turns IT dispatches and turns
+//! typed in this face go straight to the daemon. So the act now sends BOTH:
+//! the AUI wire from [`route`], plus [`route_daemon_model`]'s `Verb::Model`
+//! with the SAME model — two owners agreeing, nothing for the sync to revert.
+//!
 //! The model act therefore goes to 9010 as `Mutation::SetThreadModel`, and
 //! [`tests::the_model_act_goes_to_the_aui_and_the_daemons_verb_is_never_spoken`]
 //! plus [`tests::this_module_never_names_the_daemons_trap_verb`] are what keep
@@ -180,6 +186,13 @@ pub enum Verb {
     /// daemon's ledger is the one source of a thread's name: every face holding
     /// the thread sees the `app` cell move.
     Name { thread: String, name: String },
+    /// **`threads/{id}/update` `{patch:{model}}`** — the daemon half of the
+    /// model act. The AUI's `SetThreadModel` only records an override the AUI
+    /// applies when IT dispatches a turn; turns sent from this face go to the
+    /// daemon directly and never saw it, so the thread stayed on its old model
+    /// and the label (read off the daemon) snapped back. Sending BOTH keeps the
+    /// two owners agreeing, so the AUI's fingerprint sync has nothing to revert.
+    Model { thread: String, model: String },
 }
 
 impl Verb {
@@ -191,6 +204,7 @@ impl Verb {
             Verb::Cancel { .. } => "cancel",
             Verb::Create { .. } => "create",
             Verb::Name { .. } => "name",
+            Verb::Model { .. } => "model",
         }
     }
 
@@ -200,7 +214,8 @@ impl Verb {
             Verb::Send { thread, .. }
             | Verb::Cancel { thread }
             | Verb::Create { thread, .. }
-            | Verb::Name { thread, .. } => thread,
+            | Verb::Name { thread, .. }
+            | Verb::Model { thread, .. } => thread,
         }
     }
 }
@@ -212,15 +227,17 @@ impl Verb {
 /// because none of them names a thread and every one of them is said only from
 /// Config, never routed from a keypress on a thread.
 ///
-/// `Complete` is the one variant that carries a secret — the code he pasted —
-/// and its `Debug` says so instead of printing it.
+/// #30: no variant carries the pasted code any more — the face writes it to
+/// the login script it runs, never to the daemon.
 #[derive(Clone, PartialEq)]
 pub enum AccountVerb {
-    /// `accounts/login/begin` for `account` (a new slot's name, or an
-    /// existing account's key).
-    LoginBegin { account: String },
-    /// `accounts/login/{session_id}/complete` with the pasted code.
-    LoginComplete { session_id: String, code: String },
+    /// `accounts/login/prepare` for `account` (a new slot's name, or an
+    /// existing account's key): the daemon snapshots it and names the
+    /// command this face runs (#30).
+    LoginPrepare { account: String, supersedes: Option<String> },
+    /// `accounts/login/{session_id}/settle`: the login script this face ran
+    /// is done, with its exit status (`None`: it was stopped).
+    LoginSettle { session_id: String, exit_code: Option<i32> },
     /// `accounts/login/{session_id}/cancel`.
     LoginCancel { session_id: String },
     /// `accounts/{account}/enable` (`on`) or `/disable`.
@@ -230,8 +247,8 @@ pub enum AccountVerb {
 impl std::fmt::Debug for AccountVerb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AccountVerb::LoginBegin { .. } => write!(f, "LoginBegin"),
-            AccountVerb::LoginComplete { .. } => write!(f, "LoginComplete {{ code: <redacted> }}"),
+            AccountVerb::LoginPrepare { .. } => write!(f, "LoginPrepare"),
+            AccountVerb::LoginSettle { exit_code, .. } => write!(f, "LoginSettle {{ exit_code: {exit_code:?} }}"),
             AccountVerb::LoginCancel { .. } => write!(f, "LoginCancel"),
             AccountVerb::InPool { on, .. } => write!(f, "InPool {{ on: {on} }}"),
         }
@@ -336,6 +353,24 @@ pub fn route(act: &ThreadAct, t: &ThreadRef, pinned_order: &[String]) -> Result<
             thread_id: uuid_of(t)?,
             closed: *closed,
         })),
+    }
+}
+
+/// **THE SECOND WIRE OF THE MODEL ACT**: the same model, patched onto the
+/// daemon's thread settings, so the next turn sent from THIS face runs on it.
+/// `None` for every other act, and for `SetModel(None)` — clearing the AUI's
+/// override names no model the daemon could be told, so that half stays the
+/// AUI's alone. Which is why the thread sheet's cycle never produces
+/// `SetModel(None)` (`app::next_thread_model`, TUI-MODEL-TO-DAEMON-R2): a
+/// `None` step left the daemon where it was and the cycle stuck at Fable.
+/// Sent IN ADDITION to [`route`]'s wire, never instead of it.
+pub fn route_daemon_model(act: &ThreadAct, t: &ThreadRef) -> Option<Wire> {
+    match act {
+        ThreadAct::SetModel(Some(m)) => Some(Wire::Daemon(Verb::Model {
+            thread: t.id.clone(),
+            model: model_alias(*m),
+        })),
+        _ => None,
     }
 }
 
@@ -906,6 +941,25 @@ mod tests {
         assert_eq!(owner_of(&ThreadAct::SetModel(None)), Owner::Aui);
     }
 
+    /// **THE MODEL ACT ALSO PATCHES THE DAEMON.** Without this second wire the
+    /// AUI recorded the override and the daemon's thread stayed on its old
+    /// model, so a turn typed here ran on it and the label snapped back.
+    /// FORCED RED by making `route_daemon_model` return `None` for `SetModel`.
+    #[test]
+    fn the_model_act_also_sends_the_daemon_update() {
+        assert_eq!(
+            route_daemon_model(&ThreadAct::SetModel(Some(Model::Opus)), &thr()),
+            Some(Wire::Daemon(Verb::Model {
+                thread: TID.into(),
+                model: "opus".into(),
+            })),
+            "SetModel(Opus) must also patch the daemon's thread to `opus`"
+        );
+        // Clearing names no model, and no other act grows a daemon half.
+        assert_eq!(route_daemon_model(&ThreadAct::SetModel(None), &thr()), None);
+        assert_eq!(route_daemon_model(&ThreadAct::SetPinned(true), &thr()), None);
+    }
+
     /// **THE TRAP, BANNED AT THE SOURCE LEVEL TOO**, in the shape
     /// `sends.rs`'s own surface test uses. A later worker who reaches for the
     /// daemon verb fails here even if they also "fixed" the test above.
@@ -986,8 +1040,8 @@ mod tests {
                 .unwrap_or(rest.len());
             let name = &rest[..end];
             assert!(
-                ["Cancel", "Send", "Create", "Name"].contains(&name),
-                "`Verb::{name}` is routed and is not one of the four this face \
+                ["Cancel", "Send", "Create", "Name", "Model"].contains(&name),
+                "`Verb::{name}` is routed and is not one of the five this face \
                  speaks — widening the surface is a deliberate act, not an edit"
             );
         }
@@ -1148,6 +1202,25 @@ mod tests {
             panic!("wrong socket")
         };
         assert_eq!(text, "/compact\n");
+    }
+
+    /// **THE `app_id` THIS FACE CREATES THREADS WITH IS ONE THE DAEMON
+    /// NAMES AS A FACE**, and one this face lists as its own. The daemon's
+    /// compiled list is `threads::settings::FACE_APPS`; a thread created under
+    /// any other id would get no context id by default and would be left out
+    /// of every face's recents. This replaces a daemon test that read this
+    /// file's source.
+    #[test]
+    fn the_new_thread_app_id_is_a_daemon_face_app() {
+        let id = Uuid::new_v4();
+        let Wire::Daemon(Verb::Create { settings, .. }) =
+            route_new_thread(&id, Path::new("/tmp"), Model::Sonnet, None)
+        else {
+            panic!("a new thread is the daemon's act");
+        };
+        let app = settings["app_id"].as_str().expect("the create names an app_id");
+        assert!(threads::settings::FACE_APPS.contains(&app), "{app} is not a daemon face app");
+        assert!(crate::store::HIS_APPS.contains(&app), "{app} is not one this face lists");
     }
 
     /// **A NEW THREAD'S EXACT BYTES, AND THE THREE THINGS THEY MUST NOT SAY.**

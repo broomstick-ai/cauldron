@@ -23,6 +23,28 @@ const BIN: &str = env!("CARGO_BIN_EXE_cauldron");
 #[path = "support/first_exec.rs"]
 mod first_exec;
 
+// KC2: the ONE resolver of the keychain program, shared by source with the
+// threads crate (this crate does not link threads). Under a test harness it
+// never names the real `security` unless CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1.
+#[path = "../../../services/threads/src/keychain_program.rs"]
+mod keychain_program;
+
+/// `keychain_program` asks its parent for the parent-chain walk; this
+/// process is itself the test harness, so the walk is not needed here.
+fn ancestors_hold_a_test_harness() -> bool {
+    false
+}
+
+/// And for the account's own home (the passwd database's, not `$HOME`):
+/// this crate forbids `unsafe`, so it asks `id -P` for the same field the
+/// threads crate reads with getpwuid_r.
+fn account_home() -> Option<PathBuf> {
+    let o = std::process::Command::new("/usr/bin/id").arg("-P").output().ok()?;
+    let line = String::from_utf8(o.stdout).ok()?;
+    let home = line.trim_end().split(':').nth(8)?;
+    (!home.is_empty()).then(|| PathBuf::from(home))
+}
+
 /// The default `poll_secs` (`libs/env/src/decl.rs`, `default_poll_secs`): the
 /// period of the holder's self-update check, which every negative wait below
 /// must outlast (doctrine 4).
@@ -512,16 +534,13 @@ fn an_in_place_rewrite_restoring_the_mtime_restarts_the_holder_but_a_chmod_past_
 /// ad-hoc case.
 #[test]
 fn a_copy_promoted_from_a_binary_signed_with_a_real_identity_keeps_that_identity() {
-    // Round 2: this reads the login keychain (`security find-identity`), so
-    // it runs only on an explicit opt-in.
-    if std::env::var_os("CAULDRON_TEST_ALLOW_REAL_KEYCHAIN").map_or(true, |v| v != "1") {
-        eprintln!(
-            "NOT RUN: this would read the login keychain (/usr/bin/security find-identity -v -p codesigning) \
-             to find a codesigning identity. Set CAULDRON_TEST_ALLOW_REAL_KEYCHAIN=1 to allow it."
-        );
+    // KC2: this reads the login keychain (`security find-identity`), so it
+    // runs only on the explicit opt-in; the program comes from the one
+    // resolver (`threads::keychain_program`), never named here.
+    if !keychain_program::announce_if_not_real("own_launch_path::a_copy_promoted_from_a_binary_signed_with_a_real_identity_keeps_that_identity (find-identity -v -p codesigning)") {
         return;
     }
-    let o = Command::new("/usr/bin/security").args(["find-identity", "-v", "-p", "codesigning"]).output().unwrap();
+    let o = keychain_program::security_command().args(["find-identity", "-v", "-p", "codesigning"]).output().unwrap();
     let listing = String::from_utf8_lossy(&o.stdout).to_string();
     let hash_of = |l: &str| l.split_whitespace().nth(1).filter(|h| h.len() == 40).map(str::to_string);
     let identity = listing

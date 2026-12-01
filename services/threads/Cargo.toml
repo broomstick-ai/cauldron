@@ -92,6 +92,10 @@ test-seams = []
 
 [dev-dependencies]
 threads = { path = ".", features = ["test-seams"] }
+# KC2: exports CAULDRON_ISOLATED=1 at the test binary's load, so every child a
+# test spawns (and a daemon that re-parents) is under test for
+# `keychain_program`, whatever spawned it.
+test-isolation = { path = "../../testkit/test-isolation" }
 tempfile = "3"
 # R5.S2b (DEC-34): `tests/mcp_wire_cross.rs` joins this crate's half of the
 # supervisor's MCP wire (`src/mcp_route.rs`) to the supervisor's REAL half

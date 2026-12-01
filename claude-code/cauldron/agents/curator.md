@@ -35,6 +35,9 @@ You reach the soup one of two ways. Use the first whenever you can.
 2. **The `cauldron` CLI**, as the fallback, only when those tools are not
    in your session, or when they answer `service_down` (the `mcp` service
    is not running). Its verbs are listed under "The CLI fallback" below.
+   While the service is not running, `soup_put` still lands through the
+   MCP tools (its answer carries `offline`); only `partial: true` and the
+   other tools answer `service_down`.
 
 Never use the CLI to get round a refusal from the MCP tools. In particular,
 `not_granted` means the owner has not opened that cauldron to the MCP door

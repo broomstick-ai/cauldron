@@ -38,3 +38,30 @@ fn every_readme_version_statement_names_the_workspace_version() {
 fn a_stale_statement_is_found() {
     assert_eq!(stated("Intro. This is **0.1.8**. More; this is v2.3.4 and this is a test."), vec!["0.1.8", "2.3.4"]);
 }
+
+/// **The README's Linux note says only what the code does.** Off macOS the
+/// image report answers "only readable on macOS" for the running image's
+/// signature, so the note may say that one "says so". File flags have no
+/// reader at all off macOS (`clear_file_flags` is a no-op there), so the
+/// note must call them skipped, never say they "say so".
+#[test]
+fn the_linux_note_says_only_what_the_code_does() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let at = readme.find("**Development platforms.**").expect("README has the development platforms note");
+    let note: String = readme[at..].split("\n\n").next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    let image = std::fs::read_to_string(root.join("services/threads/src/image.rs")).unwrap();
+    let update = std::fs::read_to_string(root.join("services/threads/src/update.rs")).unwrap();
+    assert!(image.contains("only readable on macOS"), "the image report no longer says so off macOS");
+    assert!(
+        update.contains("#[cfg(not(target_os = \"macos\"))]\nfn clear_file_flags(_p: &Path) -> std::io::Result<()> {\n    Ok(())\n}"),
+        "clear_file_flags off macOS is no longer the no-op the note describes"
+    );
+    for part in note.split(';') {
+        if part.contains("say so") || part.contains("says so") {
+            assert!(!part.contains("file flags"), "the note says file flags say so, and nothing reads them off macOS: {part}");
+            assert!(part.contains("signature"), "a \"says so\" the code does not back: {part}");
+        }
+    }
+    assert!(note.contains("file flags do not exist on Linux and are skipped"), "the note does not say file flags are skipped: {note}");
+}

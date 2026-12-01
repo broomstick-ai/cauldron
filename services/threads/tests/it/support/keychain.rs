@@ -79,6 +79,10 @@ pub const RUNS_A_CRATE_BINARY_AS_A_SUBPROCESS: &[&str] = &[
     "drain_pin.rs",
     "health_liveness.rs",
     "health_off_runtime.rs",
+    // KC2: `threads accounts health --json` on a temp home with the marker
+    // naming a logging fake (and naming the real program, which must abort),
+    // and the read-only `--claude-guard`.
+    "keychain_program_census.rs",
     // `threads --keychain-guard` (read-only): proves a spawned daemon runs no
     // real `security` (round 2).
     "keychain_tripwire.rs",

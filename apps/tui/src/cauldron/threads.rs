@@ -912,7 +912,8 @@ pub fn tick(app: &mut App) -> usize {
         settle(app);
     }
     // V1.6: what the daemon answered an account verb (Config › Accounts).
-    n + app.account_tick()
+    // Issue #11: what the Summary tab's reads answered.
+    n + app.account_tick() + app.summary.drain()
 }
 
 /// Write the owed draft once it has waited [`DRAFT_DEBOUNCE`] (or `now`).

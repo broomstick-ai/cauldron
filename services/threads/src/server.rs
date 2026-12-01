@@ -86,10 +86,20 @@ pub const DAEMON_NAME: &str = "threads";
 /// in-flight logins. Two spellings of one subject is the disagreement this
 /// change exists to delete, so the fallback is gone and `session_id` is the
 /// path. See `docs/consumer-migration-ledger.md`.
+/// **What an older interface is told when it asks the daemon to run the
+/// login itself** (`accounts/login/begin`, `…/complete`), #30.
+pub const DAEMON_LOGIN_RETIRED: &str = "this threads daemon no longer runs the account login itself (issue #30): \
+     the terminal interface runs it in your own session and the daemon only checks the result \
+     (accounts/login/prepare and accounts/login/{session_id}/settle). The interface you are using is \
+     older than this daemon. Upgrade it to the same release (re-run the installer with \
+     --replace-running), or log in from a terminal with `claude-accounts login <address>`.";
+
 pub const WS_METHODS: &[&str] = &[
     "accounts/login/begin",
+    "accounts/login/prepare",
     "accounts/login/{session_id}/cancel",
     "accounts/login/{session_id}/complete",
+    "accounts/login/{session_id}/settle",
     "accounts/rotate",
     "accounts/{account}/delete",
     "accounts/{account}/disable",
@@ -1392,42 +1402,27 @@ pub(crate) async fn handle(
             }))
         }
 
-        // **THE LOGIN, IN TWO CALLS.**
+        // **THE LOGIN: THE INTERFACE RUNS IT, THE DAEMON GUARDS IT** (#30).
         //
-        // `claude auth login --claudeai` prints a URL and then blocks reading a
-        // pasted `code#state` from STDIN. That is a conversation with a human
-        // in the middle, which is why logging an account in was the one account
-        // operation the interface could not perform: it had to suspend itself
-        // and hand the operator a bare terminal.
-        //
-        // `begin` starts the child and returns the URL. `complete` hands back
-        // what he pasted. In between the child is alive and parked on a read,
-        // owned by `ThreadManager::logins`.
-        //
-        // PIPES, NOT A PTY — measured against claude v2.1.220 rather than
-        // assumed. On a pipe the child prints the URL in plain UTF-8 with zero
-        // ANSI escapes and accepts the pasted code normally; under a pty the
-        // same output arrives wrapped in an OSC-8 hyperlink with the URL
-        // repeated in a colour escape. A pty buys nothing and costs an
-        // escape-stripping pass over the one string we must not corrupt. See
-        // `crate::login` for the full finding, including the two behaviours
-        // that would have been easy to get wrong by reasoning alone.
-        "accounts/login/begin" => {
+        // Issue #30: the login is shown in the interface, and is not run as an
+        // interactive command line in a headless daemon. So `prepare` snapshots the slot and names the command the
+        // interface runs in the person's own session (`add-account --login`,
+        // and through it `claude auth login`); the interface shows the URL,
+        // writes the pasted code to its child, and calls `settle` with the
+        // exit status; `settle` asks the server who the slot is now, refuses
+        // and reverts a crossed login, reloads the pool and re-checks flags.
+        // `cancel` settles a login the interface abandoned (it kills its
+        // child first). See `crate::login`.
+        "accounts/login/prepare" => {
             let account = req_str(&params, "account")?;
             // #35: an account named by its address is ONE name. It is
-            // lowercased (an address is case-insensitive, and a slot is one
-            // directory), and with no separate `email` it is also the address
-            // the login must come back as, so the crossed-login guard checks
-            // exactly the name he typed.
-            // ASCII only (F10): a Unicode lowercase folded the Kelvin sign
-            // into `k`, so a name the scripts refuse got this far.
+            // lowercased (ASCII only, F10), and with no separate `email` it
+            // is also the address the login must come back as.
             let account = if account.contains('@') { account.trim().to_ascii_lowercase() } else { account };
             // F10: the name is validated BEFORE anything reads the slot or
-            // the keychain for it (the snapshot below did both first).
+            // the keychain for it.
             crate::accounts::validate_account_name(&account)?;
             let email = params.get("email").and_then(Value::as_str).map(str::to_string);
-            // an account named by an address logs in AS that address; a
-            // different `email` would put another account's login under it.
             if crate::accounts::is_address_label(&account) {
                 if let Some(e) = &email {
                     let same = crate::accounts::AccountId::parse(e).map(|id| id.as_str() == account).unwrap_or(false);
@@ -1442,128 +1437,85 @@ pub(crate) async fn handle(
             let email = email.or_else(|| crate::accounts::is_address_label(&account).then(|| account.clone()));
             let opts = crate::login::LoginOptions {
                 email,
-                force: params
-                    .get("force")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                force: params.get("force").and_then(Value::as_bool).unwrap_or(false),
+                // The interface's own earlier login for this account, which
+                // this replaces; any OTHER live one refuses this.
+                supersedes: params.get("supersedes").and_then(Value::as_str).map(str::to_string),
             };
             manager.emit_progress(
                 "login",
                 &account,
                 Some(&account),
                 "starting",
-                Some("running the account login script".into()),
+                Some("snapshotting the slot before the interface runs the login".into()),
                 false,
                 None,
             );
-            let begun = manager
+            let prepared = manager
                 .logins
-                .begin(
-                    &manager.add_account_script(),
-                    manager.data_dir(),
-                    &account,
-                    opts,
-                )
+                .prepare(&manager.add_account_script(), manager.data_dir(), &account, opts)
                 .await
                 .inspect_err(|e| {
-                    manager.emit_progress(
-                        "login",
-                        &account,
-                        Some(&account),
-                        "failed",
-                        Some(e.to_string()),
-                        true,
-                        Some(false),
-                    );
+                    manager.emit_progress("login", &account, Some(&account), "failed", Some(e.to_string()), true, Some(false));
                 })?;
             manager.emit_progress(
                 "login",
-                &begun.session_id,
-                Some(&begun.account),
-                "awaiting_code",
-                Some("open the URL, sign in, and paste the code back".into()),
+                &prepared.session_id,
+                Some(&prepared.account),
+                "awaiting_login",
+                Some("the interface is running the login; open the URL it shows, sign in, paste the code".into()),
                 false,
                 None,
             );
+            let env: serde_json::Map<String, Value> =
+                prepared.command.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             Ok(json!({
-                "session_id": begun.session_id,
-                "account": begun.account,
-                "url": begun.url,
-                // What the caller must do next, named rather than implied, so
-                // an interface does not have to encode the protocol twice.
-                "next": "accounts/login/{session_id}/complete",
-                "expires_in_secs": crate::login::SESSION_TTL.as_secs(),
+                "session_id": prepared.session_id,
+                "account": prepared.account,
+                // The address the login must come back as, when known.
+                "email": prepared.email,
+                // What the interface runs: in ITS session, with ITS PATH, on
+                // pipes, with these variables set on top (and the ones
+                // `add-account` refuses removed — the interface's job).
+                "command": {
+                    "program": prepared.command.program.to_string_lossy(),
+                    "args": prepared.command.args,
+                    "env": env,
+                    "cwd": prepared.command.cwd.to_string_lossy(),
+                },
+                "next": "accounts/login/{session_id}/settle",
+                // How long the hold is live. Every wait of the interface
+                // ends inside it; a settle after it is still judged.
+                "expires_in_secs": prepared.hold.as_secs(),
+                "snapshot_timeout_secs": crate::login::SNAPSHOT_TIMEOUT.as_secs(),
             }))
         }
-        "accounts/login/{session_id}/complete" => {
-            // `session_id` is the correct key — two logins can be in flight for
-            // two accounts — and since 2026-09-28 it is the only one.
-            //
-            // **THE `account` FALLBACK IS DELETED, and that is this change in
-            // miniature.** It existed "because the interface's first cut sends
-            // it", and it made one act reachable under two different subjects,
-            // resolved by a precedence rule. That is the disagreement the path
-            // move exists to delete: a session id and an account name are not
-            // the same key, the resolution between them was a lookup that could
-            // fail or find the wrong in-flight login, and no consumer can now
-            // write the subject down twice.
+        "accounts/login/{session_id}/settle" => {
             let session_id = req_str(&params, "session_id")?;
-            let code = req_str(&params, "code")?;
+            // The script's exit status as the interface saw it; absent or
+            // null = it did not exit by itself (killed on a timeout).
+            let exit_code = params.get("exit_code").and_then(Value::as_i64).and_then(|c| i32::try_from(c).ok());
             manager.emit_progress(
                 "login",
                 &session_id,
                 None,
-                "exchanging",
-                Some("handing the code back to the login script".into()),
+                "verifying",
+                Some("asking the server who the slot signs in as".into()),
                 false,
                 None,
             );
-            // R12.5b: ONE call — the guarded completion (crossed ⇒ refused and
-            // reverted), the pool reload, and the flag re-check as its last act.
-            // PS4's pending promise wraps exactly this.
+            // R12.5b: ONE call — the guarded verdict (crossed ⇒ refused and
+            // reverted), the pool reload (unconditional: `add-account` may
+            // have adopted the slot before failing), and the flag re-check as
+            // its last act, only for a login that passed.
             let crate::login::DaemonLogin { done, reopened, recheck } =
-                crate::login::complete_daemon_login(manager, &session_id, &code).await?;
-
-            // **THE HOOK.** On success the account's login bar is lifted on
-            // every label of the login at once and it is placeable again on the
-            // NEXT decision — no timer, no confirmation step, no waiting out
-            // the recheck window.
-            //
-            // > *"then we'll know when the login has succeeded and you can drop
-            // > that flag and immediately add that account to the pool as
-            // > available."*
-            //
-            // It is called only on a zero exit, because `add-account` exits
-            // non-zero for every refusal it makes: reopening an account on a
-            // FAILED login would mark a dead credential placeable.
-            // ── THE POOL, BEFORE THE HOOK ───────────────────────────────
-            //
-            // **THIS IS WHAT MAKES "ADD AN ACCOUNT FROM THE TUI" ACTUALLY
-            // WORK.** `accounts.login.begin` on a label with no existing slot
-            // creates the account end to end — `scripts/add-account` makes the
-            // directory, logs in under it, and registers the slot with `threads
-            // accounts adopt` — but every one of those writes happens in a CHILD
-            // process, to `accounts.toml`, underneath a daemon whose pool was
-            // fixed at boot. So the login succeeded, the credential was real,
-            // and `accounts.list` / `.status` / `.pressure` all kept reporting
-            // the roster from before it existed, until a restart.
-            //
-            // Unconditional rather than `if done.ok`: a login can fail AFTER
-            // `add-account` has already adopted the slot, and a half-created
-            // account the daemon cannot see is harder to diagnose than one it
-            // can see and reports as unauthenticated. `reload_pool` is silent
-            // and cheap when nothing moved. (Both now run inside
-            // `complete_daemon_login`, in this order.)
+                crate::login::settle_daemon_login(manager, &session_id, exit_code).await?;
             manager.emit_progress(
                 "login",
                 &session_id,
                 Some(&done.account),
                 if done.ok { "signed_in" } else { "failed" },
-                Some(match &done.guard {
-                    _ if done.ok => format!("{} is signed in and placeable again", done.account),
-                    crate::login::GuardVerdict::Refused { reason, .. } => reason.clone(),
-                    _ => "the login script refused or the exchange failed".to_string(),
-                }),
+                Some(if done.ok { format!("{} is signed in and placeable again", done.account) } else { done.output.clone() }),
                 true,
                 Some(done.ok),
             );
@@ -1572,6 +1524,7 @@ pub(crate) async fn handle(
                 crate::login::GuardVerdict::Verified { email } => (None, Some(email.clone())),
                 crate::login::GuardVerdict::NothingLanded => (None, None),
             };
+            let landed = !matches!(done.guard, crate::login::GuardVerdict::NothingLanded);
             Ok(json!({
                 "account": done.account,
                 "ok": done.ok,
@@ -1580,30 +1533,38 @@ pub(crate) async fn handle(
                 // refused (and reverted), and the flag re-check that ran last.
                 "identity": identity,
                 "refused": refused,
+                "landed": landed,
                 "recheck": recheck,
-                // The labels whose login bar this lifted. Empty is a normal,
-                // quiet outcome — the account may not have been barred.
                 "reopened": reopened,
-                // The script's OWN words. `add-account`'s refusals name the
-                // remedy, and paraphrasing them would lose it.
+                // The daemon's own words; the script's are the interface's.
                 "output": done.output,
             }))
         }
         "accounts/login/{session_id}/cancel" => {
             let session_id = req_str(&params, "session_id")?;
-            let cancelled = manager.logins.cancel(&session_id).await;
-            if cancelled {
-                manager.emit_progress(
-                    "login",
-                    &session_id,
-                    None,
-                    "cancelled",
-                    None,
-                    true,
-                    Some(false),
-                );
+            // Whatever landed is put back; a login that already ended
+            // has its slot checked.
+            match manager.logins.cancel(&session_id).await {
+                Some(done) => {
+                    let crate::login::DaemonLogin { done, .. } = crate::login::apply_outcome(manager, done);
+                    manager.emit_progress("login", &session_id, Some(&done.account), "cancelled", Some(done.output.clone()), true, Some(false));
+                    let refused = match &done.guard {
+                        crate::login::GuardVerdict::Refused { reason, .. } => Some(reason.clone()),
+                        _ => None,
+                    };
+                    Ok(json!({ "cancelled": true, "account": done.account, "refused": refused, "output": done.output }))
+                }
+                None => Ok(json!({ "cancelled": false })),
             }
-            Ok(json!({ "cancelled": cancelled }))
+        }
+        // **THE DAEMON-RUN LOGIN, RETIRED** (#30). Still routed so an older
+        // interface is told what to do at once — never left waiting, and never
+        // a bare `unknown_method`.
+        "accounts/login/begin" | "accounts/login/{session_id}/complete" => {
+            Err(crate::error::Error::Refused {
+                code: shapewire::envelope::codes::GONE,
+                message: DAEMON_LOGIN_RETIRED.to_string(),
+            })
         }
 
         // **THE ROTATION PASS, with its progress on the stream.**

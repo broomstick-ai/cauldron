@@ -142,7 +142,7 @@ fn item1_a_long_notice_never_covers_the_copy_at_any_width() {
 /// bar is row 1.
 #[test]
 fn item2_the_root_tabs_are_cauldron_threads_status_config_everywhere() {
-    assert_eq!(CTab::ENV.map(CTab::label), ["Cauldron", "Threads", "Status", "Permissions", "Settings"]);
+    assert_eq!(CTab::ENV.map(CTab::label), ["Cauldron", "Threads", "Status", "Permissions", "Settings", "Summary"]);
     let mut a = app();
     // Every tab, Threads included (V1-CLEAN1, V1.1-I §3: V1.1 had dropped
     // it from the sweep; this face has no daemon behind it, so its Threads
@@ -153,12 +153,12 @@ fn item2_the_root_tabs_are_cauldron_threads_status_config_everywhere() {
         a.set_ctab(t);
         let s = screen(&mut a);
         let env_bar = s.lines().nth(1).unwrap();
-        assert!(env_bar.ends_with("Cauldron | Threads | Status | Permissions | Settings"), "{t:?}: {env_bar}");
+        assert!(env_bar.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{t:?}: {env_bar}");
         for old in ["Surface", "Agents"] {
             assert!(!s.contains(old), "{t:?}: `{old}` is on screen:\n{s}");
         }
     }
-    assert!(swept.contains(&CTab::Threads) && swept.len() == 9, "{swept:?}");
+    assert!(swept.contains(&CTab::Threads) && swept.len() == 10, "{swept:?}");
     // The help palette names them by their new names, and only so.
     let help: String = KEYMAP.iter().map(|(k, w)| format!("{k} {w}\n")).collect();
     assert!(help.contains("⇧Tab · F1 … F9 next tab: the environment bar's, then the global bar's"), "{help}");
@@ -201,7 +201,9 @@ fn item3_the_top_left_is_the_environment_and_no_product_name() {
     // V1.1: the environment bar holds five tabs now, so its name is whole
     // from 60 columns (V1.1 spec item 7); narrower, the name crops, never a
     // tab (view.rs's d8 sweep holds that).
-    for w in [60u16, 80, 130, 200] {
+    // Issue #11 added Summary to the bar: its name is whole from 62 columns
+    // now (every tab whole from 58), until the bar loses Permissions.
+    for w in [62u16, 80, 130, 200] {
         let top = render_to_text(&mut a, w, 30).unwrap()[1].clone();
         let tabs_at = top.find("Cauldron |").or_else(|| top.find("Cauldron|")).unwrap_or(top.len());
         assert!(!top[..tabs_at].contains("Cauldron"), "{w}: no product name: {top:?}");

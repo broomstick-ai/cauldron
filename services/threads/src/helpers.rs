@@ -115,6 +115,9 @@ pub fn check(script: &Path, what: &str) -> Result<(), String> {
 /// [`check`] for `uid`.
 pub fn check_as(script: &Path, what: &str, uid: u32) -> Result<(), String> {
     if !script.exists() {
+        if let Some(why) = interrupted_swap(script, what) {
+            return Err(why);
+        }
         return Err(format!(
             "{what} is not at {} — it is installed with cauldron, at <cauldron root>/{INSTALLED_DIR}/; \
              install or upgrade with `scripts/install --replace-running` (from a clone) or \
@@ -123,6 +126,63 @@ pub fn check_as(script: &Path, what: &str, uid: u32) -> Result<(), String> {
         ));
     }
     trusted(script, uid).map_err(|why| format!("{what} at {} is not run: {why}", script.display()))
+}
+
+/// **An install killed in the middle of replacing the helpers.** The
+/// installer renames its finished copy to `.threads.ready.<pid>` (one rename,
+/// so it is complete), then `threads/` to `threads.prev`, then the ready copy
+/// to `threads/`. Killed between the last two, `threads/` is gone: when a
+/// ready copy holding `script`'s helper is beside it, say the one command
+/// that finishes the swap. When only `threads.prev` is there, say the install
+/// was interrupted. Never runs either copy itself: which helper runs is the
+/// installer's decision, and the ready copy is only named, for the owner to
+/// move. `None` when `script` is not an installed helper whose directory is
+/// missing.
+fn interrupted_swap(script: &Path, what: &str) -> Option<String> {
+    let dir = script.parent()?;
+    let name = script.file_name()?;
+    if dir.file_name()? != "threads" || dir.exists() {
+        return None;
+    }
+    let scripts = dir.parent()?;
+    if !scripts.ends_with(Path::new(INSTALLED_DIR).parent()?) {
+        return None;
+    }
+    // The newest ready copy that holds this helper (a pid is not an order;
+    // the modification time of the copy is).
+    let ready = std::fs::read_dir(scripts)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".threads.ready."))
+        .map(|e| e.path())
+        .filter(|p| p.join(name).is_file())
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    let rerun = "re-run the install you ran last (`scripts/install --replace-running` from a clone, or the \
+                 release bundle's `install --prebuilt <tarball> --replace-running`)";
+    if let Some(ready) = ready {
+        return Some(format!(
+            "{what} is not at {}: an install was interrupted while replacing the account helpers, and its \
+             complete new copy is at {}. To finish it, run: mv {} {} (or {rerun})",
+            script.display(),
+            ready.display(),
+            sh_quote(&ready),
+            sh_quote(dir),
+        ));
+    }
+    if scripts.join("threads.prev").is_dir() {
+        return Some(format!(
+            "{what} is not at {}: an install was interrupted while replacing the account helpers (the \
+             previous ones are in {}, which is never run in their place). To finish it, {rerun}",
+            script.display(),
+            scripts.join("threads.prev").display(),
+        ));
+    }
+    None
+}
+
+/// `p` in single quotes for a POSIX shell (a `'` inside is written `'\''`).
+fn sh_quote(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', "'\\''"))
 }
 
 fn trusted(path: &Path, uid: u32) -> Result<(), String> {
@@ -216,11 +276,30 @@ pub fn harden(cmd: &mut tokio::process::Command, dir: &Path) {
         cmd.env_remove(name);
     }
     cmd.env("PATH", absolute_path_entries(std::env::var_os("PATH").as_deref()));
+    // KC2: under test the helper is told so, and which `security` to run
+    // (the scripts refuse the real one under that marker). Production: none.
+    if let Some((k, v)) = crate::keychain_program::child_marker() {
+        cmd.env(k, v);
+    }
+}
+
+/// A test's stand-in for [`threads_bin`]: an in-process daemon's own
+/// executable is the test harness, which must never be handed to a helper.
+static THREADS_BIN_FOR_TEST: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Name the `threads` a helper is told to run, for TESTS (`None` restores
+/// the daemon's own executable).
+#[doc(hidden)]
+pub fn set_threads_bin_for_test(bin: Option<PathBuf>) {
+    *THREADS_BIN_FOR_TEST.write().unwrap_or_else(|e| e.into_inner()) = bin;
 }
 
 /// This daemon's own executable, every link resolved: the `threads` a helper
 /// runs for its registry steps (`CAULDRON_THREADS_BIN`).
 pub fn threads_bin() -> Option<PathBuf> {
+    if let Some(b) = THREADS_BIN_FOR_TEST.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(b);
+    }
     let exe = std::env::current_exe().ok()?;
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
@@ -283,6 +362,46 @@ mod tests {
         check(&p, "the account login script").unwrap();
         // Not hosted: only the data dir.
         assert_eq!(locate_in(None, &data, "add-account"), data.join("scripts/add-account"));
+    }
+
+    /// The installer's swap is two renames (threads/ to threads.prev, then its
+    /// complete `.threads.ready.<pid>` copy to threads/). Killed between them,
+    /// no threads/ is left; the refusal names the one command that finishes
+    /// the swap, quoted for a shell.
+    #[test]
+    fn an_interrupted_swap_is_refused_with_the_exact_command_that_finishes_it() {
+        let t = tmp();
+        let (root, data) = (t.path().join("my root"), t.path().join("data"));
+        std::fs::create_dir_all(&data).unwrap();
+        let scripts = root.join("share/cauldron/scripts");
+        for n in NAMES {
+            script(&scripts.join("threads.prev").join(n));
+        }
+        // Only the previous copy: interrupted, re-run; never runs threads.prev.
+        let p = locate_in(Some(&root), &data, "add-account");
+        assert_eq!(p, installed(&root, "add-account"));
+        let e = check(&p, "the account login script").unwrap_err();
+        assert!(e.contains("interrupted") && e.contains("--replace-running"), "{e}");
+        assert!(!e.contains("mv "), "no ready copy, so no mv to name: {e}");
+        // The ready copy is there: the exact mv, each path quoted.
+        let ready = scripts.join(".threads.ready.4242");
+        for n in NAMES {
+            script(&ready.join(n));
+        }
+        let e = check(&p, "the account login script").unwrap_err();
+        let want = format!(
+            "mv '{}' '{}'",
+            ready.display(),
+            scripts.join("threads").display()
+        );
+        assert!(e.contains(&want), "want {want} in: {e}");
+        // A ready copy without this helper is not offered.
+        std::fs::remove_file(ready.join("claude-accounts")).unwrap();
+        let e = check(&installed(&root, "claude-accounts"), "the rotation script").unwrap_err();
+        assert!(!e.contains("mv "), "{e}");
+        // /health carries the same refusal.
+        let r = report_in(Some(&root), &data, current_uid());
+        assert!(r["scripts"]["add-account"]["refused"].as_str().unwrap().contains(&want), "{r}");
     }
 
     #[test]

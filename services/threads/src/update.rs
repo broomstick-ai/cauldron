@@ -2828,6 +2828,7 @@ pub fn last_good_verdict(
 /// Deliberately a no-op-shaped call rather than a conditional one: asking
 /// whether the flags need clearing costs a `stat` and an `if`, and clearing
 /// flags that are already zero costs nothing and cannot be wrong.
+#[cfg(target_os = "macos")]
 fn clear_file_flags(p: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes())
@@ -2839,6 +2840,14 @@ fn clear_file_flags(p: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+/// Off macOS there are no BSD file flags (`chflags` is not in Linux's libc),
+/// and `std::fs::copy` copies bytes and mode only, so there is nothing to
+/// clear.
+#[cfg(not(target_os = "macos"))]
+fn clear_file_flags(_p: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The commit a binary ON DISK was built from, by asking the binary itself —

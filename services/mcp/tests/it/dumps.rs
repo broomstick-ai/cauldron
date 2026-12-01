@@ -39,7 +39,7 @@ fn dm1_a_text_dump_lands_received_beside_the_soup_and_reads_back() {
     let st = ok(&svc.call("soup_status", json!({"cauldron": "kb"}), &c));
     assert_eq!(st["dumps"], json!({"store": "absent", "total": 0, "by_state": {}, "held": false}), "{st}");
     let first = ok(&svc.call("soup_changes", json!({"cauldron": "kb"}), &c))["cursor"].as_str().unwrap().to_string();
-    assert!(first.ends_with(".0"), "{first}");
+    assert_eq!(first.split('.').nth(3), Some("0"), "no dump yet: {first}");
 
     let text = "A thought worth keeping.\nIt has two lines, \"quotes\" and é.\n";
     let r = ok(&svc.call("soup_dump", json!({"cauldron": "kb", "text": text, "title": "A thought", "source": "a test",
@@ -51,7 +51,7 @@ fn dm1_a_text_dump_lands_received_beside_the_soup_and_reads_back() {
     // Automatic processing is off unless the owner turned it on.
     assert_eq!((r["automatic"]["on"].clone(), r["automatic"]["takes_this_dump"].clone()), (json!(false), json!(false)), "{r}");
     assert!(!r.to_string().contains("worth keeping"), "a receipt never holds the text");
-    assert!(r["cursor"].as_str().unwrap().ends_with(".1"), "{r}");
+    assert_eq!(r["cursor"].as_str().unwrap().split('.').nth(3), Some("1"), "{r}");
     assert_eq!(s.node_count("kb"), held, "nothing lands in the soup");
     assert!(spine::offline::rest_check(&s.soup("kb")).unwrap().is_empty(), "the soup is at rest and untouched");
     assert!(lock_free_soup(&s, "kb"), "a dump does not open the soup's writer");
@@ -110,7 +110,7 @@ fn dm1_a_text_dump_lands_received_beside_the_soup_and_reads_back() {
     let again = ok(&svc.call("soup_changes", json!({"cauldron": "kb", "since": ch["cursor"]}), &c));
     assert_eq!((again["dumps"].clone(), again["changes"].clone()), (json!([]), json!([])));
     // A cursor from before dumps existed (three parts) reads every dump.
-    let three = first.rsplit_once('.').unwrap().0.to_string();
+    let three = first.split('.').take(3).collect::<Vec<_>>().join(".");
     assert_eq!(ok(&svc.call("soup_changes", json!({"cauldron": "kb", "since": three}), &c))["dumps"].as_array().unwrap().len(), 3);
     // Bounded: limit 1 pages through them without missing one.
     let (mut seen, mut since) = (Vec::new(), first.clone());
