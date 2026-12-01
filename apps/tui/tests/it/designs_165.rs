@@ -158,7 +158,7 @@ fn k2_k3_the_bucket_is_a_box_three_to_six_rows_and_its_divider_drags() {
     let (mut a, root) = open();
     a.focus = Focus::Tree;
     let rows = render_to_text(&mut a, 120, 40).unwrap();
-    assert!(rows[2].starts_with('╭') && rows[2].trim_end().ends_with("surface ╮"), "the surface's box, its legend top right: {:?}", rows[2]);
+    assert!(rows[1].starts_with('╭') && rows[1].trim_end().ends_with("surface ╮"), "the surface's box, its legend top right: {:?}", rows[1]);
     let top = rows.iter().rposition(|l| l.starts_with("╭") && l.trim_end().ends_with("bucket ╮")).expect("the bucket's box");
     assert!(rows[top].trim_end().ends_with("bucket ╮"), "its legend top right: {:?}", rows[top]);
     assert_eq!(rows.len() - 1 - top, 4, "three text rows and its bottom border");
@@ -623,7 +623,7 @@ fn s1_s2_status_is_mesh_tokens_soup_bus_and_its_strip_says_nothing_else() {
     a.set_ctab(CTab::Status);
     let s = screen(&mut a);
     let (_, p, _) = counts(&a);
-    let strip = s.lines().nth(3).unwrap();
+    let strip = s.lines().nth(2).unwrap();
     assert_eq!(strip.trim_start_matches('│').trim().trim_end_matches('│').trim(), "Ledger | Tokens | Mesh | Soup | Bus", "{strip}");
     // The Ledger is first and shown (8e4fca10 msg 457), Tokens after it.
     assert_eq!(a.sttab, StatusTab::Ledger);
@@ -739,8 +739,9 @@ fn a_cluster_counts_gate_refused_only_and_its_header_is_its_name() {
     assert!(rip.contains(&format!("▶ {r} running · ◆ {p} parked · ◇ {pe} pending")), "{rip}");
     assert_eq!(p, 1, "T-8, which the gate refused; not T-5, which Q-2 blocks");
     // N7 (msg 235: "there's no useful information there anymore"): no
-    // header above the cluster's tabs — the strip is the page's first line.
-    let strip = s.lines().nth(3).unwrap();
+    // header above the cluster's tabs — the strip is the page's first line
+    // (row 2: one bar off Settings, issue #29).
+    let strip = s.lines().nth(2).unwrap();
     assert!(strip.split('│').nth(2).unwrap().trim_start().starts_with("Questions "), "{strip}");
 }
 

@@ -1300,3 +1300,30 @@ async fn a_beat_is_not_a_narration_line() {
 // R9.F2: fixture scripts are exec'd once, untimed, before any test times them.
 #[path = "support/first_exec.rs"]
 mod first_exec;
+
+/// **DF5i P2: THE SUMMARY'S NAME IS THE NEWEST BY `seq`, AS THE `threads`
+/// ROW'S IS.** Two renames of one thread committed by two connections within
+/// 2 ms can get `events.id` and `seq` in opposite orders. `threads` (and the
+/// summary's live fold) follow `seq`; the summary's hydrate took `MAX(id)`,
+/// so every fresh snapshot after such a pair said two names for one thread
+/// (28 of 8,401 pairs in DF5i). Here the higher `seq` is written first.
+#[tokio::test]
+async fn the_summary_hydrate_takes_the_newest_name_by_seq_not_by_arrival() {
+    let (m, tmp) = start().await;
+    let id = thread_on(&m, tmp.path());
+    let ev = |seq: u64, name: &str| threads::event::StoredEvent {
+        thread_id: id.clone(),
+        seq,
+        message_id: None,
+        ts: "2026-11-30T00:00:00Z".into(),
+        event: threads::event::ThreadEvent::Custom {
+            event_type: "summary_updated".into(),
+            data: json!({"summary": name, "by": "p2-test"}),
+        },
+    };
+    m.store.append_event(&ev(1001, "newest by seq")).unwrap();
+    m.store.append_event(&ev(1000, "written last")).unwrap();
+    let (rows, _) = m.store.newest_app_events("summary_updated", summary::MAX_SUMMARY_ROWS).unwrap();
+    let (_, seq, _, data) = rows.iter().find(|r| r.0 == id).expect("the thread is named");
+    assert_eq!((*seq, data["summary"].as_str()), (1001, Some("newest by seq")), "the summary hydrate followed arrival, not seq");
+}

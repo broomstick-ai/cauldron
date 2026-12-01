@@ -80,6 +80,15 @@ pub struct Conn {
     /// `("disable", <the row with disabled: true>)` plays a daemon that
     /// publishes the fact its command caused. `(leaf, frame)`, in order.
     pub after: Vec<(String, String)>,
+    /// DF1i F1: frames pushed after a `shapes/{shape}/subscribe` whose
+    /// `key` is this one (`None`: keyless) — a pool's membership, or one
+    /// thread's row when the face holds it. `(shape, key, frame)`.
+    pub on_subscribe: Vec<(String, Option<String>, String)>,
+    /// DF2i F1: this connection's `shapes/list` names `threads/cauldron-list`.
+    pub lists: bool,
+    /// DF2i F4: frames pushed one every `.1`, in turn, once the client has
+    /// learned the surface — a daemon streaming changes.
+    pub stream: Option<(Vec<String>, std::time::Duration)>,
 }
 
 impl Default for Conn {
@@ -93,6 +102,9 @@ impl Default for Conn {
             echo_sends: false,
             hang: Vec::new(),
             after: Vec::new(),
+            on_subscribe: Vec::new(),
+            lists: false,
+            stream: None,
         }
     }
 }
@@ -140,6 +152,24 @@ impl Conn {
     /// After answering `leaf`, push `frame`. See [`Conn::after`].
     pub fn then(mut self, leaf: &str, frame: Value) -> Self {
         self.after.push((leaf.to_string(), frame.to_string()));
+        self
+    }
+
+    /// Push `frames` one every `every`, in turn, for ever (DF2i F4).
+    pub fn stream(mut self, frames: Vec<Value>, every: std::time::Duration) -> Self {
+        self.stream = Some((frames.into_iter().map(|f| f.to_string()).collect(), every));
+        self
+    }
+
+    /// Serve `threads/cauldron-list` (DF2i F1).
+    pub fn lists(mut self) -> Self {
+        self.lists = true;
+        self
+    }
+
+    /// After a subscribe of `(shape, key)`, push `frame` (DF1i F1).
+    pub fn on_subscribe(mut self, shape: &str, key: Option<&str>, frame: Value) -> Self {
+        self.on_subscribe.push((shape.to_string(), key.map(str::to_string), frame.to_string()));
         self
     }
 
@@ -372,7 +402,7 @@ impl Fake {
 /// served shapes the producer does not have would make every test over it a
 /// belief about the wire rather than a record of one, and this is the same file
 /// `tests/it/seam_reference.rs` routes the seam's own surface against.
-fn shapes_list() -> Value {
+fn shapes_list(lists: bool) -> Value {
     let inv: Value =
         serde_json::from_str(include_str!("../../../../../libs/shapewire/seam/inventory.json"))
             .expect("the vendored inventory parses");
@@ -380,6 +410,9 @@ fn shapes_list() -> Value {
         .as_array()
         .expect("the inventory lists shapes")
         .iter()
+        // DF2i F1: a fake plays a daemon WITHOUT `threads/cauldron-list` (as
+        // 0.1.18 is) unless the script says it serves it (`Conn::lists`).
+        .filter(|s| lists || s["name"] != "threads/cauldron-list")
         .map(|s| {
             let mut v = json!({
                 "name": s["name"],
@@ -453,8 +486,19 @@ async fn serve(
     if sink.send(Message::Text(welcome.to_string())).await.is_err() {
         return;
     }
+    let (stream_frames, every) = script.stream.clone().unwrap_or((Vec::new(), std::time::Duration::from_secs(3600)));
+    let mut tick = tokio::time::interval(every);
+    let mut next = 0usize;
+    let mut learned = false;
     loop {
         tokio::select! {
+            _ = tick.tick(), if learned && !stream_frames.is_empty() => {
+                let f = &stream_frames[next % stream_frames.len()];
+                next += 1;
+                if sink.send(Message::Text(f.clone())).await.is_err() {
+                    return;
+                }
+            }
             _ = close_now.changed() => return,
             frame = stream.next() => {
                 let Some(Ok(Message::Text(t))) = frame else {
@@ -495,7 +539,7 @@ async fn serve(
                                   path, not the params",
                     }))
                 } else if method == "shapes/list" {
-                    Some(json!({"type": "success", "payload": shapes_list()}))
+                    Some(json!({"type": "success", "payload": shapes_list(script.lists)}))
                 } else if !script.answers {
                     // Everything but the learn is left hanging, deliberately.
                     None
@@ -531,7 +575,16 @@ async fn serve(
                         return;
                     }
                 }
+                if leaf == "subscribe" {
+                    let key = params.get("key").and_then(Value::as_str).map(str::to_string);
+                    for (shape, k, f) in &script.on_subscribe {
+                        if method == format!("shapes/{shape}/subscribe") && *k == key && sink.send(Message::Text(f.clone())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 if method == "shapes/list" {
+                    learned = true;
                     shared.lock().unwrap().learned += 1;
                     for f in &script.push {
                         if sink.send(Message::Text(f.clone())).await.is_err() {

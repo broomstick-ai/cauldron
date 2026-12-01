@@ -434,13 +434,11 @@ fn j8_the_top_bar_at_50_columns() {
     let mut a = open_at(&scratch_root());
     // V1-CLEAN1 (V1.1-I §3): the `|| w < 46` arm that excused 40 columns is
     // gone — below the spec's 60-column floor only 50 is held, and held whole.
-    // Issue #11 added Summary to the environment bar (six tabs, 52 columns
-    // tight): every tab is whole from 58 columns now (it was 50), the name
-    // whole from 62 (it was 56).
-    let top = render_to_text(&mut a, 58, 20).unwrap()[1].clone();
-    assert!(top.contains('▾') && top.ends_with("Settings|Summary"), "58: {top:?}");
-    for w in [62u16, 80, 140] {
-        let top = render_to_text(&mut a, w, 20).unwrap()[1].clone();
+    // Issue #29: the main bar is row 0; with Summary (issue #11) it holds five tabs.
+    let top = render_to_text(&mut a, 50, 20).unwrap()[0].clone();
+    assert!(top.contains('▾') && top.ends_with("Status|Settings|Summary"), "50: {top:?}");
+    for w in [56u16, 60, 80, 140] {
+        let top = render_to_text(&mut a, w, 20).unwrap()[0].clone();
         assert!(top.contains(" prod  ▾"), "{w}: {top:?}");
         assert!(top.contains("Settings"), "{w}: {top:?}");
         assert!(!top.contains("prCauldron") && !top.contains("prSurface"), "{w}: {top:?}");
@@ -460,7 +458,7 @@ fn j8_the_top_bar_at_50_columns() {
 fn h8_con1_says_which_tabs_carry_a_count() {
     let mut a = open_at(&scratch_root());
     let s = render_to_text(&mut a, 140, 50).unwrap();
-    assert!(s[3].contains("Questions 3 | Actions 1 | Tasks |"), "{}", s[3]);
+    assert!(s[2].contains("Questions 3 | Actions 1 | Tasks |"), "{}", s[2]);
     let seed = std::fs::read_to_string(seed_dir().join("clusters.json")).unwrap();
     assert!(seed.contains("No numbers on the cauldron's tabs; only Questions and Actions carry a count."));
     assert!(!seed.contains("only Tasks carries a count"));

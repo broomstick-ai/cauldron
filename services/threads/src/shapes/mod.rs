@@ -52,6 +52,7 @@ pub mod boot;
 /// rather than beside `store.rs` because deciding what counts as a body is a
 /// shape's judgement about its own cells, and the store holds bytes.
 pub mod body;
+pub mod cauldron_list;
 /// **AN ACCOUNT'S GAUGE READINGS OVER THE LAST WEEK** — the series
 /// `accounts.gauge` (a level, `retained_items: 0`) cannot hold, and the carrier
 /// that retires the `gauge/history` request (R2.S3d). Keyed per account, `PerKey`,

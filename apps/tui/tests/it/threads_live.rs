@@ -92,6 +92,9 @@ fn face(port: u16, home: &Path) -> App {
     checked(port, home).expect("a test face is pointed at a fake, with a scratch HOME");
     std::env::set_var("CAULDRON_TYPE_ONE", "off");
     let mut a = App::open(env_in(&scratch("root")), seed_dir(), false).expect("the face opens");
+    // These fixture threads are of no cauldron; the list's shape is tested
+    // with every thread listed (`cauldron_threads.rs` tests the scope).
+    a.threads.scope = None;
     a.set_ctab(CTab::Threads);
     let live = Live::start_pointed(port, home.to_string_lossy().into_owned()).expect("pointed at the fake");
     a.attach_live(live);
@@ -473,7 +476,7 @@ fn g5_the_daemon_down_keeps_the_rows_blocks_the_send_and_resubscribes_on_return(
 /// old name — refused typed, resolved stored; `cauldron` still opens.
 #[test]
 fn g6_the_tab_is_threads_and_agents_is_its_old_name() {
-    assert_eq!(CTab::ENV.map(CTab::label), ["Cauldron", "Threads", "Status", "Permissions", "Settings", "Summary"]);
+    assert_eq!(CTab::ENV.map(CTab::label), ["Cauldron", "Threads", "Status", "Settings", "Summary"]);
     assert_eq!(CTab::parse("threads"), Some(CTab::Threads));
     assert_eq!(CTab::parse("agents"), None, "agents is not a tab's name");
     assert_eq!(CTab::renamed("agents"), Some(CTab::Threads));
@@ -892,7 +895,7 @@ fn face_in_pty(root: &Path, home: &Path, face_args: &[&str], fake: u16, secs: f6
 /// `Face` allows only once `root` is proved to resolve to `fake`.
 fn dump_threads(root: &Path, home: &Path, port: Option<u16>, fake: u16) -> std::process::Output {
     let mut c = crate::face::Face::new(&scratch("face"));
-    c.args(["--cauldron", "--dump", "--env", "prod", "--tab", "threads", "--size", "110x30", "--settle", "3000"])
+    c.args(["--cauldron", "--dump", "--env", "prod", "--tab", "threads", "--size", "110x30", "--settle", "3000", "--keys", "end right"])
         .env("HOME", home)
         .env("CAULDRON_HOME", root)
         .env_remove("CAULDRON_ENV");
@@ -1337,7 +1340,7 @@ fn root_with_two(alpha: u16, bravo: u16) -> PathBuf {
 fn dump_switching(root: &Path, home: &Path, alpha_port: u16) -> std::process::Output {
     assert!(!live::PROD_PORTS.contains(&alpha_port));
     let mut c = crate::face::Face::new(&scratch("face"));
-    c.args(["--cauldron", "--dump", "--env", "alpha", "--tab", "threads", "--size", "110x30", "--settle", "3000", "--keys", "f1 ctrl-e down enter f2"])
+    c.args(["--cauldron", "--dump", "--env", "alpha", "--tab", "threads", "--size", "110x30", "--settle", "3000", "--keys", "f1 ctrl-e down enter f2 end right"])
         .env("HOME", home)
         .env("CAULDRON_HOME", root)
         .env_remove("CAULDRON_ENV")

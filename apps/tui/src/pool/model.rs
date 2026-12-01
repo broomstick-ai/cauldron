@@ -835,6 +835,17 @@ fn str_of(v: &Value) -> Option<String> {
 }
 
 /// Fold → cards. Pure; `now` is only used to drop a limit that has passed.
+/// **THE DAEMON'S LOCAL LANE IS NOT AN ACCOUNT** (DF1i F3). A threads
+/// daemon with local inference names it `local` on its `accounts` shape;
+/// local inference is a resource, never an account and never a model, so
+/// no account list, count or login shows it.
+pub fn is_local_lane(key: &str) -> bool {
+    key == LOCAL_LANE
+}
+
+/// The key a daemon with local inference gives its local lane.
+pub const LOCAL_LANE: &str = "local";
+
 pub fn project(
     accounts: &Fold,
     non_idle: &Fold,
@@ -905,7 +916,7 @@ pub fn project(
     let cards = accounts
         .rows
         .iter()
-        .filter(|(k, _)| k.as_str() != "default")
+        .filter(|(k, _)| k.as_str() != "default" && !is_local_lane(k))
         .map(|(label, row)| {
             let disabled = row["disabled"]["disabled"].as_bool().unwrap_or(false)
                 || row["share"]["disabled"].as_bool().unwrap_or(false)

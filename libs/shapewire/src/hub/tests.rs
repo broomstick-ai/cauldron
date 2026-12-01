@@ -2684,7 +2684,7 @@ mod promises {
 /// # NEVER DROP: a full shape FIFO coalesces, sheds and repairs — it does not
 /// lose (R9.BP1)
 ///
-/// The defect (measured on a large store under load): the per-shape input FIFO
+/// The defect: the per-shape input FIFO
 /// dropped the NEWEST input when full. A drop outside the 5 s floor re-inited the
 /// whole shape (every mirror re-exported at a new epoch — the dashboard flicker);
 /// a drop inside the floor was answered with `publish()` and nothing else, a gap
@@ -3019,7 +3019,7 @@ mod never_drop {
     /// would land inside a shorter wait and `reinit == 0` would be a sentence that
     /// could not fail.
     ///
-    /// Red on the code before this change (these tests over the old behaviour): the
+    /// Red on the old behaviour (these tests over the previous hub): the
     /// base dropped the newest input and re-inited — `reinit == 1`.
     #[tokio::test]
     async fn an_overflow_of_a_few_keys_coalesces_to_the_producers_state_without_a_reinit_outlasting_the_5s_floor(
@@ -3172,11 +3172,24 @@ mod never_drop {
             let mirror = mirror.clone();
             let lost_frames = lost_frames.clone();
             let mut frames = frames;
+            let hub = hub.clone();
             tokio::spawn(async move {
-                while let Some(f) = frames.recv().await {
-                    let _ = mirror.lock().unwrap().apply(&f.wire);
-                    lost_frames.fetch_add(frames.take_lost(), std::sync::atomic::Ordering::Relaxed);
-                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                // A delivery loop, as the server's: rows owed while this
+                // reader was behind (or dropped) are repaired after each
+                // frame it reads and on a 50 ms tick.
+                let mut repair = Repair::default();
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+                loop {
+                    tokio::select! {
+                        f = frames.recv() => {
+                            let Some(f) = f else { break };
+                            let _ = mirror.lock().unwrap().apply(&f.wire);
+                            lost_frames.fetch_add(frames.take_lost(), std::sync::atomic::Ordering::Relaxed);
+                            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                        }
+                        _ = tick.tick() => {}
+                    }
+                    deliver_owed(&hub, &frames, &mut repair);
                 }
             })
         };
@@ -3247,6 +3260,25 @@ mod never_drop {
         reader.abort();
     }
 
+    // ── THE STALLED READER (restored from 0.1.21, on the repair design) ─────
+
+    /// A frame carrying a row (a whole-row upsert): a live `row` or an export.
+    fn carries_row(f: &ShapeFrame) -> bool {
+        f.wire.row.is_some() || matches!(f.wire.event, Some(crate::wire::Derived::Row { .. }))
+    }
+
+    /// What a connection's delivery loop does when it reads again: its owed
+    /// and dropped rows become repairs, sent while it has room.
+    fn deliver_owed(hub: &Hub<Ev>, frames: &ConnFrames, repair: &mut Repair) {
+        let held: std::collections::HashSet<(String, String)> =
+            ["a", "b", "c", "k0", "k1", "k2", "k3"].iter().map(|k| ("counted".to_string(), k.to_string())).collect();
+        let d = frames.take_dirty();
+        if !d.is_empty() {
+            repair.note(d, &held, &std::collections::HashSet::new());
+        }
+        repair.step(hub, frames.conn(), frames.queued());
+    }
+
     /// `Counted`, plus a count of its per-key store reads.
     struct CountedReads {
         inner: Counted,
@@ -3284,14 +3316,12 @@ mod never_drop {
     /// No overflow here at all: the producer updates `a` and `b` steadily and
     /// every debounced flush is a row frame (on `threads/log`, the whole retained
     /// window). A connection that never reads used to queue up to
-    /// [`CONN_FRAME_CAPACITY`] of them — the memory a stalled face pinned. Now a
-    /// key's rows stop once its oldest unread one has waited
-    /// [`CONN_ROW_STALL_MS`] (and never more than [`CONN_ROW_FRAMES_UNREAD`] in
-    /// all), nothing is dropped (no lost
-    /// frame, no re-subscribe needed), and once it has read them it receives
-    /// each owed row ONCE, at its latest state: the mirror equals the producer.
-    ///
-    /// Red on the code before this change: 80 row frames queued.
+    /// [`CONN_FRAME_CAPACITY`] of them: the memory a stalled face pinned. Now no
+    /// row frame is built for it once [`CONN_ROW_FRAMES_UNREAD`] are unread or
+    /// its oldest has waited [`CONN_ROW_STALL_MS`] with nothing read; nothing is
+    /// dropped, and when it reads again (its delivery loop's repair step) it
+    /// receives each owed row once, at its latest state: the mirror equals the
+    /// producer. (0.1.21's test of the same name, on the repair design.)
     #[tokio::test]
     async fn row_frames_for_a_connection_that_stopped_reading_are_bounded_and_coalesced_to_the_latest() {
         let (hub, mut p, mut frames, mut m) = setup(1024, 0).await;
@@ -3307,10 +3337,10 @@ mod never_drop {
             queued.push(f);
         }
         let rows = queued.iter().filter(|f| carries_row(f)).count();
-        // Three subscribe answers, then `a` and `b` rows only until the first
-        // subscribe answer has waited the stall time; the flush is every 60 ms.
+        // `a` and `b` rows only until the first one has waited the stall time
+        // (the flush is every 60 ms), and never more than the bound in all.
         let per_key = (CONN_ROW_STALL_MS / 60 + 2) as usize;
-        let bound = (3 + 2 * per_key).min(CONN_ROW_FRAMES_UNREAD);
+        let bound = (2 * per_key).min(CONN_ROW_FRAMES_UNREAD);
         assert!(
             rows <= bound,
             "a connection that stopped reading holds {rows} unread row frames; the bound is {bound}"
@@ -3319,11 +3349,12 @@ mod never_drop {
         for f in &queued {
             let _ = m.apply(&f.wire);
         }
+        let mut repair = Repair::default();
+        deliver_owed(&hub, &frames, &mut repair);
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let owed = drain_into(&mut frames, &mut m);
         assert!(owed >= 1 && owed <= 3, "each owed row once, at its latest state: {owed} frames");
         assert_mirror_equals_store(&m, &p.store, "after the stalled connection read again");
-        let _ = &hub;
     }
 
     /// **(5) A SUBSCRIBER THAT HAS STOPPED READING COSTS NOTHING THAT GROWS: ITS
@@ -3335,10 +3366,8 @@ mod never_drop {
     /// must not re-read the store and rebuild the whole retained window for it
     /// every interval. Instead the key stays owed, and once the connection has
     /// room the key is read ONCE, at its latest state, and exported. Nothing is
-    /// dropped: the mirror ends equal to the producer, with no re-subscribe.
-    ///
-    /// Red on the code before this change: the repair read `c` from the store
-    /// on every interval while nobody could receive it (`key_reads > 0`).
+    /// lost for good: the mirror ends equal to the producer. (0.1.21's test of
+    /// the same name, on the repair design.)
     #[tokio::test]
     async fn a_stalled_subscriber_is_not_repaired_into_a_full_channel_and_is_repaired_when_it_reads_again() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -3387,15 +3416,525 @@ mod never_drop {
              key and rebuild its export: it could not be delivered"
         );
 
-        // It reads again: drain everything; the owed repair follows by itself.
+        // It reads again: drain everything; the owed repair follows.
         let n = drain_into(&mut frames, &mut m);
         assert!(n >= CONN_FRAME_CAPACITY, "the stalled backlog is still there to read: {n}");
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        drain_into(&mut frames, &mut m);
+        let mut repair = Repair::default();
+        for _ in 0..20 {
+            deliver_owed(&hub, &frames, &mut repair);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drain_into(&mut frames, &mut m);
+        }
         assert_mirror_equals_store(&m, &p.store, "after the stalled subscriber read again");
         assert!(
             key_reads.load(SeqCst) >= 1,
             "once it has room, the owed key is read (once) and exported"
         );
     }
+
+}
+
+// ── DF4i: a lagging connection's repair, bounded ────────────────────────────
+
+use super::{Dirty, Repair, MAX_DIRTY_PER_CONN};
+use std::collections::HashSet;
+
+/// **THE DIRTY SET IS BOUNDED**: past [`MAX_DIRTY_PER_CONN`] rows it becomes
+/// one flag, "every row held", and stops growing.
+#[test]
+fn a_dirty_set_stops_growing_at_its_bound_and_says_every_row() {
+    let mut d = Dirty::default();
+    for i in 0..(MAX_DIRTY_PER_CONN * 3) {
+        d.mark("threads", Some(&format!("k{i}")), false);
+    }
+    assert!(d.all, "past the bound the set says every row");
+    assert!(d.rows.is_empty(), "and holds none: {}", d.rows.len());
+    let mut e = Dirty::default();
+    for _ in 0..10 {
+        e.mark("threads", Some("same"), false);
+    }
+    assert_eq!(e.rows.len(), 1, "one row dropped ten times is one row to repair (coalesced)");
+}
+
+/// **A ROW IS NEVER PENDING TWICE, AND A DROP IS REPAIRED AS WHAT IT WAS
+/// HELD AS**: a held key as its row; a key of a shape held only for
+/// membership as that shape's roster; a shape-level frame as the held keys.
+#[test]
+fn a_repair_holds_each_row_once_and_routes_it_as_it_is_held() {
+    let held: HashSet<(String, String)> = [("threads", "a"), ("threads", "b")].iter().map(|(s, k)| (s.to_string(), k.to_string())).collect();
+    let members: HashSet<String> = ["accounts".to_string()].into_iter().collect();
+    let mut r = Repair::default();
+    for _ in 0..5 {
+        let mut d = Dirty::default();
+        d.mark("threads", Some("a"), false);
+        d.mark("accounts", Some("x"), false);
+        r.note(d, &held, &members);
+    }
+    assert_eq!(r.pending(), 2, "five overflows of the same rows are two repairs: {:?}", r.pending);
+    assert!(r.pending.contains(&("threads".to_string(), Some("a".to_string()))));
+    assert!(r.pending.contains(&("accounts".to_string(), None)), "a membership drop is the roster");
+    let mut d = Dirty::default();
+    d.mark("threads", None, false);
+    r.note(d, &held, &members);
+    assert!(r.pending.contains(&("threads".to_string(), Some("b".to_string()))), "a shape-level drop re-exports the held keys");
+    assert_eq!(r.pending(), 3);
+    let mut all = Dirty::default();
+    all.all = true;
+    r.note(all, &held, &members);
+    assert_eq!(r.pending(), 3, "everything held, and nothing twice");
+}
+
+/// **A LAGGING CONNECTION IS REPAIRED ONLY WITH ROWS IT HOLDS** (DF5i F1): an
+/// undirected live row of a key another connection holds was never owed to
+/// this one, and repairing it (an export, which opens the gate) handed it
+/// foreign rows. A row it is owed (its own export, or a key it subscribed to
+/// whose export it has not read yet) is still repaired.
+#[test]
+fn a_dropped_row_this_connection_does_not_hold_is_never_repaired_to_it() {
+    let held: HashSet<(String, String)> = [("threads", "mine")].iter().map(|(s, k)| (s.to_string(), k.to_string())).collect();
+    let members: HashSet<String> = HashSet::new();
+    let mut r = Repair::default();
+    let mut d = Dirty::default();
+    d.mark("threads", Some("mine"), false);
+    d.mark("threads", Some("theirs"), false);
+    d.mark("threads", Some("subscribed-not-yet-read"), true);
+    r.note(d, &held, &members);
+    assert!(r.pending.contains(&("threads".to_string(), Some("mine".to_string()))));
+    assert!(r.pending.contains(&("threads".to_string(), Some("subscribed-not-yet-read".to_string()))), "owed: subscribed, its export not read yet");
+    assert!(!r.pending.contains(&("threads".to_string(), Some("theirs".to_string()))), "a row another connection holds: {:?}", r.pending);
+    assert_eq!(r.pending(), 2);
+}
+
+/// **THE CAPACITY HOLDS INPUTS ONLY, AND A REPAIR NEVER WAITS AHEAD OF A
+/// SUBSCRIBE** (DF5i F4). Queued control items used to count against the
+/// inputs' capacity, so with repairs waiting every input was dropped (and
+/// the next re-init owed); and a new subscriber's subscribe waited behind
+/// every repair queued before it.
+mod lanes {
+    use crate::hub::{Fifo, Item, LOW_LANE_EVERY};
+    use crate::wire::Stamped;
+
+    #[test]
+    fn queued_control_items_do_not_take_the_inputs_capacity() {
+        let f: Fifo<u32> = Fifo::new(4);
+        f.set_tracking(true);
+        for c in 0..100 {
+            f.push_low(Item::Dropped(c));
+            f.push_control(Item::Dropped(1_000 + c));
+        }
+        for n in 0..4 {
+            f.push_input(Stamped::new(chrono::Utc::now(), n));
+        }
+        assert_eq!(f.take_lost(), 0, "an input was dropped because control items were queued");
+        f.push_input(Stamped::new(chrono::Utc::now(), 9));
+        assert_eq!(f.take_lost(), 1, "the fifth input is over the capacity of four");
+    }
+
+    #[test]
+    fn a_subscribe_waits_behind_the_main_lane_never_behind_the_repairs() {
+        let f: Fifo<u32> = Fifo::new(1_024);
+        f.set_tracking(true);
+        for c in 0..10_000 {
+            f.push_low(Item::Dropped(c));
+        }
+        for n in 0..100 {
+            f.push_input(Stamped::new(chrono::Utc::now(), n));
+        }
+        f.push_control(Item::Dropped(u64::MAX));
+        let mut before = 0;
+        loop {
+            match f.try_pop().unwrap() {
+                Item::Dropped(c) if c == u64::MAX => break,
+                _ => before += 1,
+            }
+        }
+        let bound = 100 + 100 / LOW_LANE_EVERY + 1;
+        assert!(before <= bound, "the subscribe waited behind {before} items (bound {bound}: the main lane, plus one repair per {LOW_LANE_EVERY})");
+        // And the repairs are not starved: all of them come out.
+        let mut rest = 0;
+        while f.try_pop().is_some() {
+            rest += 1;
+        }
+        assert_eq!(rest + before + 1, 10_000 + 100 + 1);
+    }
+}
+
+/// **A QUEUED REPAIR NEVER OUTLIVES THE CONNECTION'S OWN LEAVING** (DF6i N1).
+///
+/// Round 8 put lag repairs in a low lane, so a repair queued before the
+/// connection's later unsubscribe or disconnect was handled AFTER it, and its
+/// subscribe put the connection back: phantom subscribers with nobody
+/// connected (38 / 41 in DF6i), and rows delivered after an unsubscribe
+/// (2,883 / 6,112). A repair now runs only if it is still pending for that
+/// `(connection, key)` and the task still lists the connection as holding the
+/// key, checked in the same handler that would subscribe.
+///
+/// The orderings are generated from a table: a connection's repairs queued;
+/// then it unsubscribes, disconnects, subscribes again, or unsubscribes and
+/// subscribes again; before its repairs run, while they run (half handled),
+/// after they ran, and (for the two that leave) with a repair queued only
+/// after it left; for 1 and for 50 connections. For each:
+/// * subscribers left with nobody connected = 0;
+/// * frames delivered after an unsubscribe = 0;
+/// * a connection that subscribed again gets each row's export exactly once,
+///   and each later change exactly once.
+///
+/// The test's runtime is single-threaded, so the shape task runs only when the
+/// test awaits: what is queued between two awaits is handled in lane order,
+/// which is exactly the order a busy daemon handles it in.
+mod repair_after_leave {
+    use crate::hub::*;
+    use crate::cell::Cells;
+    use crate::fold::{Outbox, Root};
+    use crate::operation::{DType::Scalar, Presence::Required, Scalar::Str};
+    use crate::wire::{CellState, Op, ShapeFrame, Stamped, Timestamp};
+    use serde_json::{json, Value};
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Touch(Vec<String>);
+    impl Kind for Touch {
+        fn kind(&self) -> &'static str {
+            "touch"
+        }
+    }
+
+    #[derive(Default)]
+    struct Rows {
+        keys: BTreeSet<String>,
+        gen: HashMap<String, u64>,
+        dirty: BTreeSet<String>,
+    }
+    impl Root for Rows {
+        fn keys(&self) -> Vec<String> {
+            self.keys.iter().cloned().collect()
+        }
+        fn row(&self, k: &str) -> Option<Value> {
+            self.keys.contains(k).then(|| json!({ "key": k, "gen": self.gen.get(k).copied().unwrap_or(0) }))
+        }
+        fn cells(&self, k: &str) -> Option<Value> {
+            self.keys.contains(k).then(|| {
+                json!({ "key": CellState::Known { complete: true, folded_at: chrono::Utc::now(), since_init: false, covers_since: None }})
+            })
+        }
+        fn shared(&self) -> Value {
+            json!({})
+        }
+        fn shared_cells(&self) -> Value {
+            json!({})
+        }
+        fn drain(&mut self) -> Outbox {
+            Outbox { rows: std::mem::take(&mut self.dirty).into_iter().collect(), ..Default::default() }
+        }
+        fn mark_dead(&mut self, _: &str) {}
+    }
+
+    crate::declare_cells! {
+        ROW_CELLS = [("key", Scalar(Str), Required, [])]
+    }
+
+    const KEYS: usize = 20;
+    fn key(i: usize) -> String {
+        format!("r{i:03}")
+    }
+
+    struct RowsShape;
+    impl Shape<Touch> for RowsShape {
+        const NAME: &'static str = "rows";
+        const TRACKING: Tracking = Tracking::Lazy;
+        const CELLS: Cells = ROW_CELLS;
+        const SHARED: Cells = Cells::NONE;
+        type Producer = ();
+        type Root = Rows;
+        fn root(&self) -> Rows {
+            Rows::default()
+        }
+        fn hydrates(&mut self, _: &(), root: &mut Rows, _: Timestamp) {
+            for i in 0..KEYS {
+                root.keys.insert(key(i));
+            }
+            let _ = root.drain();
+        }
+        fn folds(&mut self, input: &Stamped<Touch>, tx: &mut Tx<'_, Rows>) {
+            for k in &input.value.0 {
+                *tx.gen.entry(k.clone()).or_insert(0) += 1;
+                tx.dirty.insert(k.clone());
+            }
+        }
+    }
+
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    fn drain(f: &mut ConnFrames) -> Vec<Arc<ShapeFrame>> {
+        let mut all = Vec::new();
+        while let Ok(x) = f.try_recv() {
+            all.push(x);
+        }
+        all
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Act {
+        Unsubscribe,
+        Disconnect,
+        Resubscribe,
+        UnsubThenResub,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum When {
+        Before,
+        During,
+        After,
+        /// A repair reaching the task after it handled the leaving (one the
+        /// server queued before it forgot its pending repairs, still waiting).
+        Late,
+    }
+
+    fn subscribers(hub: &Hub<Touch>) -> usize {
+        hub.list().into_iter().find(|s| s.name == "rows").map(|s| s.subscribers).unwrap_or(0)
+    }
+
+    async fn case(act: Act, when: When, n: u64) -> Result<(), String> {
+        let hub = Arc::new(Hub::<Touch>::new());
+        hub.register(RowsShape, (), 64);
+        let keys: Vec<String> = (0..KEYS).map(key).collect();
+        let mut frames: Vec<Option<ConnFrames>> = Vec::new();
+        // One connection that unsubscribes every key empties a Lazy shape, and
+        // `stop_if_idle` then clears the FIFO, subscribes queued behind it
+        // included: an older hazard (in 0.1.20 and earlier, known, not
+        // N1). A bystander holding another key keeps the shape tracking so
+        // these cases measure N1 alone.
+        let _bystander = if act == Act::UnsubThenResub && n == 1 {
+            let f = hub.connect(9_999);
+            hub.subscribe("rows", Some(&key(KEYS - 1)), 9_999, None).unwrap();
+            Some(f)
+        } else {
+            None
+        };
+        for c in 1..=n {
+            frames.push(Some(hub.connect(c)));
+            for k in &keys {
+                hub.subscribe("rows", Some(k), c, None).unwrap();
+            }
+        }
+        settle().await;
+        for f in frames.iter_mut().flatten() {
+            drain(f);
+        }
+        let repair = |c: u64, ks: &[String]| {
+            for k in ks {
+                hub.repair("rows", Some(k), c, Detail::Rows);
+            }
+        };
+        let leave = |c: u64| match act {
+            Act::Unsubscribe => {
+                for k in &keys {
+                    hub.unsubscribe("rows", Some(k), c);
+                }
+            }
+            Act::Disconnect => hub.dropped(c),
+            Act::Resubscribe => {
+                for k in &keys {
+                    hub.subscribe("rows", Some(k), c, None).unwrap();
+                }
+            }
+            Act::UnsubThenResub => {
+                for k in &keys {
+                    hub.unsubscribe("rows", Some(k), c);
+                }
+                for k in &keys {
+                    hub.subscribe("rows", Some(k), c, None).unwrap();
+                }
+            }
+        };
+        let (first, second) = keys.split_at(KEYS / 2);
+        // The subscribe watermark at each connection's leaving, as its
+        // delivery loop records it (`hub::left_behind`).
+        let mut wm: HashMap<u64, u64> = HashMap::new();
+        let mut leave = |c: u64| {
+            wm.insert(c, hub.subscribe_watermark());
+            leave(c)
+        };
+        match when {
+            When::Before => {
+                for c in 1..=n {
+                    repair(c, &keys);
+                    leave(c);
+                }
+            }
+            When::During => {
+                for c in 1..=n {
+                    repair(c, first);
+                }
+                settle().await;
+                for c in 1..=n {
+                    repair(c, second);
+                    leave(c);
+                }
+            }
+            When::After => {
+                for c in 1..=n {
+                    repair(c, &keys);
+                }
+                settle().await;
+                for c in 1..=n {
+                    leave(c);
+                }
+            }
+            When::Late => {
+                for c in 1..=n {
+                    leave(c);
+                }
+                settle().await;
+                for c in 1..=n {
+                    repair(c, &keys);
+                }
+            }
+        }
+        // Everything up to the leaving was legitimately delivered; count from
+        // the leaving on. (Before/Late: nothing was handled yet; During and
+        // After: drain what the repairs already sent.)
+        if matches!(when, When::During | When::After) {
+            // the leave items are queued but not handled yet: frames now are
+            // the repairs handled before the leaving
+            for f in frames.iter_mut().flatten() {
+                drain(f);
+            }
+        }
+        if act == Act::Disconnect {
+            for f in frames.iter_mut() {
+                *f = None;
+            }
+        }
+        settle().await;
+        hub.emit(Touch(keys.clone()));
+        settle().await;
+        let subs = subscribers(&hub);
+        match act {
+            Act::Disconnect => {
+                if subs != 0 {
+                    return Err(format!("{subs} subscribers left with nobody connected"));
+                }
+            }
+            Act::Unsubscribe => {
+                if subs != 0 {
+                    return Err(format!("{subs} subscribers left after every key was unsubscribed"));
+                }
+                // What reaches the client: its delivery loop drops a directed
+                // export for a key it let go that answers nothing asked since.
+                let mut got: Vec<Arc<ShapeFrame>> = Vec::new();
+                for (i, f) in frames.iter_mut().enumerate() {
+                    let c = i as u64 + 1;
+                    let left: HashMap<(String, Option<String>), u64> = keys.iter().map(|k| (("rows".to_string(), Some(k.clone())), wm[&c])).collect();
+                    got.extend(drain(f.as_mut().unwrap()).into_iter().filter(|x| {
+                        x.wire.op != Op::Read || !left_behind(&left, &x.shape, x.key.as_deref(), &x.wire.subscribes)
+                    }));
+                }
+                if !got.is_empty() {
+                    let what: Vec<String> = got.iter().take(3).map(|x| format!("{:?} {:?} subs={:?} members={}", x.wire.op, x.wire.key, x.wire.subscribes, x.wire.members.is_some())).collect();
+                    return Err(format!("{} frames delivered after the unsubscribe, e.g. {what:?}", got.len()));
+                }
+            }
+            Act::Resubscribe | Act::UnsubThenResub => {
+                for (i, f) in frames.iter_mut().enumerate() {
+                    let c = i as u64 + 1;
+                    let w = wm[&c];
+                    let all = drain(f.as_mut().unwrap());
+                    // From the export that answers its new subscribe on: what
+                    // it holds after subscribing again. An export queued
+                    // before (a repair handled earlier) is the state before.
+                    let left: HashMap<(String, Option<String>), u64> = if act == Act::UnsubThenResub {
+                        keys.iter().map(|k| (("rows".to_string(), Some(k.clone())), w)).collect()
+                    } else {
+                        HashMap::new()
+                    };
+                    for k in &keys {
+                        let mine: Vec<&Arc<ShapeFrame>> = all.iter().filter(|x| x.wire.key.as_deref() == Some(k)).collect();
+                        let from = mine.iter().position(|x| x.wire.op == Op::Read && x.wire.subscribes.iter().any(|id| *id >= w)).unwrap_or(mine.len());
+                        if mine[from..].iter().any(|x| x.wire.op == Op::Read && !x.wire.subscribes.iter().any(|id| *id >= w)) {
+                            return Err(format!("connection {c}: key {k}: an export queued before it subscribed again arrived after its new export"));
+                        }
+                        let got: Vec<Arc<ShapeFrame>> = mine[from..]
+                            .iter()
+                            .filter(|x| x.wire.op != Op::Read || !left_behind(&left, &x.shape, x.key.as_deref(), &x.wire.subscribes))
+                            .map(|x| (*x).clone())
+                            .collect();
+                        let exports = got.iter().filter(|x| x.wire.op == Op::Read && x.wire.key.as_deref() == Some(k)).count();
+                        let rows = got.iter().filter(|x| x.wire.op == Op::Live && x.wire.key.as_deref() == Some(k)).count();
+                        if exports != 1 || rows != 1 {
+                            let what: Vec<String> = got.iter().filter(|x| x.wire.key.as_deref() == Some(k)).map(|x| format!("{:?} subs={:?}", x.wire.op, x.wire.subscribes)).collect();
+                            return Err(format!("connection {}: key {k} exported {exports} times and changed {rows} times after subscribing again (want 1 and 1): {what:?}", i + 1));
+                        }
+                    }
+                    let _ = i;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_ordering_of_a_repair_and_its_connection_leaving() {
+        let mut failed = Vec::new();
+        let mut ran = 0;
+        for act in [Act::Unsubscribe, Act::Disconnect, Act::Resubscribe, Act::UnsubThenResub] {
+            for when in [When::Before, When::During, When::After, When::Late] {
+                if when == When::Late && matches!(act, Act::Resubscribe | Act::UnsubThenResub) {
+                    continue; // a repair after a fresh subscribe is a legitimate repair
+                }
+                for n in [1u64, 50] {
+                    ran += 1;
+                    if let Err(e) = case(act, when, n).await {
+                        failed.push(format!("{act:?} {when:?} x{n}: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{} of {ran} orderings failed:\n{}", failed.len(), failed.join("\n"));
+    }
+}
+
+/// **THE SERVER FORGETS A CONNECTION'S PENDING REPAIRS FOR WHAT IT LETS GO OF
+/// OR ASKS FOR AGAIN** (DF6i N1), so no repair is queued for a key after the
+/// connection's unsubscribe (or its own fresh subscribe) of it; and the gate's
+/// rule drops a directed export for a key it let go that answers nothing it
+/// asked since.
+#[test]
+fn a_connection_forgets_repairs_for_what_it_lets_go_and_drops_exports_queued_before() {
+    use super::{left_behind, Dirty, Repair};
+    use std::collections::{HashMap, HashSet};
+    let held: HashSet<(String, String)> = [("threads", "a"), ("threads", "b"), ("pages", "p")].iter().map(|(s, k)| (s.to_string(), k.to_string())).collect();
+    let mut r = Repair::default();
+    let mut d = Dirty::default();
+    d.mark("threads", Some("a"), false);
+    d.mark("threads", Some("b"), false);
+    d.mark("pages", Some("p"), false);
+    r.note(d, &held, &HashSet::new());
+    assert_eq!(r.pending(), 3);
+    r.forget("threads", Some("a"));
+    assert_eq!(r.pending(), 2, "a keyed unsubscribe forgets that key's repair");
+    r.forget("threads", None);
+    assert_eq!(r.pending(), 1, "a keyless one forgets the shape's");
+    let mut left = HashMap::new();
+    left.insert(("threads".to_string(), Some("a".to_string())), 100u64);
+    assert!(left_behind(&left, "threads", Some("a"), &[99]), "queued before the leave: dropped");
+    assert!(left_behind(&left, "threads", Some("a"), &[]), "a re-export answering nothing: dropped");
+    assert!(!left_behind(&left, "threads", Some("a"), &[100]), "answers a subscribe made after: delivered");
+    assert!(!left_behind(&left, "threads", Some("b"), &[1]), "a key it did not let go: untouched");
+    left.insert(("pages".to_string(), None), 50u64);
+    assert!(left_behind(&left, "pages", Some("p"), &[49]), "a keyless leave covers every key of the shape");
+    assert!(left_behind(&left, "pages", None, &[49]), "and its roster");
+    // A row owed (or dropped) after the leave is not repaired: it would mint
+    // a subscribe id newer than the leave and pass `left_behind`.
+    let mut d = Dirty::default();
+    d.mark("threads", Some("a"), true);
+    d.mark("threads", Some("b"), true);
+    d.mark("pages", Some("p"), false);
+    super::forget_left(&mut d, &left);
+    assert!(!d.owed.contains(&("threads".to_string(), Some("a".to_string()))), "owed after the leave: forgotten");
+    assert!(d.owed.contains(&("threads".to_string(), Some("b".to_string()))), "a key it did not let go: kept");
+    assert!(d.rows.is_empty(), "a keyless leave forgets the shape's rows");
 }

@@ -437,6 +437,30 @@ pub const THRESHOLD_ACTIONS: &[&str] = &["park_new", "park_all"];
 pub const BATTERY: &[&str] = &["normal", "no_opportunistic", "pause"];
 pub const EVICTION: &[&str] = &["lru", "oldest_created", "largest"];
 pub const PERMISSION_MODES: &[&str] = &["bypass", "default", "plan", "accept_edits"];
+
+/// The page's permission mode as the threads daemon's `permission_mode`
+/// (the agent's `--permission-mode`); `None` for `bypass`, which is the
+/// daemon's own default (`--dangerously-skip-permissions`), and for a word
+/// this build does not know.
+pub fn permission_mode_wire(mode: &str) -> Option<&'static str> {
+    match mode {
+        "default" => Some("default"),
+        "plan" => Some("plan"),
+        "accept_edits" => Some("acceptEdits"),
+        _ => None,
+    }
+}
+
+/// The daemon's `permission_mode` as this page says it: what a thread's
+/// header shows, read from the daemon.
+pub fn permission_mode_word(wire: Option<&str>) -> String {
+    match wire {
+        None => "bypass".into(),
+        Some("acceptEdits") => "accept edits".into(),
+        Some("bypassPermissions") => "bypass".into(),
+        Some(other) => other.to_string(),
+    }
+}
 pub const AUTODECIDE: &[&str] = &["ask_everything", "confirm", "three_ways", "three_ways_floor"];
 pub const INTERRUPT: &[&str] = &["never", "violations", "blocking_questions", "all"];
 pub const TABS: &[&str] = &["cauldron", "threads", "status", "config"];
@@ -662,7 +686,7 @@ pub const ROLES: &[Role] = &[
     role("curation.edge_drawer", RIPPLE, "draws edges", "sonnet", "none", "auto"),
     role("curation.valuer", RIPPLE, "ask, confirm, or decide and record", "opus", "sonnet", "auto"),
     role("voice", RIPPLE, "talks back from the living state", "sonnet", "haiku", "auto"),
-    role("ladle", VOICE, "semantic search embeddings", "local embedding", "none", "local"),
+    role("ladle", VOICE, "semantic search embeddings", "embedding model", "none", "local"),
     role("stt", VOICE, "speech to text", "whisper", "none", "local"),
     role("tts", VOICE, "text to speech voice", "tts daemon voice", "none", "local"),
 ];
@@ -806,7 +830,9 @@ pub static DEFS: &[Def] = &[
     // ── §2.3 local inference ──
     d("local.enabled", "local inference", Ty::Toggle, "off", C),
     d("local.engine", "engine", Ty::Choice(ENGINES), "", C),
-    d("local.models", "models", Ty::List, "", C),
+    // Kept so a settings file that holds it still reads; not shown: the
+    // models are the threads daemon's (Settings › Local inference).
+    d("local.models", "models", Ty::List, "", C).hide(),
     d("local.max_concurrent", "max concurrent", COUNT, "1", C),
     d("local.ram_max_gb", "RAM cap", GB, "8", C).cap("machine.ram_max_gb"),
     d("local.gpu", "GPU", Ty::Toggle, "on", C),
@@ -897,9 +923,22 @@ pub static DEFS: &[Def] = &[
     d("permissions.allowed_tools", "allowed tools", Ty::List, "", C),
     d("permissions.disallowed_tools", "disallowed tools", Ty::List, "", C),
     d("permissions.add_dirs", "extra dirs", Ty::List, "", C),
-    d("permissions.plugin_roots", "plugin roots", Ty::List, "<project>/.mind/plugins, <repo>/core-plugins", C),
+    d("permissions.plugin_roots", "plugin roots", Ty::List, "", C),
     d("permissions.plugin_dirs", "plugin dirs", Ty::List, "", C),
-    d("permissions.repos", "repos", Ty::List, "", C),
+    d("permissions.repos", "repos, not applied", Ty::List, "", C),
+    // Issue #29: "Permissions follow the global > cauldron inheritance
+    // pattern: a global value, and each cauldron can override it (the
+    // cauldron value wins where set)." The global value is `permissions.…`
+    // (kept once, for every cauldron); this cauldron's override is
+    // `cauldron.permissions.…`, kept in its own file, inheriting the global
+    // value until it is set.
+    d("cauldron.permissions.mode", "permission mode", Ty::Choice(PERMISSION_MODES), "bypass", C).inh("permissions.mode"),
+    d("cauldron.permissions.allowed_tools", "allowed tools", Ty::List, "", C).inh("permissions.allowed_tools"),
+    d("cauldron.permissions.disallowed_tools", "disallowed tools", Ty::List, "", C).inh("permissions.disallowed_tools"),
+    d("cauldron.permissions.add_dirs", "extra dirs", Ty::List, "", C).inh("permissions.add_dirs"),
+    d("cauldron.permissions.plugin_roots", "plugin roots", Ty::List, "", C).inh("permissions.plugin_roots"),
+    d("cauldron.permissions.plugin_dirs", "plugin dirs", Ty::List, "", C).inh("permissions.plugin_dirs"),
+    d("cauldron.permissions.repos", "repos, not applied", Ty::List, "", C).inh("permissions.repos"),
     d("identity.socket_secret_required", "socket secret required", Ty::Toggle, "off", C),
     d("identity.live_login", "live login", Ty::AccountRef, "", C),
     d("identity.operator", "operator", Ty::Text, "cc1@example.com", C),
@@ -2461,6 +2500,55 @@ impl Settings {
     /// the seed beneath it holds that differs from what it would inherit (a
     /// seed value that changes nothing reads as inheriting, so its ↺ and a
     /// tri-state's `inherit` mean what they say; 0212 adversarial pass).
+    /// **What a thread started from this interface runs with**: the
+    /// Permissions page's effective values for this cauldron (its own where
+    /// set, else the global ones), as fields of the threads daemon's
+    /// `ThreadSettings`, which `threads/create` carries and the daemon
+    /// passes to the agent's command line:
+    ///
+    /// | page | daemon field | command line |
+    /// |---|---|---|
+    /// | permission mode `bypass` | (none: the daemon's default) | `--dangerously-skip-permissions` |
+    /// | `default`, `plan`, `accept_edits` | `permission_mode` `default`, `plan`, `acceptEdits` | `--permission-mode <it>` |
+    /// | allowed tools | `tools.allowed_tools` | `--allowedTools` each |
+    /// | disallowed tools | `tools.disallowed_tools` | `--disallowedTools` each |
+    /// | extra dirs | `add_dirs` | `--add-dir` each |
+    /// | plugin roots | `plugin_roots` | each root's plugins, `--plugin-dir` |
+    /// | plugin dirs | `plugin_dirs` | `--plugin-dir` each |
+    ///
+    /// `repos` has no daemon field: it is not sent, and the page says it is
+    /// not applied. An empty list is not sent (the daemon's default is none).
+    pub fn thread_permissions(&self) -> serde_json::Map<String, serde_json::Value> {
+        use serde_json::json;
+        let none = Ctx::default();
+        let list = |k: &str| -> Vec<String> {
+            match self.get(def(&format!("cauldron.permissions.{k}")), &none).val {
+                Val::List(v) => v.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                Val::Str(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let mut m = serde_json::Map::new();
+        let mode = match self.get(def("cauldron.permissions.mode"), &none).val {
+            Val::Str(s) => s,
+            _ => String::new(),
+        };
+        if let Some(wire) = permission_mode_wire(&mode) {
+            m.insert("permission_mode".into(), json!(wire));
+        }
+        let (allowed, disallowed) = (list("allowed_tools"), list("disallowed_tools"));
+        if !allowed.is_empty() || !disallowed.is_empty() {
+            m.insert("tools".into(), json!({"allowed_tools": allowed, "disallowed_tools": disallowed}));
+        }
+        for (k, field) in [("add_dirs", "add_dirs"), ("plugin_roots", "plugin_roots"), ("plugin_dirs", "plugin_dirs")] {
+            let v = list(k);
+            if !v.is_empty() {
+                m.insert(field.into(), json!(v));
+            }
+        }
+        m
+    }
+
     pub fn is_set(&self, def: &'static Def, ctx: &Ctx) -> bool {
         let key = subst(def.key, ctx);
         if self.store(&key).vals.contains_key(&key) {
@@ -2772,14 +2860,14 @@ const HELP: &[(&str, &str)] = &[
     ("storage.gc.dry_run", "Collection only reports what it would remove."),
     ("storage.gc.on_disk_pressure", "Look for what could go as soon as free disk drops below the floor. It deletes nothing by itself."),
     ("storage.gc.run_now", "List what could go and ask before deleting it. Nothing you wrote is ever collected."),
-    (".permissions.mode", "How much an agent may do without asking: everything, ask as usual, plan only, or accept edits."),
-    ("permissions.mode", "How much an agent may do without asking: everything, ask as usual, plan only, or accept edits."),
-    ("allowed_tools", "Tools an agent may always use."),
-    ("disallowed_tools", "Tools an agent may never use."),
-    ("add_dirs", "Directories an agent may read and write beyond its own."),
-    ("permissions.plugin_roots", "Where plugins are looked for."),
-    ("permissions.plugin_dirs", "Plugins loaded on top of those found."),
-    ("permissions.repos", "Repositories agents may work in."),
+    (".permissions.mode", "How much an agent may do without asking: bypass skips every check, default asks as usual (a turn with nobody to ask is refused the tool), plan only plans, accept edits makes file edits without asking. Applied to each thread started from the Threads tab, when it starts."),
+    ("permissions.mode", "How much an agent may do without asking: bypass skips every check, default asks as usual (a turn with nobody to ask is refused the tool), plan only plans, accept edits makes file edits without asking. Applied to each thread started from the Threads tab, when it starts."),
+    ("allowed_tools", "Tools an agent may always use. Applied to each thread started from the Threads tab, when it starts."),
+    ("disallowed_tools", "Tools an agent may never use. Applied to each thread started from the Threads tab, when it starts."),
+    ("add_dirs", "Directories an agent may read and write beyond its own. Applied to each thread started from the Threads tab, when it starts."),
+    ("permissions.plugin_roots", "Where plugins are looked for, each turn. Applied to each thread started from the Threads tab, when it starts."),
+    ("permissions.plugin_dirs", "Plugins loaded on top of those found. Applied to each thread started from the Threads tab, when it starts."),
+    ("permissions.repos", "Kept by this interface only: nothing reads it yet, so it limits no agent."),
     ("identity.socket_secret_required", "Faces and agents must present the socket secret to talk to the daemon."),
     ("identity.live_login", "The account the machine's own claude is logged in as."),
     ("identity.operator", "Who you are, as the cauldron records it."),

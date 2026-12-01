@@ -21,8 +21,184 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 ### Not yet scheduled to a release
 
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.21, only an
+  the disable and trigger a fresh usage reading. Through 0.1.22, only an
   explicit enable clears it.
+
+## [0.1.22] — 2026-12-01
+
+The interface release (issue #29). Inside a cauldron, the terminal
+interface's Threads tab lists that cauldron's threads and starts new ones
+there; the settings pages move under Settings; the Cauldron tab shows the
+environment's real soups, read-only. The threads daemon gains one read,
+`threads/cauldron-list` (additive: every existing read, write and stored
+format is as in 0.1.21). An interface that falls behind a burst of
+changes is caught up from the threads it holds, without stalling the
+daemon, and one that stops reading is held back as in 0.1.21.
+
+### Added
+
+- **A cauldron lists its own threads.** The Threads tab of a cauldron lists
+  the threads whose working directory, as the threads daemon reports it, is
+  under that cauldron's directory, `data/<cauldron>/workspace`. A thread
+  started from the tab works there, so it belongs to the cauldron it was
+  started in; another cauldron's threads are not listed. Threads under no
+  cauldron's directory (every thread started before this release, and any
+  started elsewhere) are listed in an **Unassigned** band at the bottom of
+  every cauldron's list, closed until you open it; nothing is hidden. The
+  interface keeps no list of its own: which cauldron a thread belongs to is
+  read off the daemon's row each time. A thread cannot be moved between
+  cauldrons yet.
+- **A new thread from the Threads tab.** The thread list opens on a
+  `+ new thread` row, and `n` anywhere on the list does the same. A box asks
+  for the thread's name and, before you press Enter, shows two choices:
+  **where it runs** (Tab) and **which model** (↑↓). Where it runs is a
+  resource the threads daemon can use: the Claude accounts, while it lists
+  one, and local inference on this Mac, when models are registered for it in
+  the daemon's own `local.toml` (a daemon without local threads has none).
+  The models are that resource's: Sonnet, Opus and Fable for the Claude
+  accounts; for local inference, the registered models by their own names
+  (their weights files', such as `Qwen3.6-35B-A3B-Q8_0`). Local inference is
+  never listed as a model. With no Claude account and a model registered,
+  local inference is the default. Enter asks the daemon for the thread,
+  which opens when the daemon has made it, with the message box ready; a
+  refusal reopens the box with the daemon's words in it. Until the daemon's
+  account list has arrived, the box says so and leaves the choice to the
+  daemon. An empty cauldron's list says how to start one.
+- **Permissions have a global value and a per-cauldron override.** The
+  Permissions page shows the global values, which every cauldron reads, and
+  then this cauldron's, which inherit the global ones and win where set
+  (clearing one returns it to the global value). They are applied to each
+  thread started from the Threads tab, when it starts: the permission mode,
+  allowed and disallowed tools, extra dirs, plugin roots and plugin dirs
+  ride `threads/create` as the daemon's own thread settings, and so reach
+  the agent's command line (`--permission-mode plan`, `--allowedTools …`;
+  `bypass` is the daemon's default, `--dangerously-skip-permissions`). A
+  thread already running, or started elsewhere, keeps its own. `repos` has
+  no daemon setting: it is kept, labelled `not applied`, and the page says
+  so at its top. An open thread's first line names the permission mode the
+  daemon applies to it. List rows say `inherits` or `set here`.
+- **The Cauldron tab shows the environment's real soups, read-only.** Under
+  the tab's own clusters, the sidebar lists `Soups, read-only`: each
+  cauldron of the environment, opening into its soup's clusters. A
+  cauldron's page lists its soup's records, newest first, by their soup
+  ids; a cluster's page lists the records of the regions it claims; Enter
+  reads a record whole. A record a ripple wrote is marked `unreviewed` until
+  it is decided, a rejected one `rejected`, an approved one `approved`. The
+  reads are the owner's own library calls (as `cauldron soup nodes` and
+  `get`), off the screen's thread, one window of rows at a time; the
+  selection is a record, by id. Nothing on a soup's page writes, and the
+  bucket is not offered there. Idea prototyped by @abhidya in their fork.
+- `soup_door::reads::span`, with `span_index` and `span_window`: one window
+  of the `nodes` listing with the whole list's counts, the index built once
+  per soup state.
+
+- **Every thread of a cauldron is listed, however old.** The threads daemon
+  answers a new read, `threads/cauldron-list`: the root threads of one
+  cauldron (or of none, for Unassigned), newest activity first, a page of
+  at most 200 at a time with the count, kept live as threads are spoken in,
+  renamed, created or moved. The Threads tab asks only for the pages on
+  screen as you scroll, and draws the count from the daemon, so a cauldron
+  of 100,000 threads opens as fast as one of ten. Managed children are not
+  listed. Against a daemon of 0.1.21 or earlier, which has no such read, the list shows
+  the newest threads it can and says "older threads cannot be shown by
+  this daemon".
+- **Never "no threads yet" before the daemon has answered.** Until the
+  count arrives the list says it is reading this cauldron's threads; the
+  "no threads in <cauldron> yet" hint appears only when the daemon says
+  there are none.
+- **Interrupt a thread from inside it.** ^C in a thread whose turn is
+  running interrupts that turn and stays; a second ^C quits. A turn waiting
+  to retry, a parked turn or a queued message is work in flight too: ^C
+  stops it, the options offer it, and the thread's header says which. A
+  queued message is taken back; if it was already sent, the notice says so.
+  Children that are running, waiting to retry, parked or queued are their
+  parent's work too: the label says what they are doing, and ^C in the
+  parent stops them (the daemon cancels the whole subtree). A child stopped
+  that way while it was waiting to retry is shown as cancelled, with its
+  message waiting for its next turn, and is no longer counted as work.
+  After a ^C that says "^C again quits", the next ^C quits, however long
+  after, until another key is pressed. With a turn
+  running anywhere, the first ^C says which and that it keeps running. ^O
+  opens the thread's options: where it runs, its model and state; interrupt
+  the turn, rename, back to the list.
+
+### Changed
+
+- **One tab bar, and Settings holds the settings pages.** The bar is the
+  cauldron dropdown and Cauldron · Threads · Status · Settings · Summary. Permissions
+  is no longer a tab on it. While a settings page is shown, a Settings bar
+  under it holds This cauldron · Permissions · TUI · Devices · Providers ·
+  Accounts; on every other tab there is no second bar. F1 to F9 and
+  Shift-Tab follow the new order (F4 is Settings, F5 Permissions), and
+  Option-Shift-Tab moves between the main bar and the Settings bar. The
+  Summary tab stays the main bar's last tab, on F10; every tab of the main
+  bar is whole from 50 columns.
+- **A thread says where it runs and its model.** An open thread's first
+  line names its model, and `local inference` when it runs on this Mac; a
+  local-inference thread's replies are headed by its model's name instead of
+  `claude`. The daemon's internal spelling of a local-inference model
+  (`local:<key>`) is not shown anywhere, in the transcript's notes either.
+- `tui --cauldron --dump --keys` also takes `text:<chars>`, `wait:<ms>`,
+  `answer:<ms>`, `frame` and, as before, `snap` and `paste:TEXT`, so a script can drive a thread from the
+  new-thread row to its reply.
+
+- **Settings › Local inference shows the threads daemon's models.** The
+  page lists the models registered with the threads daemon for local
+  inference (its `local.toml`), each by its own name, in place of a list the
+  interface kept; with none, it says so and how to register one. A role's
+  model picker never offers a `local` entry.
+- **The daemon's words about local inference read in its own terms.** A
+  note or refusal from the threads daemon that names its internal
+  `local:<key>` spelling or says "local model" is shown as local inference
+  running the model, by the model's name.
+- **How an interface that has stopped reading is caught up.** As in
+  0.1.21, once an interface has 64 updates waiting unread, or one has
+  waited 5 seconds with nothing read, the daemon builds no further thread
+  rows for it; it remembers which threads it owes, and when the interface
+  reads again it sends each of them once, at its latest state, a batch at
+  a time, through the same catch-up as a burst (above). Nothing is
+  dropped. However long it stays stopped, the daemon holds at most 64
+  whole thread rows for it, besides a bounded number of short per-message
+  updates.
+
+### Fixed
+
+- **A burst of changes no longer stalls the threads daemon.** When an
+  interface reading slowly (a tall terminal drawing hundreds of threads)
+  fell behind a burst, the daemon re-sent it every thread it held, again on
+  every frame it read, and queued those resends without limit. It then
+  answered nothing for minutes and grew to tens of GB, and names stayed
+  stale. Now an interface that falls behind is sent again only the rows it
+  missed, each in its latest state, a batch at a time; a change dropped
+  while the daemon catches up is always repaired; and catching up no
+  longer blocks it. What a slow interface can cost the daemon is bounded
+  by the threads it holds. In earlier releases, a burst of a few hundred
+  changes a second with a few tall interfaces open could set this off.
+  An interface that falls behind is sent only rows of threads it holds,
+  never another interface's. After a long burst with many interfaces
+  behind, a newly opened view gets its first rows within seconds: what
+  other interfaces are owed waits behind it, and no longer makes the
+  daemon drop new changes.
+- **A thread renamed twice at the same instant has one name.** The
+  list of thread names (`threads/summary`) and each thread's own row now
+  both take its newest name by the order the thread recorded them in.
+  Before, the two could disagree for good after two renames committed
+  within milliseconds.
+- **The list never freezes**: at 15,000 and 50,000 threads a frame takes
+  under 16 ms and a key under 50 ms. The store's projection is no longer
+  quadratic in the number of indexed threads, a key that only moves never
+  re-projects it, and only the rows on screen are drawn.
+- **Local inference is never an account.** Settings › Accounts and Status
+  no longer list the daemon's local lane as a Claude Code account, count
+  it, or offer to log it in.
+- "N unread elsewhere" no longer counts the open thread.
+
+- **Nothing a soup, the threads daemon or a file holds reaches the terminal
+  raw.** Every frame of the Cauldron face is scrubbed of C0 and C1 control
+  characters, escape sequences, byte order marks and bidirectional
+  overrides before it is written; text copied to the clipboard is too.
+- **A new thread's name holds no control character.** A name pasted or
+  typed into the new-thread box loses them before it is sent.
 
 ## [0.1.21] — 2026-11-28
 
@@ -3144,7 +3320,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.21...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.22...HEAD
+[0.1.22]: https://github.com/broomstick-ai/cauldron/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/broomstick-ai/cauldron/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/broomstick-ai/cauldron/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/broomstick-ai/cauldron/compare/v0.1.18...v0.1.19

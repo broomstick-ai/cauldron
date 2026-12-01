@@ -904,6 +904,9 @@ pub struct SubscribeItem {
     /// **THE KEY TO START FROM**, inclusive, in key order; `None` is the
     /// first key. The consumer's own token: the last page's `next`, verbatim.
     pub from: Option<String>,
+    /// **A LAG REPAIR, NOT A CONSUMER'S SUBSCRIBE** (DF6i N1): it runs only
+    /// if it is still owed when the task reaches it. See the `Subscribe` arm.
+    pub repair: bool,
 }
 
 #[derive(Debug)]
@@ -921,7 +924,7 @@ pub enum Item<I> {
 /// mid-queue; ruling 4 deleted that, so `push_control` is now a plain
 /// `push_back` — see [`SubscribeItem::at`].)
 pub struct Fifo<I> {
-    q: StdMutex<VecDeque<Item<I>>>,
+    q: StdMutex<Lanes<I>>,
     notify: Notify,
     cap: usize,
     /// Inputs dropped for capacity since the task last swapped it to zero.
@@ -948,6 +951,67 @@ fn overflow_unknown<I>(_: &Stamped<I>) -> Overflow {
     Overflow::Unknown
 }
 
+/// **ONE REPAIR PER THIS MANY ITEMS OF THE MAIN LANE** (DF5i F4), so the
+/// low lane is never starved by a sustained stream, and never more than this
+/// share of the task's work while anything else waits.
+pub const LOW_LANE_EVERY: usize = 8;
+
+/// **THE FIFO'S TWO LANES** (DF5i F4). `main`: inputs and every control item
+/// a consumer causes (subscribe, unsubscribe, a dropped connection), in
+/// strict arrival order as before. `low`: the chassis's lag repairs
+/// ([`Hub::resubscribe_lagged`]). A repair is an export of the row as it is
+/// NOW, so handling it later than items queued after it only makes it
+/// newer; handling a subscribe ahead of inputs queued BEFORE it would not be
+/// (its export would precede rows stamped earlier), so the main lane keeps
+/// its order and only repairs step aside.
+///
+/// **WHY** (DF5i F4): after long bursts with many slow interfaces, thousands
+/// of repairs, each a hydrate, waited in the one queue ahead of a new
+/// subscriber's subscribe (0 rows in 300 s), and since they counted against
+/// the inputs' capacity, every trickling input was dropped and the next
+/// re-init owed, which made more repairs. Now `inputs` alone is held to the
+/// capacity, and a subscribe waits behind at most the main lane's items plus
+/// one repair per [`LOW_LANE_EVERY`] of them.
+struct Lanes<I> {
+    main: VecDeque<Item<I>>,
+    low: VecDeque<Item<I>>,
+    /// Inputs queued in `main`: the count the capacity holds.
+    inputs: usize,
+    /// Main-lane items handed out since the last low-lane one.
+    since_low: usize,
+}
+
+impl<I> Lanes<I> {
+    fn new() -> Self {
+        Self { main: VecDeque::new(), low: VecDeque::new(), inputs: 0, since_low: 0 }
+    }
+    fn len(&self) -> usize {
+        self.main.len() + self.low.len()
+    }
+    fn pop(&mut self) -> Option<Item<I>> {
+        let low = !self.low.is_empty() && (self.main.is_empty() || self.since_low >= LOW_LANE_EVERY);
+        if low {
+            self.since_low = 0;
+            return self.low.pop_front();
+        }
+        let it = self.main.pop_front();
+        if it.is_some() {
+            self.since_low += 1;
+        }
+        if matches!(it, Some(Item::Input(_))) {
+            self.inputs -= 1;
+        }
+        it
+    }
+    fn pop_main(&mut self) -> Option<Item<I>> {
+        let it = self.main.pop_front();
+        if matches!(it, Some(Item::Input(_))) {
+            self.inputs -= 1;
+        }
+        it
+    }
+}
+
 impl<I> Fifo<I> {
     pub fn new(cap: usize) -> Self {
         Self::with_overflow(cap, overflow_unknown::<I>)
@@ -957,7 +1021,7 @@ impl<I> Fifo<I> {
     /// [`Hub::register`] builds, with `S::overflow`.
     pub fn with_overflow(cap: usize, overflow: fn(&Stamped<I>) -> Overflow) -> Self {
         Self {
-            q: StdMutex::new(VecDeque::new()),
+            q: StdMutex::new(Lanes::new()),
             notify: Notify::new(),
             cap,
             lost: AtomicU64::new(0),
@@ -988,8 +1052,14 @@ impl<I> Fifo<I> {
             return;
         }
         let mut q = self.q.lock().unwrap();
-        let item = if q.len() >= self.cap {
-            match self.overflowed(&mut q, item) {
+        // The INPUTS are held to the capacity, not the control items queued
+        // with them (DF5i F4): those are never dropped, and counting them
+        // made inputs overflow while repairs waited.
+        let item = if q.inputs >= self.cap {
+            let kept = self.overflowed(&mut q.main, item);
+            // Overflow may replace a twin or evict irrelevant inputs: recount.
+            q.inputs = q.main.iter().filter(|it| matches!(it, Item::Input(_))).count();
+            match kept {
                 Some(kept) => kept,
                 None => {
                     drop(q);
@@ -1002,7 +1072,8 @@ impl<I> Fifo<I> {
         } else {
             item
         };
-        q.push_back(Item::Input(item));
+        q.main.push_back(Item::Input(item));
+        q.inputs += 1;
         self.high_water.fetch_max(q.len(), Ordering::Relaxed);
         drop(q);
         self.notify.notify_one();
@@ -1108,7 +1179,19 @@ impl<I> Fifo<I> {
     /// the floor is a consumer that waits forever.
     pub fn push_control(&self, item: Item<I>) {
         let mut q = self.q.lock().unwrap();
-        q.push_back(item);
+        if matches!(item, Item::Input(_)) {
+            q.inputs += 1;
+        }
+        q.main.push_back(item);
+        self.high_water.fetch_max(q.len(), Ordering::Relaxed);
+        drop(q);
+        self.notify.notify_one();
+    }
+
+    /// A lag repair: the low lane (DF5i F4, see [`Lanes`]). Never dropped.
+    pub fn push_low(&self, item: Item<I>) {
+        let mut q = self.q.lock().unwrap();
+        q.low.push_back(item);
         self.high_water.fetch_max(q.len(), Ordering::Relaxed);
         drop(q);
         self.notify.notify_one();
@@ -1119,7 +1202,7 @@ impl<I> Fifo<I> {
             // Register interest BEFORE the check: `Notify` stores a permit, so
             // a push between the check and the await is not lost.
             let n = self.notify.notified();
-            if let Some(i) = self.q.lock().unwrap().pop_front() {
+            if let Some(i) = self.q.lock().unwrap().pop() {
                 return i;
             }
             n.await;
@@ -1127,7 +1210,17 @@ impl<I> Fifo<I> {
     }
 
     pub fn try_pop(&self) -> Option<Item<I>> {
-        self.q.lock().unwrap().pop_front()
+        self.q.lock().unwrap().pop()
+    }
+
+    /// The next item of the main lane only, leaving repairs where they are.
+    pub fn try_pop_main(&self) -> Option<Item<I>> {
+        self.q.lock().unwrap().pop_main()
+    }
+
+    /// Items in the main lane.
+    pub fn main_len(&self) -> usize {
+        self.q.lock().unwrap().main.len()
     }
 
     pub fn len(&self) -> usize {
@@ -1147,7 +1240,7 @@ impl<I> Fifo<I> {
     }
 
     pub fn clear(&self) {
-        self.q.lock().unwrap().clear();
+        *self.q.lock().unwrap() = Lanes::new();
     }
 }
 
@@ -1325,80 +1418,242 @@ pub const DEFAULT_FIFO_CAPACITY: usize = 1024;
 /// charged to, not how much buffer there is. See [`Hub::connect`].
 pub const CONN_FRAME_CAPACITY: usize = 1024;
 
-/// **HOW MANY ROW-BEARING FRAMES ONE CONNECTION MAY HAVE UNREAD, IN ALL.**
-///
-/// A row frame and an export carry a key's whole row, and on a retaining shape
-/// that is the whole retained window (`threads/log`: up to 4,000 items). A
-/// connection that has stopped reading — a suspended face, a sleeping laptop —
-/// used to be sent one for every flush until its channel's
-/// [`CONN_FRAME_CAPACITY`] was full: measured, about 35 MB a flood, for as long
-/// as it stayed connected. Now a key's rows stop being built for a connection
-/// once it has stalled on that key ([`CONN_ROW_STALL_MS`]) or has this many
-/// unread in all; the shape
-/// task remembers the key as owed ([`ShapeTask::owed_rows`]) and sends it ONCE,
-/// at its latest state, when the connection has room again. A row is a
-/// whole-row upsert ([`crate::wire::Derived::Row`]), so the rows it skipped say
-/// nothing the latest one does not. Coalesced to the latest per row, never
-/// dropped, bounded. Events and membership frames still go down the channel as
-/// before.
+/// **A CONNECTION THAT HAS STOPPED READING PINS NO MORE THAN THIS MANY
+/// UNREAD FRAMES OF ROWS** (the stalled reader). A row frame carries the key's
+/// whole row (on `threads/log`, the retained window), and every flush built
+/// one more for a face that had stopped reading (^Z, a sleeping laptop) until
+/// its [`CONN_FRAME_CAPACITY`]-frame channel was full: gigabytes for one face
+/// on one busy thread. Past this many unread frames, or once something has
+/// waited [`CONN_ROW_STALL_MS`] unread with nothing read, no further row frame
+/// is built for that connection; each row is OWED instead ([`Dirty::owed`])
+/// and sent once, at its latest state, when it reads again ([`Repair`]).
 pub const CONN_ROW_FRAMES_UNREAD: usize = 64;
 
-/// **WHEN A KEY'S ROWS START TO COALESCE FOR ONE CONNECTION**: once its oldest
-/// unread row frame for that key has waited this long. A connection that is
-/// reading — the delivery loop takes a frame
-/// within milliseconds unless its socket is blocked — sees every row frame, as
-/// before; one that has stopped is owed the key's latest row instead.
+/// **HOW LONG A CONNECTION MAY LEAVE A FRAME UNREAD BEFORE ITS ROWS ARE OWED
+/// RATHER THAN SENT** (the stalled reader). See [`CONN_ROW_FRAMES_UNREAD`].
 pub const CONN_ROW_STALL_MS: u64 = 5_000;
-// (How the rest is owed, per row, is `ShapeTask::owed_rows`.)
 
-/// How often a shape task looks again at a connection it owes rows to
-/// ([`CONN_ROW_FRAMES_UNREAD`]): only while something is owed.
-pub const OWED_ROWS_POLL_MS: u64 = 100;
-
-/// Does this frame carry a row (an export, or a live `row`)?
-fn carries_row(f: &ShapeFrame) -> bool {
-    f.wire.row.is_some() || matches!(f.wire.event, Some(crate::wire::Derived::Row { .. }))
+/// Milliseconds on a monotonic clock shared by the hub's connections.
+fn clock_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// One connection's row-bearing frames sent and not yet taken: in all, and per
-/// `(shape, key)` with when the oldest of them was sent. See
-/// [`CONN_ROW_STALL_MS`] for when a key's next row is owed instead of sent.
-#[derive(Default)]
-struct RowsUnread {
-    total: usize,
-    by_key: HashMap<(String, Option<String>), (usize, std::time::Instant)>,
+/// **THE MOST ROWS ONE CONNECTION'S DIRTY SET NAMES** (DF4i). A frame that does
+/// not fit a connection's channel marks its `(shape, key)` dirty for that
+/// connection instead of being lost; past this many, the set becomes "every row
+/// the connection holds" (one flag) rather than growing. Each entry is a shape
+/// name and a key: at the 64-byte keys of `threads` and the ~250-byte keys of
+/// `threads/cauldron-list`, a full set is at most ~1.5 MiB.
+pub const MAX_DIRTY_PER_CONN: usize = 4096;
+
+/// **THE MOST REPAIRS ONE CONNECTION HAS QUEUED AT A TIME** (DF4i): a lagging
+/// connection's dirty rows are re-exported in batches of this size, each only
+/// once the channel has drained below [`REPAIR_LOW_WATER`].
+pub const REPAIR_BATCH: usize = 128;
+
+/// **ONE OWED REHYDRATION PER THIS MANY FIFO ITEMS** (DF4i), so held keys a
+/// re-init left out converge under a sustained stream of inputs.
+pub const REHYDRATE_EVERY: usize = 8;
+/// **OWED REHYDRATIONS WORKED OFF AT ONCE WHEN THE FIFO IS EMPTY** (DF4i).
+pub const REHYDRATE_BATCH: usize = 32;
+
+/// **A REPAIR BATCH GOES OUT ONLY WHILE THE CHANNEL HOLDS FEWER FRAMES THAN
+/// THIS** (DF4i), so a repair never refills the buffer it is repairing.
+pub const REPAIR_LOW_WATER: usize = CONN_FRAME_CAPACITY / 4;
+
+/// **THE ROWS A CONNECTION WAS NOT SENT** (DF4i): what a full channel used to
+/// drop, kept as the rows to re-export (their latest state, coalesced), never
+/// the frames themselves. Bounded by [`MAX_DIRTY_PER_CONN`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Dirty {
+    /// `(shape, key)`; a `None` key is a shape-level frame (members, shared).
+    pub rows: HashSet<(String, Option<String>)>,
+    /// `(shape, key)` of dropped frames OWED to this connection: addressed to
+    /// it (its own exports), or a row of a key it subscribed to, as the shape
+    /// task knows it. Only these may name a row the delivery gate does not
+    /// list yet: the gate learns a key when the connection READS its export,
+    /// and rows dropped while that export is still queued are owed (DF5i F1).
+    pub owed: HashSet<(String, Option<String>)>,
+    /// More than [`MAX_DIRTY_PER_CONN`] rows were dropped: repair every row
+    /// the connection holds.
+    pub all: bool,
 }
 
-impl RowsUnread {
-    fn add(&mut self, f: &ShapeFrame) {
-        self.total += 1;
-        let e = self
-            .by_key
-            .entry((f.shape.clone(), f.key.clone()))
-            .or_insert((0, std::time::Instant::now()));
-        e.0 += 1;
+impl Dirty {
+    fn mark(&mut self, shape: &str, key: Option<&str>, owed: bool) {
+        let row = (shape.to_string(), key.map(str::to_string));
+        // An owed row is kept even past the cap: `all` repairs what the gate
+        // lists, and an owed row may not be listed yet. Bounded by the keys
+        // the connection subscribed to.
+        if owed {
+            self.owed.insert(row);
+            return;
+        }
+        if self.all {
+            return;
+        }
+        if self.rows.len() >= MAX_DIRTY_PER_CONN {
+            self.rows.clear();
+            self.all = true;
+            return;
+        }
+        self.rows.insert(row);
     }
-    fn take(&mut self, f: &ShapeFrame) {
-        self.total = self.total.saturating_sub(1);
-        let k = (f.shape.clone(), f.key.clone());
-        if let Some(e) = self.by_key.get_mut(&k) {
-            e.0 = e.0.saturating_sub(1);
-            if e.0 == 0 {
-                self.by_key.remove(&k);
-            } else {
-                // The next unread one is younger than the one just taken.
-                e.1 = std::time::Instant::now();
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.rows.is_empty() && self.owed.is_empty()
+    }
+}
+
+/// **AN EXPORT FOR A KEY THE CONNECTION LET GO OF, ANSWERING NOTHING IT ASKED
+/// SINCE** (DF6i N1). `left` holds, per `(shape, key)` (`None`: the whole
+/// shape), the subscribe watermark taken when the connection unsubscribed. A
+/// directed export that names no subscribe id at or above it was queued before
+/// the leave (a repair, an earlier subscribe still in flight, a re-init's
+/// re-export): delivering it would re-open the gate for a key the connection
+/// let go, and every later row of it would follow (DF6i: 2,883 / 6,112 rows).
+pub fn left_behind(
+    left: &HashMap<(String, Option<String>), SubscribeId>,
+    shape: &str,
+    key: Option<&str>,
+    subscribes: &[SubscribeId],
+) -> bool {
+    let at = left
+        .get(&(shape.to_string(), key.map(str::to_string)))
+        .or_else(|| left.get(&(shape.to_string(), None)));
+    match at {
+        None => false,
+        Some(w) => !subscribes.iter().any(|id| id >= w),
+    }
+}
+
+/// **NOTHING IS REPAIRED FOR A KEY THE CONNECTION HAS LET GO OF** (N1, with
+/// the stalled-reader hold-back): the shape task can mark a row owed (or
+/// dropped) after the connection's unsubscribe was dispatched, while it is
+/// still working through earlier inputs. A repair minted from that mark
+/// would carry a subscribe id newer than the leave and pass
+/// [`left_behind`]. So the delivery loop drops, from what it takes, every
+/// row of a key (or a whole shape) in `left`: a fresh subscribe of it
+/// removes it from `left` when its own export arrives.
+pub fn forget_left(d: &mut Dirty, left: &HashMap<(String, Option<String>), SubscribeId>) {
+    if left.is_empty() {
+        return;
+    }
+    let gone = |r: &(String, Option<String>)| left.contains_key(r) || left.contains_key(&(r.0.clone(), None));
+    d.rows.retain(|r| !gone(r));
+    d.owed.retain(|r| !gone(r));
+}
+
+/// **ONE CONNECTION'S REPAIR, COALESCED AND PACED** (DF4i: the re-init storm).
+///
+/// **THE DEFECT THIS FIXES.** On every frame it read after an overflow, the
+/// delivery loop re-subscribed EVERY key the connection held, and a
+/// re-subscribe is a control item in the shape's FIFO, which is never dropped.
+/// A slow consumer holding 650 `threads` rows, reading a frame at a time while
+/// its channel stayed full, queued 650 subscribes per frame: hundreds of
+/// thousands a second. The shape task drowned in them, its inputs overflowed,
+/// re-inits followed, and the daemon grew to tens of GB for minutes (measured:
+/// 802,625 queued items under a 10,000-rename burst; 84 GB on DF4i's).
+///
+/// Now a connection repairs only the rows it was not sent, each to its latest
+/// state (the export reads the root as it is now: changes coalesce per row),
+/// in batches of [`REPAIR_BATCH`], each only once its channel holds fewer than
+/// [`REPAIR_LOW_WATER`] frames; and [`Hub::repair`] never queues a
+/// `(connection, key)` that is already queued. What a connection costs the
+/// shape's FIFO is therefore at most the keys it holds, whatever the burst.
+#[derive(Debug, Default)]
+pub struct Repair {
+    pending: VecDeque<(String, Option<String>)>,
+    queued: HashSet<(String, Option<String>)>,
+}
+
+impl Repair {
+    /// Add what the channel did not carry. `all` means every row held: the
+    /// keyed subscriptions and the shapes held for membership.
+    pub fn note(&mut self, d: Dirty, held: &HashSet<(String, String)>, members: &HashSet<String>) {
+        let mut add = |r: (String, Option<String>)| {
+            if self.queued.insert(r.clone()) {
+                self.pending.push_back(r);
+            }
+        };
+        if d.all {
+            for (s, k) in held {
+                add((s.clone(), Some(k.clone())));
+            }
+            for s in members {
+                add((s.clone(), None));
+            }
+        }
+        // **WHAT IT WAS OWED, AS IS** (DF5i F1): its own exports and rows of
+        // keys it subscribed to, whether or not the gate lists them yet.
+        for r in d.owed {
+            add(r);
+        }
+        // **AN UNDIRECTED FRAME IS REPAIRED ONLY AS THE GATE WOULD HAVE SENT
+        // IT** (DF5i F1). A live row goes to every connection holding ANY key
+        // of its shape and the gate filters per key; so a dropped row of a key
+        // this connection does not hold was never owed to it, and re-exporting
+        // it (an export is directed, and opens the gate) handed a lagging
+        // connection rows other connections held: 113 of them in DF5i.
+        for (shape, key) in d.rows {
+            match key {
+                Some(k) => {
+                    if held.contains(&(shape.clone(), k.clone())) {
+                        add((shape, Some(k)));
+                    } else if members.contains(&shape) {
+                        // An `added`/`gone` owed to a membership subscriber:
+                        // its roster, never the row.
+                        add((shape, None));
+                    }
+                }
+                None => {
+                    if members.contains(&shape) {
+                        add((shape, None));
+                    } else {
+                        // A shape-level frame (shared cells, a death export)
+                        // for a connection that holds keys of it.
+                        for (s2, k) in held.iter().filter(|(s2, _)| *s2 == shape) {
+                            add((s2.clone(), Some(k.clone())));
+                        }
+                    }
+                }
             }
         }
     }
-    fn room_for(&self, shape: &str, key: Option<&str>) -> bool {
-        if self.total >= CONN_ROW_FRAMES_UNREAD {
-            return false;
+
+    /// **THE CONNECTION LET GO OF, OR ASKED AGAIN FOR, THIS KEY** (DF6i N1):
+    /// its pending repairs for it are no longer owed. `None` is the whole
+    /// shape (a keyless unsubscribe or subscribe).
+    pub fn forget(&mut self, shape: &str, key: Option<&str>) {
+        let gone = |r: &(String, Option<String>)| r.0 == shape && (key.is_none() || r.1.as_deref() == key);
+        self.pending.retain(|r| !gone(r));
+        self.queued.retain(|r| !gone(r));
+    }
+
+    /// Rows still to be repaired.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// One batch, if the channel has room: at most [`REPAIR_BATCH`] repairs
+    /// queued with the hub. Answers how many were queued.
+    pub fn step<I: Kind + Clone + Send + Sync + 'static>(&mut self, hub: &Hub<I>, conn: ConnId, channel_len: usize) -> usize {
+        // A repair is a frame of rows: none for a connection that has stopped
+        // reading, and never past [`CONN_ROW_FRAMES_UNREAD`] unread.
+        let room = CONN_ROW_FRAMES_UNREAD.min(REPAIR_LOW_WATER).saturating_sub(channel_len);
+        if self.pending.is_empty() || room == 0 || !hub.row_room(conn) {
+            return 0;
         }
-        match self.by_key.get(&(shape.to_string(), key.map(str::to_string))) {
-            None => true,
-            Some((_, since)) => since.elapsed() < std::time::Duration::from_millis(CONN_ROW_STALL_MS),
+        let mut n = 0;
+        while n < REPAIR_BATCH.min(room) {
+            let Some(r) = self.pending.pop_front() else { break };
+            self.queued.remove(&r);
+            let detail = if r.1.is_some() { Detail::Rows } else { Detail::Keys };
+            if hub.repair(&r.0, r.1.as_deref(), conn, detail) {
+                n += 1;
+            }
         }
+        n
     }
 }
 
@@ -1470,8 +1725,11 @@ pub struct ConnFrames {
     conn: ConnId,
     rx: mpsc::Receiver<Arc<ShapeFrame>>,
     lost: Arc<AtomicU64>,
-    /// Row-bearing frames sent and not yet taken ([`CONN_ROW_FRAMES_UNREAD`]).
-    rows_unread: Arc<StdMutex<RowsUnread>>,
+    dirty: Arc<StdMutex<Dirty>>,
+    /// When this connection last read, or when its channel last went from
+    /// empty to not empty ([`clock_ms`]): what [`Hub::row_room`] times a stall
+    /// from.
+    since: Arc<AtomicU64>,
 }
 
 impl ConnFrames {
@@ -1483,22 +1741,38 @@ impl ConnFrames {
     /// `None` once the hub has dropped this connection's sink.
     pub async fn recv(&mut self) -> Option<Arc<ShapeFrame>> {
         let f = self.rx.recv().await;
-        self.taken(f.as_deref());
-        f
-    }
-
-    fn taken(&self, f: Option<&ShapeFrame>) {
-        if let Some(f) = f.filter(|f| carries_row(f)) {
-            self.rows_unread.lock().unwrap().take(f);
+        if f.is_some() {
+            self.since.store(clock_ms(), Ordering::Relaxed);
         }
+        f
     }
 
     /// The next frame if one is already buffered. For draining what has arrived
     /// so far without waiting — a delivery loop wants [`Self::recv`].
     pub fn try_recv(&mut self) -> Result<Arc<ShapeFrame>, mpsc::error::TryRecvError> {
         let f = self.rx.try_recv();
-        self.taken(f.as_ref().ok().map(|a| &**a));
+        if f.is_ok() {
+            self.since.store(clock_ms(), Ordering::Relaxed);
+        }
         f
+    }
+
+    /// Rows are waiting to be repaired: owed while this connection was
+    /// stalled, or dropped for room. Its delivery loop polls this so an owed
+    /// row is sent even when nothing else is left to read.
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty.lock().unwrap().is_empty()
+    }
+
+    /// **THE ROWS THIS CONNECTION WAS NOT SENT, AND RESET** (DF4i): what to
+    /// hand [`Repair::note`].
+    pub fn take_dirty(&self) -> Dirty {
+        std::mem::take(&mut *self.dirty.lock().unwrap())
+    }
+
+    /// Frames waiting in this connection's channel now.
+    pub fn queued(&self) -> usize {
+        self.rx.len()
     }
 
     /// **HOW MANY FRAMES WERE DROPPED FOR CAPACITY, AND RESET.**
@@ -1518,7 +1792,10 @@ impl ConnFrames {
 struct ConnSink {
     tx: mpsc::Sender<Arc<ShapeFrame>>,
     lost: Arc<AtomicU64>,
-    rows_unread: Arc<StdMutex<RowsUnread>>,
+    /// What did not fit, as rows to repair (DF4i).
+    dirty: Arc<StdMutex<Dirty>>,
+    /// See [`ConnFrames::since`].
+    since: Arc<AtomicU64>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1582,6 +1859,10 @@ struct ShapeSlot<I> {
     /// slot under the lock before enqueuing, the task gives it back on a keyed
     /// unsubscribe and clears the connection's whole entry when it drops.
     open_keys: Arc<StdMutex<HashMap<ConnId, BTreeSet<String>>>>,
+    /// **REPAIRS QUEUED, NOT YET HANDLED** (DF4i): `(conn, key)`. The hub
+    /// inserts in [`Hub::repair`]; the task removes when it handles the
+    /// subscribe, and a connection's entries when it drops.
+    repairs: Arc<StdMutex<HashSet<(ConnId, Option<String>)>>>,
 }
 
 /// **The one emit point.** Every producer emit goes through here, so the stamp
@@ -1688,16 +1969,18 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
     pub fn connect(&self, conn: ConnId) -> ConnFrames {
         let (tx, rx) = mpsc::channel(CONN_FRAME_CAPACITY);
         let lost = Arc::new(AtomicU64::new(0));
-        let rows_unread = Arc::new(StdMutex::new(RowsUnread::default()));
+        let dirty = Arc::new(StdMutex::new(Dirty::default()));
+        let since = Arc::new(AtomicU64::new(clock_ms()));
         self.conns.write().unwrap().insert(
             conn,
             ConnSink {
                 tx,
                 lost: lost.clone(),
-                rows_unread: rows_unread.clone(),
+                dirty: dirty.clone(),
+                since: since.clone(),
             },
         );
-        ConnFrames { conn, rx, lost, rows_unread }
+        ConnFrames { conn, rx, lost, dirty, since }
     }
 
     /// **ONE FRAME TO ONE CONNECTION.** A directed export costs one slot in one
@@ -1709,49 +1992,50 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
     /// shared by every subscriber of the shape. A full channel therefore drops the
     /// frame and counts it, and [`ConnFrames::take_lost`] is how the connection
     /// finds out and repairs itself.
-    fn deliver(&self, conn: ConnId, frame: &Arc<ShapeFrame>) {
+    /// `owed`: the connection subscribed to this frame's key (the shape task
+    /// knows; the delivery gate may not yet). A frame addressed to `conn` is
+    /// owed regardless. Only an owed row is repaired as itself (DF5i F1).
+    fn deliver(&self, conn: ConnId, frame: &Arc<ShapeFrame>, owed: bool) {
         let conns = self.conns.read().unwrap();
         let Some(sink) = conns.get(&conn) else {
             // No channel: this connection never subscribed, or has already gone.
             // Both are ordinary.
             return;
         };
+        let was_empty = sink.tx.capacity() == sink.tx.max_capacity();
         if sink.tx.try_send(Arc::clone(frame)).is_err() {
             sink.lost.fetch_add(1, Ordering::Relaxed);
-        } else if carries_row(frame) {
-            sink.rows_unread.lock().unwrap().add(frame);
+            sink.dirty.lock().unwrap().mark(&frame.shape, frame.key.as_deref(), owed || frame.to == Some(conn));
+        } else if was_empty {
+            sink.since.store(clock_ms(), Ordering::Relaxed);
         }
     }
 
-    /// **MAY A ROW-BEARING FRAME FOR `(shape, key)` BE BUILT FOR `conn` NOW?**
-    /// `false` when its channel is full, when it has stalled on this key
-    /// ([`CONN_ROW_STALL_MS`]) or has [`CONN_ROW_FRAMES_UNREAD`] unread in all,
-    /// or when it is gone.
-    /// The shape task asks before it builds an export or a row frame, so it
-    /// builds nothing that could only be dropped or that would only pile up.
-    ///
-    /// `asked`: the frame answers this connection's own subscribe. An answer is
-    /// never withheld for the unread bound (a keyless subscribe answers one row
-    /// frame per key, all at once); only a full channel stops it.
-    fn has_room(&self, conn: ConnId, shape: &str, key: Option<&str>, asked: bool) -> bool {
-        self.conns.read().unwrap().get(&conn).is_some_and(|sink| {
-            sink.tx.capacity() > 0 && (asked || sink.rows_unread.lock().unwrap().room_for(shape, key))
-        })
+    /// **WHETHER `conn` HAS ROOM FOR ANOTHER FRAME OF ROWS** (the stalled
+    /// reader): fewer than [`CONN_ROW_FRAMES_UNREAD`] frames unread, and none
+    /// left unread for [`CONN_ROW_STALL_MS`] with nothing read. A connection
+    /// with no channel has room (a frame to it is a no-op).
+    pub fn row_room(&self, conn: ConnId) -> bool {
+        let conns = self.conns.read().unwrap();
+        let Some(sink) = conns.get(&conn) else { return true };
+        let unread = sink.tx.max_capacity() - sink.tx.capacity();
+        if unread == 0 {
+            return true;
+        }
+        if unread >= CONN_ROW_FRAMES_UNREAD {
+            return false;
+        }
+        clock_ms().saturating_sub(sink.since.load(Ordering::Relaxed)) < CONN_ROW_STALL_MS
     }
 
-    /// Does `conn` still have a channel?
-    fn is_connected(&self, conn: ConnId) -> bool {
-        self.conns.read().unwrap().contains_key(&conn)
-    }
-
-    /// **`conn` IS OWED FRAMES IT COULD NOT TAKE.** The same counter a dropped
-    /// frame bumps ([`ConnFrames::take_lost`]): the connection's delivery loop
-    /// reads it after the next frame it does take and re-subscribes every key
-    /// it holds, so a frame that was not built is repaired exactly like one
-    /// that was built and dropped.
-    fn owe_resync(&self, conn: ConnId) {
-        if let Some(sink) = self.conns.read().unwrap().get(&conn) {
-            sink.lost.fetch_add(1, Ordering::Relaxed);
+    /// **A ROW `conn` IS OWED, NOT SENT** (the stalled reader): recorded as a
+    /// dropped one is, so its delivery loop repairs it once, at its latest
+    /// state, when the connection reads again. Not counted as lost: nothing
+    /// was dropped.
+    fn owe(&self, conn: ConnId, shape: &str, key: Option<&str>, owed: bool) {
+        let conns = self.conns.read().unwrap();
+        if let Some(sink) = conns.get(&conn) {
+            sink.dirty.lock().unwrap().mark(shape, key, owed);
         }
     }
 
@@ -1768,6 +2052,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
         for (_, sink) in conns.iter() {
             if sink.tx.try_send(Arc::clone(frame)).is_err() {
                 sink.lost.fetch_add(1, Ordering::Relaxed);
+                sink.dirty.lock().unwrap().mark(&frame.shape, frame.key.as_deref(), false);
             }
         }
     }
@@ -1901,6 +2186,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             version,
             page,
             from,
+            false,
         )?;
         // **THE LEDGER RECORDS THE SUPERSEDED LINK** — rule 2.6's second state
         // says so in as many words. It rides the connect/resubscribe record rather
@@ -1967,6 +2253,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             None,
             page,
             from,
+            false,
         )
         .map(|(id, _)| id)
     }
@@ -2016,6 +2303,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             None,
             Paging::Default,
             None,
+            false,
         )
         .map(|(id, _)| id)
     }
@@ -2055,6 +2343,14 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
         // key (`drive` walks `shape_subs`), where a page selects nothing, and
         // `Whole` is the honest spelling for a repair that must not shrink
         // what a mirror held.
+        //
+        // **IT IS OWED FROM NOW** (DF6i N1): the task runs a repair only while
+        // its `(conn, key)` is pending, and the connection's unsubscribe,
+        // disconnect or own subscribe clears it. [`Self::repair`] has already
+        // recorded it; a direct caller is recorded here.
+        if let Some(slot) = self.shapes.read().unwrap().iter().find(|s| s.name == shape) {
+            slot.repairs.lock().unwrap().insert((conn, key.map(str::to_string)));
+        }
         self.enqueue_subscribe(
             shape,
             key,
@@ -2066,8 +2362,42 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             None,
             Paging::Whole,
             None,
+            true,
         )
         .map(|(id, _)| id)
+    }
+
+    /// **QUEUE ONE ROW'S REPAIR, UNLESS IT IS ALREADY QUEUED** (DF4i). The
+    /// [`Repair`] driver's one door: a re-subscribe for `(conn, key)` is queued
+    /// at most once until the shape task has handled it, so what a lagging
+    /// connection puts in a shape's FIFO is bounded by the keys it holds.
+    /// Answers whether a repair was queued.
+    /// **THE NEXT SUBSCRIBE ID, NOT YET HANDED OUT** (DF6i N1). Ids are minted
+    /// in increasing order, so every subscribe or repair queued before this
+    /// read has a smaller id and every one queued after it a larger or equal
+    /// one: what a connection's delivery loop records when it lets go of a key
+    /// ([`left_behind`]).
+    pub fn subscribe_watermark(&self) -> SubscribeId {
+        self.next_subscribe.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn repair(&self, shape: &str, key: Option<&str>, conn: ConnId, detail: Detail) -> bool {
+        let repairs = {
+            let slots = self.shapes.read().unwrap();
+            match slots.iter().find(|s| s.name == shape) {
+                Some(s) => s.repairs.clone(),
+                None => return false,
+            }
+        };
+        let entry = (conn, key.map(str::to_string));
+        if !repairs.lock().unwrap().insert(entry.clone()) {
+            return false;
+        }
+        if self.resubscribe_lagged(shape, key, conn, detail).is_err() {
+            repairs.lock().unwrap().remove(&entry);
+            return false;
+        }
+        true
     }
 
     /// [`Self::subscribe_ask`] and [`Self::resubscribe_lagged`] in one body.
@@ -2092,6 +2422,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
         version: Option<u32>,
         page: Paging,
         from: Option<&str>,
+        repair: bool,
     ) -> std::result::Result<(SubscribeId, crate::wire::Link), ShapeError> {
         let slots = self.shapes.read().unwrap();
         let slot = slots
@@ -2360,7 +2691,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
         let id = self
             .next_subscribe
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        slot.fifo.push_control(Item::Subscribe(SubscribeItem {
+        let item = Item::Subscribe(SubscribeItem {
             conn,
             key: key.map(str::to_string),
             at,
@@ -2386,7 +2717,13 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             },
             page: Paging::resolve(page, slot.page, slot.max.rows_per_subscribe),
             from: from.map(str::to_string),
-        }));
+            repair,
+        });
+        if repair {
+            slot.fifo.push_low(item);
+        } else {
+            slot.fifo.push_control(item);
+        }
         Ok((id, link))
     }
 
@@ -2693,6 +3030,8 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
         // `subscribe`, the task releases as keys and connections end.
         let open_keys: Arc<StdMutex<HashMap<ConnId, BTreeSet<String>>>> =
             Arc::new(StdMutex::new(HashMap::new()));
+        let repairs: Arc<StdMutex<HashSet<(ConnId, Option<String>)>>> =
+            Arc::new(StdMutex::new(HashSet::new()));
 
         if S::TRACKING == Tracking::Eager {
             fifo.set_tracking(true);
@@ -2715,14 +3054,17 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             armed: Vec::new(),
             armed_timers: armed_timers.clone(),
             open_keys: open_keys.clone(),
+            repairs: repairs.clone(),
             pending_rows: BTreeSet::new(),
-            owed_rows: BTreeMap::new(),
             debounce_deadline: None,
             last_reinit: None,
             dirty_keys: BTreeSet::new(),
             dirty_whole: false,
             last_key_repair: None,
             repair_due: None,
+            rehydrate: VecDeque::new(),
+            rehydrating: HashSet::new(),
+            since_rehydrate: 0,
             reinit_gen: reinit_gen.clone(),
             parent_gen,
             // **SEEDED, like the watch channel above.** The task publishes its
@@ -2846,6 +3188,7 @@ impl<I: Kind + Clone + Send + Sync + 'static> Hub<I> {
             reinit_gen,
             armed_timers,
             open_keys,
+            repairs,
         });
     }
 }
@@ -2912,10 +3255,9 @@ struct ShapeTask<I, S: Shape<I>> {
     /// See [`ShapeSlot::open_keys`] — the hub's half of this reservation. The task
     /// never decides the cap and only ever RELEASES.
     open_keys: Arc<StdMutex<HashMap<ConnId, BTreeSet<String>>>>,
+    /// [`ShapeSlot::repairs`]'s other holder (DF4i).
+    repairs: Arc<StdMutex<HashSet<(ConnId, Option<String>)>>>,
     pending_rows: BTreeSet<String>,
-    /// **ROWS OWED TO A CONNECTION THAT STALLED** ([`CONN_ROW_STALL_MS`]), by
-    /// key. Sent at their latest state by [`Self::flush_owed`].
-    owed_rows: BTreeMap<ConnId, BTreeSet<String>>,
     /// Promises whose resolving input has been folded but whose frame is still
     /// behind the debounce, **kept under the subject each one is about**. Key
     /// `k`'s ids ride out with key `k`'s flush and with nobody else's; ids whose
@@ -3013,6 +3355,13 @@ struct ShapeTask<I, S: Shape<I>> {
     /// **WHEN OWED REPAIR BECOMES DUE**, so it runs even if nothing else is ever
     /// queued: a debt must not wait on traffic that may never come.
     repair_due: Option<tokio::time::Instant>,
+    /// **HELD KEYS A RE-INIT STILL OWES ITS HOLDERS** (DF4i): `(conn, key)`,
+    /// each hydrated and re-exported between the task's other work, never
+    /// inside the re-init. Bounded by `subs` (each pair once).
+    rehydrate: VecDeque<(ConnId, String)>,
+    rehydrating: HashSet<(ConnId, String)>,
+    /// FIFO items handled since the last rehydration (for fairness).
+    since_rehydrate: usize,
     /// This shape's own era counter, shared with its slot so children can read it.
     /// This task is its only writer.
     reinit_gen: Arc<AtomicU64>,
@@ -3034,6 +3383,17 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 item = self.fifo.recv() => {
                     self.absorb_lost();
                     self.handle(item).await;
+                    // One owed rehydration per few items, so a sustained stream
+                    // of inputs never starves the held keys (DF4i).
+                    self.since_rehydrate += 1;
+                    if !self.rehydrate.is_empty() && self.since_rehydrate >= REHYDRATE_EVERY {
+                        self.since_rehydrate = 0;
+                        self.rehydrate_some(1);
+                    }
+                }
+                _ = std::future::ready(()), if !self.rehydrate.is_empty() && self.fifo.is_empty() => {
+                    // Nothing else waiting: a batch of the owed rehydrations.
+                    self.rehydrate_some(REHYDRATE_BATCH);
                 }
                 _ = async {
                     match debounce {
@@ -3168,15 +3528,14 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 _ => {
                     self.last_key_repair = Some(at);
                     self.repair_keys();
-                    // A key the shape could not refresh became a whole-shape debt.
-                    if self.dirty_whole && due.is_none() {
-                        return self.repair();
-                    }
-                    // A key whose every holder is stalled is still owed: look
-                    // again next interval (a capacity check, no read).
+                    // Keys deferred for holders without room: try again.
                     if !self.dirty_keys.is_empty() {
                         let d = at + interval;
                         due = Some(due.map_or(d, |x| x.min(d)));
+                    }
+                    // A key the shape could not refresh became a whole-shape debt.
+                    if self.dirty_whole && due.is_none() {
+                        return self.repair();
                     }
                 }
             }
@@ -3200,42 +3559,26 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
     ///   the debt becomes a whole-shape debt, because a refusal is not a repair;
     /// * not held on a `PerKey` shape: nothing to repair — a per-key shape folds
     ///   only keys somebody holds, so the lost input changed no mirror.
-    ///
-    /// **A HOLDER THAT HAS STOPPED READING IS NOT REPAIRED INTO ITS FULL
-    /// CHANNEL.** Such an export can only be dropped, and building it re-reads
-    /// the key and serialises its whole retained window (about 1.3 MB on
-    /// `threads/log`) every interval for as long as the holder is stalled — the
-    /// allocation churn that grew a daemon's memory flood after flood. So a
-    /// holder without room is owed the key's row ([`Self::flush_owed`]), and a
-    /// key whose every holder is without room stays owed WITHOUT a read: once
-    /// one of them has room, the next interval reads it once, at its latest
-    /// state, and exports it. Coalesced to the latest, never dropped, never
-    /// growing.
     fn repair_keys(&mut self) {
         let keys: Vec<String> = std::mem::take(&mut self.dirty_keys).into_iter().collect();
         let mut refreshed = 0usize;
-        let mut still_owed: Vec<String> = Vec::new();
+        let mut deferred: Vec<String> = Vec::new();
         let hub = self.hub.upgrade();
         for k in keys {
             let held = self.holds_key(&k);
             if S::HYDRATE == Hydrate::PerKey && !held {
                 continue;
             }
-            let holders = if held { self.holders_of(&k) } else { Vec::new() };
-            let ready: Vec<ConnId> = match hub.as_ref() {
-                Some(h) => {
-                    let (ready, full): (Vec<ConnId>, Vec<ConnId>) =
-                        holders.iter().partition(|c| h.has_room(**c, S::NAME, Some(&k), false));
-                    for c in full {
-                        self.owed_rows.entry(c).or_default().insert(k.clone());
-                    }
-                    ready
+            // **A KEY NO HOLDER HAS ROOM FOR STAYS OWED, UNREAD** (the stalled
+            // reader): re-reading it and rebuilding its export could only fill
+            // a channel nobody reads. It is read once, at its latest state,
+            // when one of them has room again.
+            if held {
+                let holders = self.holders_of(&k);
+                if !holders.is_empty() && hub.as_ref().is_some_and(|h| holders.iter().all(|c| !h.row_room(*c))) {
+                    deferred.push(k);
+                    continue;
                 }
-                None => holders.clone(),
-            };
-            if !holders.is_empty() && ready.is_empty() {
-                still_owed.push(k);
-                continue;
             }
             let as_of = chrono::Utc::now();
             let got = {
@@ -3283,17 +3626,47 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 }
                 continue;
             }
-            for conn in ready {
-                // `satisfies: None` — a repair answers no subscribe.
-                self.export(Some(conn), Some(k.clone()), as_of, None, None, None);
+            for conn in self.holders_of(&k) {
+                // `satisfies: None` — a repair answers no subscribe; to a
+                // holder without room the row is owed (the stalled reader).
+                self.export_or_owe(conn, k.clone(), as_of);
             }
         }
-        self.dirty_keys.extend(still_owed);
+        self.dirty_keys.extend(deferred);
         if refreshed > 0 {
             tracing::debug!(shape = S::NAME, refreshed, "overflowed keys refreshed");
             if let Some(root) = self.root.as_ref() {
                 self.info.keys = root.keys();
             }
+        }
+    }
+
+    /// **WORK OFF UP TO `n` OWED REHYDRATIONS** (DF4i): hydrate a held key a
+    /// re-init left out, and re-export it to its holder. A key its holder has
+    /// let go of since, or a holder gone, is skipped.
+    fn rehydrate_some(&mut self, n: usize) {
+        for _ in 0..n {
+            let Some((c, k)) = self.rehydrate.pop_front() else { break };
+            self.rehydrating.remove(&(c, k.clone()));
+            if !self.subs.contains(&(c, Some(k.clone()))) || self.root.is_none() {
+                continue;
+            }
+            if !self.holds_key(&k) {
+                self.hydrate_one_key(&k);
+            }
+            self.export_or_owe(c, k, chrono::Utc::now());
+        }
+    }
+
+    /// **A RE-EXPORT NOBODY ASKED FOR, OR OWED** (the stalled reader): a debt
+    /// repair, a re-init's or a rehydration's re-export goes to `conn` only if
+    /// it has room for a frame of rows; otherwise the row is owed to it and
+    /// sent once, at its latest state, when it reads again. A consumer's own
+    /// subscribe is always answered (`do_subscribe`).
+    fn export_or_owe(&mut self, conn: ConnId, key: String, as_of: Timestamp) {
+        match self.hub.upgrade() {
+            Some(h) if !h.row_room(conn) => h.owe(conn, S::NAME, Some(&key), true),
+            _ => self.export(Some(conn), Some(key), as_of, None, None, None),
         }
     }
 
@@ -3338,7 +3711,45 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
         // asked for it.
         self.members_hydrated = false;
         // Re-hydrate, then repair every mirror with a fresh export.
-        let keys = self.init_blocking();
+        let mut keys = self.init_blocking();
+        // **AND, FOR AN ON-DEMAND SHAPE, EVERY KEY SOMEBODY STILL HOLDS.**
+        //
+        // **THE DEFECT THIS FIXES (DF3i F1).** A `PerKey` root holds a key only
+        // once somebody names it, so the root `init_blocking` builds holds none
+        // of the keys the old root was hydrated for. Every key a consumer held
+        // was therefore "departed" below and announced `gone`, and since nobody
+        // subscribes again to a key it already holds, nothing ever hydrated it
+        // again: an interface holding a page of `threads/cauldron-list` read an
+        // empty list until it was restarted. The subscriptions in `subs` are
+        // exactly the requests the old root answered, so the re-init answers
+        // them again: a re-init repairs a mirror, it never unsays a key that
+        // still exists.
+        //
+        // **OWED, NOT HYDRATED HERE (DF4i).** Hydrating every held key inline
+        // made a re-init as slow as the keys held: ~15 s for 2,400 `threads`
+        // rows, during which this FIFO overflowed again and the re-init
+        // repeated (the storm's second half). Nor are they queued in the FIFO:
+        // 2,000 control items there would wait ahead of every new subscriber
+        // and count against the inputs' capacity. Each held `(conn, key)` goes
+        // on this task's own `rehydrate` list (once), worked off between its
+        // FIFO items (`run`), each hydrated and re-exported to its holder.
+        let mut requeued: BTreeSet<String> = BTreeSet::new();
+        if S::HYDRATE == Hydrate::PerKey {
+            let held: Vec<(ConnId, String)> = self
+                .subs
+                .iter()
+                .filter_map(|(c, k)| k.clone().map(|k| (*c, k)))
+                .collect();
+            for (c, k) in held {
+                if !self.holds_key(&k) {
+                    if self.rehydrating.insert((c, k.clone())) {
+                        self.rehydrate.push_back((c, k.clone()));
+                    }
+                    requeued.insert(k);
+                }
+            }
+            keys = self.root.as_ref().map(|r| r.keys()).unwrap_or_default();
+        }
         let as_of = chrono::Utc::now();
         // ── THE KEYS THAT DID NOT COME BACK, SAID OUT LOUD ───────────────────
         //
@@ -3369,7 +3780,7 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
             let still: std::collections::HashSet<&String> = keys.iter().collect();
             let departed: Vec<String> = before
                 .into_iter()
-                .filter(|k| !still.contains(k))
+                .filter(|k| !still.contains(k) && !requeued.contains(k))
                 .collect();
             for k in departed {
                 self.pending_rows.remove(&k);
@@ -3417,7 +3828,7 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
             for conn in holders {
                 // `complete: None` — a re-init's re-export satisfies no
                 // subscribe, so there is no answer for it to complete.
-                self.export(Some(conn), Some(k.clone()), as_of, None, None, None);
+                self.export_or_owe(conn, k.clone(), as_of);
             }
         }
     }
@@ -3440,6 +3851,23 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 self.fold(&st);
             }
             Item::Subscribe(s) => {
+                // A queued repair for this `(conn, key)` is being handled now:
+                // the next one may be queued (DF4i, `Hub::repair`). A consumer's
+                // own subscribe answers it too, so it clears the entry as well.
+                let pending = self.repairs.lock().unwrap().remove(&(s.conn, s.key.clone()));
+                // **A REPAIR RUNS ONLY IF IT IS STILL OWED, DECIDED HERE** (DF6i
+                // N1). Repairs wait in the low lane, so the connection's LATER
+                // unsubscribe or disconnect (main lane) is handled first, and an
+                // unchecked repair subscribed it again: phantom subscribers with
+                // nobody connected, and rows delivered after an unsubscribe. The
+                // repair goes ahead only if its entry is still pending (an
+                // unsubscribe, a disconnect and a fresh subscribe each clear it)
+                // AND this task still lists the connection as holding the key.
+                // Checked in the handler that would subscribe, so nothing can
+                // come between the check and the subscribe.
+                if s.repair && !(pending && self.still_holds(s.conn, s.key.as_deref())) {
+                    return;
+                }
                 if let Some(at) = s.at {
                     // **NO REFUSAL HERE, AND THAT IS THE FIX (2026-09-22).**
                     //
@@ -3516,6 +3944,14 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 // clearing the counter, so the `debug_assert!` above — a reserved
                 // slot per armed item — stays exactly true, and a connection that
                 // cancels one of four timers can arm one more and not four.
+                // **ITS QUEUED REPAIRS ARE NO LONGER OWED** (DF6i N1): the
+                // `Subscribe` arm skips a repair whose entry is gone.
+                match &key {
+                    None => self.repairs.lock().unwrap().retain(|(c, _)| *c != conn),
+                    Some(k) => {
+                        self.repairs.lock().unwrap().remove(&(conn, Some(k.clone())));
+                    }
+                }
                 match key {
                     None => {
                         self.subs.retain(|(c, _)| *c != conn);
@@ -3568,6 +4004,9 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 self.stop_if_idle();
             }
             Item::Dropped(conn) => {
+                self.repairs.lock().unwrap().retain(|(c, _)| *c != conn);
+                self.rehydrating.retain(|(c, _)| *c != conn);
+                self.rehydrate.retain(|(c, _)| *c != conn);
                 self.subs.retain(|(c, _)| *c != conn);
                 self.member_subs.remove(&conn);
                 // Connection ids are minted monotonically and never reused, so
@@ -3925,7 +4364,7 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                     complete: last.then_some(whole),
                 },
             };
-            hub.deliver(conn, &Arc::new(frame));
+            hub.deliver(conn, &Arc::new(frame), true);
         }
     }
 
@@ -3993,7 +4432,6 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
         // watching.
         self.member_subs.clear();
         self.pending_rows.clear();
-        self.owed_rows.clear();
         // ── **THE PENDING IDS ARE HANDED TO THE BOUNDED RECORD** ─────────────
         //
         // **THE DEFECT THIS FIXES (2026-09-26), AND THE ONE IT MUST NOT CAUSE.**
@@ -4118,10 +4556,10 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
         // ids go into `pending_promises`, and [`Self::export`] — which runs a few
         // lines later, for the subscribe that triggered this init — is what puts
         // them on the wire.
-        let n = self.fifo.len();
+        let n = self.fifo.main_len();
         let mut deferred: Vec<Item<I>> = Vec::new();
         for _ in 0..n {
-            match self.fifo.try_pop() {
+            match self.fifo.try_pop_main() {
                 Some(Item::Input(st)) => {
                     self.remember_pending(st.promises.clone());
                     let mut tx = Tx::new(&mut root, st.at);
@@ -4258,9 +4696,6 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
     }
 
     fn flush_rows(&mut self, only: Option<&str>) {
-        if only.is_none() {
-            self.flush_owed();
-        }
         let keys: Vec<String> = match only {
             Some(k) => self
                 .pending_rows
@@ -4305,75 +4740,7 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
             }
         }
         if self.pending_rows.is_empty() {
-            // While rows are owed, look again shortly; otherwise rest.
-            self.debounce_deadline = (!self.owed_rows.is_empty()).then(|| {
-                tokio::time::Instant::now() + std::time::Duration::from_millis(OWED_ROWS_POLL_MS)
-            });
-        }
-    }
-
-    /// **SEND OWED ROWS, EACH ONCE, AT ITS LATEST STATE**, to every connection
-    /// that has room for it again ([`Hub::has_room`]). A key still owed a
-    /// repair is left to the repair, which reads it fresh. A connection that has
-    /// gone is forgotten.
-    fn flush_owed(&mut self) {
-        if self.owed_rows.is_empty() {
-            return;
-        }
-        let Some(hub) = self.hub.upgrade() else {
-            return;
-        };
-        let at = chrono::Utc::now();
-        let conns: Vec<ConnId> = self.owed_rows.keys().copied().collect();
-        for conn in conns {
-            if !hub.is_connected(conn) {
-                self.owed_rows.remove(&conn);
-                continue;
-            }
-            let keys: Vec<String> = self.owed_rows.get(&conn).map(|s| s.iter().cloned().collect()).unwrap_or_default();
-            for k in keys {
-                if self.dirty_keys.contains(&k) {
-                    // The repair reads it fresh and exports it.
-                    self.owed_rows.get_mut(&conn).map(|s| s.remove(&k));
-                    continue;
-                }
-                if !hub.has_room(conn, S::NAME, Some(&k), false) {
-                    continue;
-                }
-                self.owed_rows.get_mut(&conn).map(|s| s.remove(&k));
-                let retain = self.retain_of(conn);
-                let Some(row) = self.root.as_ref().and_then(|r| r.row_at(&k, retain)) else {
-                    continue;
-                };
-                let promises = self.carried_for(Some(&k), at);
-                let frame = Arc::new(ShapeFrame {
-                    to: None,
-                    shape: S::NAME.to_string(),
-                    key: Some(k.clone()),
-                    wire: ShapeWire {
-                        promises,
-                        subscribes: Vec::new(),
-                        shape: S::NAME.to_string(),
-                        key: Some(k.clone()),
-                        op: Op::Live,
-                        at: Some(at),
-                        as_of: None,
-                        epoch: self.info.epoch.clone(),
-                        cells: None,
-                        row: None,
-                        shared: None,
-                        shared_cells: None,
-                        event: Some(Derived::Row { row }),
-                        members: None,
-                        complete: None,
-                        next: None,
-                    },
-                });
-                hub.deliver(conn, &frame);
-            }
-            if self.owed_rows.get(&conn).is_some_and(|s| s.is_empty()) {
-                self.owed_rows.remove(&conn);
-            }
+            self.debounce_deadline = None;
         }
     }
 
@@ -4483,6 +4850,24 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
         v
     }
 
+    /// **THIS CONNECTION SUBSCRIBED TO THIS KEY** (DF5i F1): what makes a
+    /// dropped row owed to it, rather than a row the gate would have filtered.
+    fn holds(&self, conn: ConnId, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.subs.contains(&(conn, Some(k.to_string()))))
+    }
+
+    /// **WHETHER `conn` STILL HOLDS WHAT A REPAIR WOULD RE-EXPORT** (DF6i N1):
+    /// the key, or, for a key-less repair, the shape (for membership or whole).
+    fn still_holds(&self, conn: ConnId, key: Option<&str>) -> bool {
+        match key {
+            // Its own subscribe of the key, or of the whole shape: a keyless
+            // subscriber holds every key it is sent, including keys created
+            // after its subscribe was answered.
+            Some(k) => self.subs.contains(&(conn, Some(k.to_string()))) || self.subs.contains(&(conn, None)),
+            None => self.member_subs.contains(&conn) || self.subs.contains(&(conn, None)),
+        }
+    }
+
     /// Every connection holding `key` explicitly — the audience for a re-init's
     /// re-export of that key.
     fn holders_of(&self, key: &str) -> Vec<ConnId> {
@@ -4537,7 +4922,8 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
         // connection's own channel, in this task's send order.
         let frame = Arc::new(frame);
         for conn in self.audience() {
-            hub.deliver(conn, &frame);
+            let owed = self.holds(conn, frame.key.as_deref());
+            hub.deliver(conn, &frame, owed);
         }
     }
 
@@ -4606,16 +4992,26 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
         };
         let mut by: BTreeMap<Retain, Vec<ConnId>> = BTreeMap::new();
         for conn in audience {
-            // A connection stalled on this key (or full) gets no
-            // further row frame — on a retaining shape that is the whole
-            // retained window — but is owed this key, at its latest state.
-            if !hub.has_room(conn, S::NAME, Some(&key), false) {
-                self.owed_rows.entry(conn).or_default().insert(key.clone());
-                continue;
-            }
             by.entry(self.retain_of(conn)).or_default().push(conn);
         }
         for (retain, conns) in by {
+            // **NO ROW FRAME FOR A CONNECTION THAT HAS STOPPED READING** (the
+            // stalled reader): the row is owed to it and sent once, at its
+            // latest state, when it reads again; and none is built at all when
+            // nobody in the group has room.
+            let conns: Vec<ConnId> = conns
+                .into_iter()
+                .filter(|c| {
+                    if hub.row_room(*c) {
+                        return true;
+                    }
+                    hub.owe(*c, S::NAME, Some(&key), self.holds(*c, Some(&key)));
+                    false
+                })
+                .collect();
+            if conns.is_empty() {
+                continue;
+            }
             let Some(row) = root.row_at(&key, retain) else {
                 continue;
             };
@@ -4643,7 +5039,8 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 },
             });
             for conn in conns {
-                hub.deliver(conn, &frame);
+                let owed = self.holds(conn, frame.key.as_deref());
+                hub.deliver(conn, &frame, owed);
             }
         }
     }
@@ -4734,19 +5131,6 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
             }
         };
         for ((retain, superseded), conns) in targets {
-            // A frame for a full channel is only ever dropped and counted: build
-            // none, and count it the same way ([`Hub::owe_resync`]). Only the
-            // full channel: an export is a subscribe's answer, a re-init's (a new
-            // epoch, bounded by the 5 s floor) or a repair's, and `repair_keys`
-            // applies the per-key unread bound to its holders before it gets here.
-            let (conns, full): (Vec<ConnId>, Vec<ConnId>) =
-                conns.into_iter().partition(|c| hub.has_room(*c, S::NAME, key.as_deref(), true));
-            for c in full {
-                hub.owe_resync(c);
-            }
-            if conns.is_empty() {
-                continue;
-            }
             let (row, cells) = match &key {
                 Some(k) => (root.row_at(k, retain), root.cells(k)),
                 None => (None, None),
@@ -4777,7 +5161,8 @@ impl<I: Kind + Clone + Send + Sync + 'static, S: Shape<I>> ShapeTask<I, S> {
                 },
             });
             for conn in conns {
-                hub.deliver(conn, &frame);
+                let owed = self.holds(conn, frame.key.as_deref());
+                hub.deliver(conn, &frame, owed);
             }
         }
     }

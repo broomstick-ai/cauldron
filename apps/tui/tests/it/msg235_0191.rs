@@ -319,8 +319,8 @@ fn c1_c2_five_tabs_the_last_this_cauldron_and_the_global_ones_kept_once() {
     let mut a = open_in(&root, "prod");
     a.set_ctab(CTab::Settings);
     let s = screen(&mut a);
-    // V1.1: no sub-tab strip; the pages are root tabs on the two bars.
-    assert!(s.lines().next().unwrap().ends_with("TUI | Devices | Providers | Accounts") && s.lines().nth(1).unwrap().ends_with("Permissions | Settings | Summary"), "{s}");
+    // Issue #29: the pages are the Settings bar's tabs, under the main bar.
+    assert!(s.lines().next().unwrap().ends_with("Status | Settings | Summary") && s.lines().nth(1).unwrap().ends_with("This cauldron | Permissions | TUI | Devices | Providers | Accounts"), "{s}");
     let tab = |a: &App, p: SPage| CfgTab::ALL.into_iter().find(|t| a.page_entries(&t.root()).iter().any(|e| e.band() == Some(p.clone())));
     for (p, t) in [
         (SPage::Attention, CfgTab::Tui),

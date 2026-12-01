@@ -188,7 +188,7 @@ fn every_setting_that_inherits_is_tri_state_and_the_rest_two() {
     // msg 235: "if there's an inherent option on any setting in any config
     // menu ... we're going to have inherit, on, and off".
     let mut a = open(&scratch_root(), "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     config(&mut a, "providers/claude_code");
     assert_row(&mut a, "opportunistic", "opportunistic inherit on off");
     assert_row(&mut a, "failover", "failover on off default on");
@@ -213,7 +213,7 @@ fn a_row_says_its_default_and_reverts_only_while_it_differs() {
     // that revert button, then it will revert to the default."
     let root = scratch_root();
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     config(&mut a, "devices/storage");
     assert_row(&mut a, "archive before delete", "archive before delete on off default off");
     assert!(!row(&mut a, "archive before delete").contains('↺'));
@@ -248,7 +248,7 @@ fn a_row_says_its_default_and_reverts_only_while_it_differs() {
 fn a_click_on_an_option_picks_it() {
     let root = scratch_root();
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     config(&mut a, "providers/claude_code");
     // The source's own (the shared default of the same name stands flat at
     // the head of Providers, task 0209 D4).
@@ -364,7 +364,7 @@ fn a_subscription_sources_models_are_detected_and_switched_never_added() {
     // default, each one of them will be on" — an always-expanded band.
     let root = scratch_root();
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     config(&mut a, "providers/claude_code");
     assert_row(&mut a, "Models", "• Models 4 of 4 on");
     for m in ["haiku", "sonnet", "opus", "fable"] {
@@ -396,7 +396,7 @@ fn a_row_opens_its_modal_at_one_click_and_its_settings_work_there() {
     // configurable row in anything that I call a table".
     let root = scratch_root();
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     config(&mut a, "providers/claude_code");
     let i = a.selectable().iter().position(|e| *e == Entry::Row(acct("acct2"))).unwrap();
     render_to_text(&mut a, 120, 80).unwrap();
@@ -469,7 +469,7 @@ fn a_rows_switch_works_on_the_row() {
     // actually change it. It's just an illusion" — now it is a switch.
     let root = scratch_root();
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     config(&mut a, "cauldron/accounts");
     let i = a.selectable().iter().position(|e| matches!(e, Entry::Row(SPage::UseAccount(_, x)) if x == "acct2")).unwrap();
     render_to_text(&mut a, 120, 80).unwrap();
@@ -512,7 +512,7 @@ fn settings_survive_a_restart_and_stay_in_their_environment() {
     std::fs::create_dir_all(root.join("data/dev")).unwrap();
     {
         let mut a = open(&root, "prod");
-        a.handle(key(KeyCode::F(5)));
+        a.handle(key(KeyCode::F(4)));
         a.open_settings_path("machine").unwrap();
         down_to(&mut a, "RAM max");
         a.handle(key(KeyCode::Char('+')));
@@ -530,7 +530,7 @@ fn settings_survive_a_restart_and_stay_in_their_environment() {
         assert!(matches!(&a.modal, Some(Modal::Settings { .. })), "the pick goes back to the role's modal: {:?}", a.modal);
     }
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     a.open_settings_path("machine").unwrap();
     assert_row(&mut a, "RAM max", &format!("RAM max {} GB default {ram} GB", ram + 1));
     assert!(row(&mut a, "RAM max").contains('↺'));
@@ -541,7 +541,7 @@ fn settings_survive_a_restart_and_stay_in_their_environment() {
     // belongs in global") — dev reads the same value; a role is THIS
     // cauldron's own, so dev's curator is its default.
     let mut d = open(&root, "dev");
-    d.handle(key(KeyCode::F(5)));
+    d.handle(key(KeyCode::F(4)));
     d.open_settings_path("machine").unwrap();
     assert_row(&mut d, "RAM max", &format!("RAM max {} GB", ram + 1));
     d.open_settings_path("roles").unwrap();
@@ -554,7 +554,7 @@ fn settings_survive_a_restart_and_stay_in_their_environment() {
     // The headless dump reads it all and writes nothing.
     let before = global_file(&root, "settings.toml");
     let mut h = App::open(env_in(&root, "prod"), seed_dir(), false).unwrap();
-    h.handle(key(KeyCode::F(5)));
+    h.handle(key(KeyCode::F(4)));
     h.open_settings_path("machine").unwrap();
     down_to(&mut h, "RAM max");
     h.handle(key(KeyCode::Char('+')));
@@ -568,7 +568,7 @@ fn settings_survive_a_restart_and_stay_in_their_environment() {
 fn settings_bands_navigate_by_the_one_philosophy() {
     let root = scratch_root();
     let mut a = open(&root, "prod");
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     a.set_cfg_tab(tui::cauldron::menu::CfgTab::Devices);
     // No breadcrumb: every band header is on the page, closed.
     let s = screen(&mut a);
@@ -639,7 +639,7 @@ fn settings_bands_navigate_by_the_one_philosophy() {
     // (ui.preserve.config is off by default).
     a.handle(key(KeyCode::Char('a')));
     assert_eq!((a.ctab, a.focus), (CTab::Cauldron, Focus::Input));
-    a.handle(key(KeyCode::F(5)));
+    a.handle(key(KeyCode::F(4)));
     assert!(a.snav.open.is_empty() && a.rows[SETTINGS_ROW] == 0, "{:?}", a.snav);
 
     // A toggle row: Space, Enter and → each flip it.

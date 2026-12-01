@@ -3655,6 +3655,58 @@ impl Store {
             .map_err(Error::from)
     }
 
+    /// **EVERY THREAD'S LISTING COLUMNS** — `threads/cauldron-list`'s one read:
+    /// `(id, cwd, created_at, last_user_input_at, settings_json)`, one
+    /// statement, no row of the ledger.
+    #[allow(clippy::type_complexity)]
+    /// **ONE STATEMENT FOR `threads/cauldron-list`'S INDEX.** Of the settings
+    /// blob only the three text fields the listing reads — `app_id`, `agent`
+    /// and `metadata.agent` — extracted by SQLite, so the blob (≈1.3 kB a row)
+    /// is neither copied out nor parsed here. A blob that is not valid JSON,
+    /// or a field that is not text, reads as absent.
+    pub fn list_index(&self) -> Result<Vec<ListIndexRow>> {
+        // **IN FOUR SLICES, ON FOUR READ CONNECTIONS.** The cost is SQLite's
+        // JSON extraction, one row at a time (≈0.35 s at 100,000 rows on one
+        // connection); `rowid % 4` splits it across the read pool. Without a
+        // pool the slices share the one connection and run in turn.
+        const SLICES: i64 = 4;
+        let parts: Vec<Result<Vec<ListIndexRow>>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..SLICES).map(|k| sc.spawn(move || self.list_index_slice(SLICES, k))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::Store("a list_index slice panicked".into())))).collect()
+        });
+        let mut out = Vec::new();
+        for p in parts {
+            out.extend(p?);
+        }
+        Ok(out)
+    }
+
+    fn list_index_slice(&self, of: i64, k: i64) -> Result<Vec<ListIndexRow>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, cwd, created_at, last_user_input_at,
+                    CASE WHEN json_valid(settings_json) AND json_type(settings_json, '$.app_id') = 'text'
+                         THEN json_extract(settings_json, '$.app_id') END,
+                    CASE WHEN json_valid(settings_json) AND json_type(settings_json, '$.agent') = 'text'
+                         THEN json_extract(settings_json, '$.agent') END,
+                    CASE WHEN json_valid(settings_json) AND json_type(settings_json, '$.metadata.agent') = 'text'
+                         THEN json_extract(settings_json, '$.metadata.agent') END
+             FROM threads WHERE rowid % ?1 = ?2",
+        )?;
+        let rows = stmt.query_map(params![of, k], |r| {
+            Ok(ListIndexRow {
+                id: r.get(0)?,
+                cwd: r.get(1)?,
+                created_at: r.get(2)?,
+                last_user_input_at: r.get(3)?,
+                app_id: r.get(4)?,
+                agent: r.get(5)?,
+                metadata_agent: r.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<_, _>>().map_err(Error::from)
+    }
+
     /// **[`Self::recent_threads`], NARROWED TO THE THREADS SOME FACE STARTED** —
     /// `settings_json` `$.app_id` one of `apps` (`crate::shapes::recent::FACE_APPS`).
     /// The durable half of `threads/recent-updates`' face filter; the live half
@@ -3766,8 +3818,13 @@ impl Store {
     /// seek; adding one is a migration on a 2.46 GB table and is deliberately out
     /// of scope here.
     ///
-    /// `events.id` is the global `INTEGER PRIMARY KEY AUTOINCREMENT`, so `MAX(id)`
-    /// per thread is "most recently written" fleet-wide with no clock involved.
+    /// **THE NEWEST PER THREAD IS BY `seq`** (DF5i P2), as the `threads` row's
+    /// name and the summary's live fold are: two events committed within
+    /// milliseconds by two connections can get `events.id` and `seq` in
+    /// opposite orders, and `MAX(id)` here made a fresh snapshot name a thread
+    /// differently from `threads`. SQLite's bare-column rule takes `id` from
+    /// the row holding `MAX(seq)`. The PAGE is still ordered by `id`, "most
+    /// recently written" fleet-wide with no clock involved.
     pub fn newest_app_events(
         &self,
         event_type: &str,
@@ -3802,10 +3859,11 @@ impl Store {
                       e.ts AS ts, e.payload_json AS payload_json,
                       COUNT(*) OVER () AS total
                  FROM events e
-                WHERE e.id IN (SELECT MAX(id) FROM events
-                                WHERE kind = 'custom'
-                                  AND json_extract(payload_json, '$.event_type') = ?1
-                                GROUP BY thread_id)
+                WHERE e.id IN (SELECT id FROM (
+                                 SELECT id, MAX(seq) FROM events
+                                  WHERE kind = 'custom'
+                                    AND json_extract(payload_json, '$.event_type') = ?1
+                                  GROUP BY thread_id))
              )
              ORDER BY id DESC LIMIT ?2",
         )?;
@@ -7200,6 +7258,18 @@ mod quiet_reads {
         sweep_read_dirs(b, me);
         assert!(!alive.exists());
     }
+}
+
+/// One row of [`Store::list_index`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListIndexRow {
+    pub id: String,
+    pub cwd: Option<String>,
+    pub created_at: String,
+    pub last_user_input_at: Option<String>,
+    pub app_id: Option<String>,
+    pub agent: Option<String>,
+    pub metadata_agent: Option<String>,
 }
 
 /// `settings_json`'s `$.app_id` is one of the parameters numbered from `?first`.

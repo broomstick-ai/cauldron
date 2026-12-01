@@ -199,6 +199,12 @@ your dumps into records:
   (issue #30), `soup_put` while the `mcp` service is stopped (issue #10),
   the threads daemon on a large store, and test suites that never reach
   your keychain ([The Summary tab](#the-summary-tab)).
+- 0.1.22: the interface release (issue #29): a cauldron's Threads tab lists
+  that cauldron's threads, however many, and starts new ones there, choosing
+  where each runs and its model; one tab bar, with the settings pages under
+  Settings; the Cauldron tab shows the environment's soups, read-only; and
+  the threads daemon no longer stalls when a burst overflows a slow
+  interface.
 
 cauldron has three parts:
 
@@ -212,16 +218,16 @@ All three are written in Rust. The repository also carries shell and Python
 helper scripts, and an older Python client for the threads daemon. cauldron
 runs on **macOS only** for now, and it is licensed under **Apache-2.0**.
 
-**Working now:** environments; two tab bars, a global Config bar (TUI,
-Devices, Providers, Accounts) over the environment bar (Cauldron, Threads,
-Status, Permissions, Settings, Summary); the Summary tab (F10), where each
-cauldron of the environment stands, read-only (see [The Summary
-tab](#the-summary-tab)); a first-run screen that makes your first
+**Working now:** environments; one tab bar (Cauldron, Threads, Status,
+Settings, Summary), with a Settings bar under it while a settings page is
+shown (This cauldron, Permissions, TUI, Devices, Providers, Accounts); the
+Summary tab (F10), where each cauldron of the environment stands, read-only
+(see [The Summary tab](#the-summary-tab)); a first-run screen that makes your first
 cauldron; the cluster sidebar, with cluster creation from a boundary you
 write; cluster tabs for questions, actions, tasks, nodes, status and details;
 the bucket, and dumps, each of which is saved; the Threads tab, which shows
 each environment's threads pinned or recent, read live from its threads
-daemon; the Ledger, a time-ordered event flow of the environment's own dumps;
+daemon, and starts new ones; the Ledger, a time-ordered event flow of the environment's own dumps;
 Status → Tokens, the real account pool and its usage pressure; Config →
 Accounts, the threads daemon's accounts, each named by its email address (from 0.1.18 shown in full), with login from
 the face and each account switched on or off per cauldron; secret human
@@ -286,16 +292,16 @@ From 0.1.15, each release on GitHub carries two files: the bundle
 terminal UI, the `threads` daemon, the `mcp` service, from 0.1.17 the
 `inference` and `ripples` services, their declarations and the installer)
 and `SHA256SUMS`, its checksum. Download both with `curl`,
-check the checksum, unpack, and install (the commands are for 0.1.21;
+check the checksum, unpack, and install (the commands are for 0.1.22;
 change the version for another release):
 
 ```sh
 mkdir cauldron-download && cd cauldron-download
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.21/cauldron-0.1.21-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.21/SHA256SUMS
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.22/cauldron-0.1.22-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.22/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-tar -xzf cauldron-0.1.21-aarch64-apple-darwin.tar.gz
-cauldron-0.1.21-aarch64-apple-darwin/install --prebuilt cauldron-0.1.21-aarch64-apple-darwin.tar.gz
+tar -xzf cauldron-0.1.22-aarch64-apple-darwin.tar.gz
+cauldron-0.1.22-aarch64-apple-darwin/install --prebuilt cauldron-0.1.22-aarch64-apple-darwin.tar.gz
 ```
 
 `shasum -a 256 -c SHA256SUMS` must print `OK` for the tarball. The installer
@@ -496,7 +502,14 @@ on the threads daemon. Start a thread, give it a task, close the terminal, and
 it is still there, in the same place, when you come back. The Threads tab in
 `cauldron` shows the same threads, pinned or recent, for the environment you
 are in: open one to read it, send it a message, or look inside a tool call or
-a subagent. Starting a new thread is done from the threads face for now.
+a subagent. Inside a cauldron it lists that cauldron's threads (those whose
+working directory, as the threads daemon reports it, is under
+`data/<cauldron>/workspace`), and an Unassigned band lists the threads of no
+cauldron, such as every thread started before 0.1.19. Its `+ new thread` row
+(or `n`) starts a thread in the cauldron, and shows two choices before you
+start it: where it runs (Tab: the Claude accounts, or local inference on this
+Mac when models are registered for it) and which of that resource's models
+(↑↓). With no Claude account, local inference is the default.
 
 ## The `cauldron-build` demo environment
 
@@ -519,22 +532,53 @@ cauldron --env cauldron-build
 ```
 
 
-**The terminal interface's Cauldron tab and a cauldron's soup are two
-stores.** The tab (its clusters, regions and nodes) reads a seed corpus,
-`~/.cauldron/data/<env>/tui/soup/seed/clusters.json`, a file of regions and
-nodes in an older workspace format (corpus schema version 5). Only
-`cauldron-build` carries one, written when it is created, so the tab of
-every other environment shows only what was made in it there. The soup that
-`cauldron soup`, the MCP tools and the ripples read and write lives in each
-cauldron's directory, `~/.cauldron/data/<env>/cauldrons/<name>/soup`, in the
-published `workspace@6` grammar; the terminal interface does not read it
-yet. That soup is the store to write knowledge into; records in the older
-format are brought into it with `cauldron soup import-corpus` (below). The
-terminal interface keeps reading its seed file in this release, and an
-import does not change that file. When the tab will read a cauldron's soup
-instead is not settled in this release. The tab's clusters are the seed's
-too: a cauldron's soup has clusters of its own from 0.1.16 ([Clusters and
-claims](#clusters-and-claims)), which the tab does not show yet.
+**The terminal interface's Cauldron tab shows a cauldron's soup, read-only,
+beside its own clusters.** The sidebar holds two lists, kept apart:
+
+- `Clusters`, at the top, are the terminal interface's own (the surface):
+  the clusters made in it, and for `cauldron-build` its seed corpus,
+  `~/.cauldron/data/<env>/tui/soup/seed/clusters.json` (regions and nodes
+  in an older workspace format, corpus schema version 5). These are the
+  ones `+` makes and the cluster tabs show.
+- `Soups, read-only`, under them, lists the cauldrons of the environment
+  the interface is attached to. Each opens (→) into its soup's clusters
+  ([Clusters and claims](#clusters-and-claims)). This is the soup that
+  `cauldron soup`, the MCP tools and the ripples read and write,
+  `~/.cauldron/data/<env>/cauldrons/<name>/soup`, in the published
+  `workspace@6` grammar.
+
+A cauldron's page lists its soup's records, newest first, with their soup
+ids (`T-12`, `CL-3`); a cluster's page lists the records of the regions it
+claims. Enter reads a record whole, and ← goes back. A record a ripple wrote
+is marked `unreviewed` until it is approved or rejected
+(`cauldron ripples review`); a rejected record is listed and marked
+`rejected`, and an approved one `approved`. Dumps are not records and are
+not listed (`cauldron soup dumps` lists them). The header's count is the
+one `cauldron soup nodes` prints, then the rejected records, which are
+listed too. The selection is a record: a write that lands above it moves it
+down with its record. Nothing on a soup's page writes: there is no `+`
+beside its rows, a cluster cannot be made on top of a soup's cluster,
+nothing is quoted into the bucket, and the bucket is not offered there (it
+dumps to the surface's clusters, never to a soup). The soup is written
+through `cauldron soup`, the MCP tools and the ripples. A soup's text is
+shown without its control characters, escape sequences or bidi overrides,
+as everything the interface draws is.
+
+The tab reads a soup the way `cauldron soup nodes` and `cauldron soup get`
+do, with the same library: the owner's own read, on this Mac, through
+connections that cannot write. While the `mcp` service holds a soup, the
+read goes through the service's own write-ahead log, so it shows what the
+service committed; otherwise it reads a private, checked copy. It does not
+go through the MCP door, so MCP grants do not limit what it shows, and it
+neither reads nor changes a grant. It never reads on the screen's own
+thread. A window reads only the rows it shows (and a few either side): the
+list's order, ids and review state only, is built once with a few
+whole-table queries and built again only when the soup's change cursor
+moves, and that is when the page is read again (`r` reads it at once).
+
+Records in the older format are brought into a soup with
+`cauldron soup import-corpus` (below). An import does not change the seed
+file.
 
 ### Records in the older corpus format
 
@@ -1808,7 +1852,7 @@ refused if it holds one.
 
 ### The Summary tab
 
-The Summary tab (the environment bar's last, F10) shows, for each cauldron
+The Summary tab (the main bar's last, F10) shows, for each cauldron
 of the environment, where it stands, read from its own soup and stores and
 never written: what waits on you (records a ripple wrote that nobody has
 reviewed, by dump, and the open questions); the dumps by state; the ripple
@@ -2727,8 +2771,10 @@ This is an early release. These are known:
 - **A ripple writes no cluster and no claim.** Clusters and claims are
   written by you or a session (`cauldron soup import | claim`, `soup_put`,
   `soup_claim`); a ripple's batch holding one is refused, by name.
-- **The terminal interface does not show a soup's clusters.** Its clusters
-  are the seed corpus's (see "two stores" above).
+- **The terminal interface shows a soup's clusters read-only.** Its
+  Cauldron tab lists them under `Soups, read-only`, apart from its own
+  clusters, and makes no cluster there (see "The terminal interface's
+  Cauldron tab" above).
 - **An older release does not see clusters.** A 0.1.14 or 0.1.15 command
   line or `mcp` service reads and writes a store that has them, and leaves
   them out of its ordinary reads; its `soup_changes` lists their writes by id (a claim
@@ -2834,8 +2880,7 @@ This is an early release. These are known:
 - **Parts of the UI read sample files, not the daemon.** These are the Status
   Mesh, Soup and Bus views and some Config views. The Threads tab, Status →
   Tokens and the threads face (`cauldron tui --chat`) are wired to the live
-  threads daemon, and the Ledger reads the environment's own data. The
-  Threads tab cannot start a new thread yet.
+  threads daemon, and the Ledger reads the environment's own data.
 - **Cluster seeding runs a local stand-in.** The model-backed seeding call needs
   a `type-one` tool that this release does not include. Without it, cauldron
   seeds a new cluster by matching words between your boundary and the

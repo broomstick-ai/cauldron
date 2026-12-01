@@ -814,6 +814,384 @@ pub fn nodes(t: &Target, o: &ReadOpts) -> Result<Value> {
     Ok(doc)
 }
 
+// --------------------------------------------------------------------- span
+
+/// **One window of [`nodes`]**, for a reader that draws a list and asks only
+/// for the rows it shows (the terminal interface's Cauldron tab): the same
+/// order, filters and item shape as `nodes`, from position `offset` for at
+/// most `limit` items (default [`NODES_LIMIT`]).
+///
+/// It differs from `nodes` in three ways, all for a list drawn as a whole:
+/// - `regions` keeps the nodes in ANY of those regions (a cluster claims
+///   several); each must be a region the pool holds. Empty keeps every node.
+/// - Rejected records stay in the window, marked `rejected: true`, when
+///   [`ReadOpts::include_rejected`] is set; else they are left out and
+///   counted, as `nodes` does.
+/// - The answer counts the whole filtered list as well as the window:
+///   `total`, `unreviewed` (how many of them a ripple wrote that nobody
+///   reviewed) and `rejected` (how many of them the owner rejected, listed
+///   or not).
+///
+/// `{env, cauldron, pool, offset, total, unreviewed, rejected,
+/// superseded_hidden, nodes}` (+ `rejected_hidden`, `truncated`).
+///
+/// This is [`span_index`] then [`span_window`]. A reader that asks for many
+/// windows of one list keeps the index and asks [`span_window`] alone: a
+/// window then costs its own rows, not the soup.
+pub fn span(t: &Target, o: &ReadOpts, regions: &[String], offset: usize) -> Result<Value> {
+    let idx = span_index(t, o, regions, &|| false)?;
+    span_window(t, &idx, offset, o.limit.unwrap_or(NODES_LIMIT), o.max_chars)
+}
+
+/// **The order of a list, and its counts**, built once: what [`span_window`]
+/// slices. It holds ids and the few facts the order and the counts need
+/// (never a record's text), read with a handful of whole-table queries
+/// through connections that cannot write (one of the pool, one of the
+/// spine), never one query per node. `cursor` is the cauldron's change
+/// cursor when it was built: a reader builds it again when the cursor moves.
+#[derive(Debug, Clone)]
+pub struct SpanIndex {
+    pub cursor: Option<String>,
+    pool: PoolName,
+    /// The listed ids, in the list's order.
+    pub ids: Vec<String>,
+    /// The ripple transactions' hashes (whose nodes are unreviewed until
+    /// decided).
+    ripples: std::collections::HashSet<String>,
+    include_superseded: bool,
+    pub total: usize,
+    pub unreviewed: usize,
+    pub rejected: usize,
+    pub superseded_hidden: usize,
+    pub rejected_hidden: usize,
+}
+
+impl SpanIndex {
+    /// Where `id` is in the list, if it is listed.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.ids.iter().position(|x| x == id)
+    }
+}
+
+/// Whether a JSON flag (`meta.approved`, `meta.rejected`) is set: present,
+/// and neither `null` nor `false` (as [`approved`] and [`rejected`] read it).
+const FLAG_SET: &str = "IN ('true', 'object', 'array', 'integer', 'real', 'text')";
+
+fn superseded() -> Error {
+    Error::new(Code::Usage, "superseded: a newer read was asked for")
+}
+
+/// Build the [`SpanIndex`] of `o`'s list (pool, type, state, review filter,
+/// superseded and rejected records) in `regions`. `cancelled` is asked
+/// between the queries and every few thousand rows: when it answers true
+/// the build stops with a `usage` refusal saying it was superseded.
+pub fn span_index(t: &Target, o: &ReadOpts, regions: &[String], cancelled: &dyn Fn() -> bool) -> Result<SpanIndex> {
+    if let Some(r) = &o.review {
+        checked_review(r)?;
+    }
+    let c = &t.cauldron;
+    let pool = o.pool_name();
+    let cursor = crate::cursor::now(c).ok();
+    let soup = c.soup();
+    let pool_file = Pool::path_in(&soup, &pool);
+    if !pool_file.is_file() {
+        refuse!(Code::Store, "reading cauldron `{}`'s pool `{pool}`: no pool file at `{}`", c.name, pool_file.display());
+    }
+    let db = spine::offline::read_only_connection(&pool_file).map_err(|err| store(format!("reading cauldron `{}`'s pool `{pool}`: {err}", c.name)))?;
+    db.execute_batch("BEGIN").map_err(store)?;
+    // The checks `nodes` makes: a type the grammar declares, regions the pool holds.
+    if let Some(ty) = &o.node_type {
+        let g: String = db.query_row("SELECT grammar FROM pool_meta WHERE singleton = 1", [], |r| r.get(0)).map_err(store)?;
+        let g: Value = serde_json::from_str(&g).map_err(store)?;
+        let all: Vec<String> = g["node_types"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        if !all.contains(ty) {
+            refuse!(Code::Usage, "pool `{pool}` has no node type `{ty}` (it has: {})", all.join(", "));
+        }
+    }
+    for r in regions {
+        let found: Option<String> = db
+            .query_row("SELECT node_type FROM nodes WHERE id = ?1", [r], |x| x.get(0))
+            .map(Some)
+            .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
+            .map_err(store)?;
+        match found.as_deref() {
+            Some("region") => {}
+            Some(other) => refuse!(Code::Usage, "`{r}` is a {other}, not a region"),
+            None => refuse!(Code::NotFound, "there is no region `{r}`; `cauldron soup regions` lists them"),
+        }
+    }
+    // The spine: each commit's place in the order, and which were a ripple's.
+    let sp = spine::offline::read_only_connection(&soup.join(spine::spine_db::SPINE_FILE))
+        .map_err(|err| store(format!("reading cauldron `{}`'s spine: {err}", c.name)))?;
+    let mut order: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    {
+        let mut st = sp.prepare("SELECT hash, committed_at FROM transactions WHERE committed_at IS NOT NULL").map_err(store)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(store)?;
+        for row in rows {
+            let (h, n) = row.map_err(store)?;
+            order.insert(h, n);
+        }
+    }
+    let ripples: std::collections::HashSet<String> = {
+        let mut st = sp
+            .prepare("SELECT hash FROM transactions WHERE decided = 1 AND json_extract(initiator, '$.class') = 'ripple'")
+            .map_err(store)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(store)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(store)?
+    };
+    drop(sp);
+    if cancelled() {
+        return Err(superseded());
+    }
+    // Who is superseded, rejected, approved, and in which regions.
+    let mut superseded_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut st = db.prepare("SELECT DISTINCT dst FROM edges WHERE kind = 'supersedes' AND dst_pool = ?1").map_err(store)?;
+        let rows = st.query_map([pool.as_str()], |r| r.get::<_, String>(0)).map_err(store)?;
+        for row in rows {
+            superseded_ids.insert(row.map_err(store)?);
+        }
+    }
+    let mut flags: std::collections::HashMap<String, (bool, bool)> = std::collections::HashMap::new();
+    {
+        let sql = format!(
+            "SELECT node_id, json_type(value, '$.rejected') {FLAG_SET}, json_type(value, '$.approved') {FLAG_SET} FROM node_fields WHERE field = 'meta'"
+        );
+        let mut st = db.prepare(&sql).map_err(store)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get::<_, Option<bool>>(2)?.unwrap_or(false))))
+            .map_err(store)?;
+        for row in rows {
+            let (id, rej, app) = row.map_err(store)?;
+            if rej || app {
+                flags.insert(id, (rej, app));
+            }
+        }
+    }
+    let in_regions: Option<std::collections::HashSet<String>> = if regions.is_empty() {
+        None
+    } else {
+        let mut keep = std::collections::HashSet::new();
+        let mut st = db.prepare("SELECT src FROM edges WHERE kind = 'in_region' AND dst_pool = ?1 AND dst = ?2").map_err(store)?;
+        for r in regions {
+            let rows = st.query_map(rusqlite::params![pool.as_str(), r], |x| x.get::<_, String>(0)).map_err(store)?;
+            for row in rows {
+                keep.insert(row.map_err(store)?);
+            }
+        }
+        Some(keep)
+    };
+    if cancelled() {
+        return Err(superseded());
+    }
+    // Every node, with what the order and the filters need.
+    struct Row {
+        id: String,
+        order: Option<i64>,
+        unreviewed: bool,
+        rejected: bool,
+        superseded: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    {
+        let mut st = db
+            .prepare("SELECT id, node_type, state, created_tx FROM nodes WHERE (?1 IS NULL OR node_type = ?1) AND (?2 IS NULL OR state = ?2)")
+            .map_err(store)?;
+        let it = st
+            .query_map(rusqlite::params![o.node_type, o.state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(3)?)))
+            .map_err(store)?;
+        for (n, row) in it.enumerate() {
+            if n % 4096 == 4095 && cancelled() {
+                return Err(superseded());
+            }
+            let (id, created) = row.map_err(store)?;
+            if in_regions.as_ref().is_some_and(|k| !k.contains(&id)) {
+                continue;
+            }
+            let (rejected, approved) = flags.get(&id).copied().unwrap_or((false, false));
+            let unreviewed = !rejected && ripples.contains(&created) && !approved;
+            let decided = if rejected || approved { Some(()) } else { None };
+            let keep = match o.review.as_deref() {
+                Some("pending") => unreviewed,
+                Some("reviewed") => !unreviewed,
+                // By whom is read off the meta; only decided records can pass.
+                Some("by-tty") | Some("by-agent") => decided.is_some(),
+                _ => true,
+            };
+            if !keep {
+                continue;
+            }
+            rows.push(Row { order: order.get(&created).copied(), superseded: superseded_ids.contains(&id), id, unreviewed, rejected });
+        }
+    }
+    // `by-tty` / `by-agent`: who decided, read for the decided rows only.
+    if let Some(by) = o.review.as_deref().filter(|r| *r == "by-tty" || *r == "by-agent") {
+        let want = if by == "by-agent" { "agent" } else { "tty" };
+        let mut st = db.prepare("SELECT value FROM node_fields WHERE node_id = ?1 AND field = 'meta'").map_err(store)?;
+        let mut kept = Vec::new();
+        for r in rows {
+            let meta: Option<String> = st.query_row([&r.id], |x| x.get(0)).ok();
+            let meta: Value = meta.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or(Value::Null);
+            let flag = |k: &str| meta.get(k).filter(|a| !a.is_null() && **a != Value::Bool(false)).cloned();
+            let d = flag("approved").or_else(|| flag("rejected"));
+            let who = d.map(|d| if d.get("by").and_then(Value::as_str) == Some("agent") { "agent" } else { "tty" });
+            if who == Some(want) {
+                kept.push(r);
+            }
+        }
+        rows = kept;
+    }
+    // The catalog's order: newest commit first (a node with no landed row
+    // first), then id prefix, then serial highest first, then id.
+    rows.sort_by(|a, b| {
+        let newest = |e: &Row| e.order.map_or(i64::MAX, |o| o);
+        newest(b).cmp(&newest(a)).then_with(|| prefix(&a.id).cmp(prefix(&b.id))).then_with(|| serial(&b.id).cmp(&serial(&a.id))).then_with(|| a.id.cmp(&b.id))
+    });
+    let before = rows.len();
+    if !o.include_superseded {
+        rows.retain(|r| !r.superseded);
+    }
+    let superseded_hidden = before - rows.len();
+    let rejected = rows.iter().filter(|r| r.rejected).count();
+    let before = rows.len();
+    if !o.include_rejected {
+        rows.retain(|r| !r.rejected);
+    }
+    let rejected_hidden = before - rows.len();
+    let unreviewed = rows.iter().filter(|r| r.unreviewed).count();
+    Ok(SpanIndex {
+        cursor,
+        pool,
+        total: rows.len(),
+        ids: rows.into_iter().map(|r| r.id).collect(),
+        ripples,
+        include_superseded: o.include_superseded,
+        unreviewed,
+        rejected,
+        superseded_hidden,
+        rejected_hidden,
+    })
+}
+
+/// **The rows `offset .. offset + limit` of an index's list**, read from the
+/// pool for those ids only, in `span`'s answer shape. A row whose node is no
+/// longer in the pool (the soup moved since the index was built) is left
+/// out; its facts (state, handle, review flags) are read now.
+pub fn span_window(t: &Target, idx: &SpanIndex, offset: usize, limit: usize, max_chars: Option<usize>) -> Result<Value> {
+    let (e, c) = (&t.env, &t.cauldron);
+    let pool = &idx.pool;
+    let ids: Vec<&String> = idx.ids.iter().skip(offset).take(limit).collect();
+    let mut cut = Cut::new(max_chars);
+    let mut list = Vec::new();
+    if !ids.is_empty() {
+        let db = spine::offline::read_only_connection(&Pool::path_in(&c.soup(), pool))
+            .map_err(|err| store(format!("reading cauldron `{}`'s pool `{pool}`: {err}", c.name)))?;
+        db.execute_batch("BEGIN").map_err(store)?;
+        let mut node = db.prepare("SELECT node_type, state, created_tx FROM nodes WHERE id = ?1").map_err(store)?;
+        let mut field = db.prepare("SELECT value FROM node_fields WHERE node_id = ?1 AND field = ?2").map_err(store)?;
+        let mut regions = db.prepare("SELECT dst_pool, dst FROM edges WHERE src = ?1 AND kind = 'in_region' ORDER BY kind, dst_pool, dst").map_err(store)?;
+        let mut by = db.prepare("SELECT src FROM edges WHERE dst_pool = ?1 AND dst = ?2 AND kind = 'supersedes'").map_err(store)?;
+        for id in ids {
+            let found: Option<(String, Option<String>, String)> =
+                node.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(Some).or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) }).map_err(store)?;
+            let Some((node_type, state, created)) = found else { continue };
+            let text = |f: &mut rusqlite::Statement<'_>, k: &str| -> Result<Option<Value>> {
+                let v: Option<String> = f.query_row(rusqlite::params![id, k], |r| r.get(0)).map(Some).or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) }).map_err(store)?;
+                v.map(|v| serde_json::from_str(&v).map_err(store)).transpose()
+            };
+            let handle = text(&mut field, "handle")?.and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+            let meta = text(&mut field, "meta")?.unwrap_or(Value::Null);
+            let flag = |k: &str| meta.get(k).filter(|a| !a.is_null() && **a != Value::Bool(false)).cloned();
+            let (app, rej) = (flag("approved"), flag("rejected"));
+            let rs: Vec<String> = regions
+                .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(store)?
+                .map(|r| r.map(|(p, d)| if p == pool.as_str() { d } else { format!("{d}@{p}") }))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(store)?;
+            let mut item = serde_json::Map::new();
+            item.insert("id".into(), json!(id));
+            item.insert("type".into(), json!(node_type));
+            item.insert("handle".into(), cut.value(id, "handle", &json!(handle)));
+            item.insert("regions".into(), json!(rs));
+            if let Some(s) = state {
+                item.insert("state".into(), json!(s));
+            }
+            if idx.include_superseded {
+                let mut sb: Vec<String> = by.query_map(rusqlite::params![pool.as_str(), id], |r| r.get::<_, String>(0)).map_err(store)?.collect::<std::result::Result<_, _>>().map_err(store)?;
+                sb.sort_by(|a, b| prefix(a).cmp(prefix(b)).then(serial(a).cmp(&serial(b))).then(a.cmp(b)));
+                sb.dedup();
+                if !sb.is_empty() {
+                    item.insert("superseded_by".into(), json!(sb));
+                }
+            }
+            if rej.is_none() && app.is_none() && idx.ripples.contains(&created) {
+                item.insert("unreviewed".into(), json!(true));
+            }
+            if rej.is_some() {
+                item.insert("rejected".into(), json!(true));
+            }
+            if let Some(d) = app.or(rej) {
+                item.insert("decided_by".into(), json!(if d.get("by").and_then(Value::as_str) == Some("agent") { "agent" } else { "tty" }));
+            }
+            list.push(Value::Object(item));
+        }
+    }
+    let mut doc = json!({
+        "env": e.name,
+        "cauldron": c.name,
+        "pool": pool.as_str(),
+        "offset": offset,
+        "total": idx.total,
+        "unreviewed": idx.unreviewed,
+        "rejected": idx.rejected,
+        "superseded_hidden": idx.superseded_hidden,
+        "nodes": list,
+    });
+    say_rejected(&mut doc, idx.rejected_hidden);
+    cut.report(&mut doc);
+    Ok(doc)
+}
+
+/// The catalog-based window (`nodes`' own pass over every node), kept for
+/// the test that holds [`span`] to it.
+#[cfg(test)]
+pub(crate) fn span_by_catalog(t: &Target, o: &ReadOpts, regions: &[String], offset: usize) -> Result<Value> {
+    let (e, c) = (&t.env, &t.cauldron);
+    let pool = o.pool_name();
+    let handle = read_pool(c, &pool)?;
+    let snap = handle.snapshot().map_err(store)?;
+    let types = types_of(&handle, o.node_type.as_deref())?;
+    let mut wanted = Vec::new();
+    for r in regions {
+        if let Some(r) = region_filter(&snap, Some(r))? {
+            wanted.push(r);
+        }
+    }
+    let all: Vec<Entry> = catalog(c, &pool, &snap, &types)?
+        .into_iter()
+        .filter(|n| o.state.as_deref().is_none_or(|s| n.state.as_deref() == Some(s)))
+        .filter(|n| wanted.is_empty() || n.regions.iter().any(|r| wanted.contains(r)))
+        .filter(|n| reviewed_as(o.review.as_deref(), n))
+        .collect();
+    let (all, hidden) = unsuperseded(all, o.include_superseded, |n| n);
+    let rejected_all = all.iter().filter(|n| n.rejected).count();
+    let (all, rejected_hidden) = unrejected(all, o.include_rejected, |n| n);
+    let unreviewed = all.iter().filter(|n| n.unreviewed).count();
+    let total = all.len();
+    let mut cut = Cut::new(o.max_chars);
+    let list: Vec<Value> = all
+        .iter()
+        .skip(offset)
+        .take(o.limit.unwrap_or(NODES_LIMIT))
+        .map(|n| stated(json!({"id": n.id, "type": n.node_type, "handle": cut.value(&n.id, "handle", &json!(n.handle)), "regions": n.regions}), n))
+        .collect();
+    let mut doc = json!({"env": e.name, "cauldron": c.name, "pool": pool.as_str(), "offset": offset, "total": total, "unreviewed": unreviewed, "rejected": rejected_all, "superseded_hidden": hidden, "nodes": list});
+    say_rejected(&mut doc, rejected_hidden);
+    cut.report(&mut doc);
+    Ok(doc)
+}
+
 // ------------------------------------------------------------------- search
 
 /// Lower-case one char to one char, so char positions in the folded text
@@ -1108,4 +1486,124 @@ pub fn region(t: &Target, id: &str, o: &ReadOpts) -> Result<Value> {
     crate::merge::note_pending(&t.cauldron, &mut doc);
     cut.report(&mut doc);
     Ok(doc)
+}
+
+#[cfg(test)]
+mod span_tests {
+    //! [`span`] (the index and its window) answers exactly what the
+    //! catalog's own pass answers, for every filter the Cauldron tab and a
+    //! door could ask.
+
+    use super::*;
+    use crate::import::{import, ImportOptions, ImportOutcome};
+    use spine::envelope::{Envelope, Initiator, Instrument, Mode, Provenance, RippleKind, ENVELOPE_FORMAT_VERSION};
+
+    struct Root(std::path::PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn target(root: &std::path::Path) -> Target {
+        let e = env::Environment {
+            root: root.to_path_buf(),
+            root_source: env::paths::Source::CauldronHome,
+            name: "dev".into(),
+            name_source: env::paths::Source::CauldronEnv,
+            data_root: root.join("data/dev"),
+        };
+        let c = e.find_cauldron("kb").unwrap().unwrap();
+        Target { env: e, cauldron: c, resolved_from: None }
+    }
+
+    fn submit(soup: &std::path::Path, statement: String, b: Vec<(&str, Value)>, initiator: Initiator, nonce: String) -> Value {
+        let h = spine::Cauldron::open(soup, spine::config::SpineConfig::default()).unwrap();
+        let env = Envelope {
+            statement,
+            bindings: b.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            format_version: ENVELOPE_FORMAT_VERSION,
+            provenance: Provenance { initiator, instrument: Instrument { name: "test".into(), version: "0".into() } },
+            mode: Mode::Commit,
+            idempotency_nonce: Some(nonce),
+        };
+        match h.submit(env).unwrap() {
+            spine::Outcome::Committed { returned, .. } => serde_json::to_value(&returned.0).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_indexed_span_answers_what_the_catalog_answers() {
+        let root = Root(std::env::temp_dir().join(format!("soup-door-span-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap())));
+        let dir = root.0.join("data/dev/cauldrons/kb");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cauldron.toml"), "name = \"kb\"\ncreated_at = \"2026-11-24T00:00:00Z\"\nenabled = true\n").unwrap();
+        drop(spine::Cauldron::create(&dir.join("soup"), &[spine::grammar_v6::workspace_v6("ws")], spine::config::SpineConfig::default()).unwrap());
+        let t = target(&root.0);
+        let mut recs = vec![
+            json!({"id": "r1", "type": "region", "handle": "First", "boundary": "Inside: the first region's records. Outside: the second region's."}),
+            json!({"id": "r2", "type": "region", "handle": "Second", "boundary": "Inside: the second region's records. Outside: the first region's."}),
+        ];
+        for i in 1..=30 {
+            let r = if i % 3 == 0 { "r2" } else { "r1" };
+            recs.push(json!({"id": format!("t{i}"), "type": "task", "state": if i % 2 == 0 { "ready" } else { "done" }, "handle": format!("task {i}"), "edges": [{"kind": "in_region", "to": r}]}));
+        }
+        let o = ImportOptions { remint: true, agent: "test".into(), dispatch: "test".into(), ..Default::default() };
+        assert!(matches!(import(&t, &recs, &o).unwrap(), ImportOutcome::Judged { ok: true, .. }));
+        // A newer task superseding T-3, in both regions.
+        let sup = vec![json!({"id": "new", "type": "task", "state": "ready", "handle": "task 3, again", "edges": [{"kind": "in_region", "to": "R-1@ws"}, {"kind": "in_region", "to": "R-2@ws"}, {"kind": "supersedes", "to": "T-3@ws"}]})];
+        assert!(matches!(import(&t, &sup, &o).unwrap(), ImportOutcome::Judged { ok: true, .. }));
+        // Ripple ideas: pending, approved by a person, rejected by an agent.
+        let soup = dir.join("soup");
+        let mut ideas = Vec::new();
+        for (k, h) in ["pending", "approved", "rejected", "pending two"].iter().enumerate() {
+            let st = "MATCH (r: ws/region { id: $r }) CREATE (i: ws/idea { state: \"idea\", handle: $h }) CREATE (i) -[in_region]-> (r) RETURN i.id";
+            let init = Initiator::Ripple { kind: RippleKind::TypeTwo, run_id: format!("run-{k}"), step_id: "put".into(), scope: vec![] };
+            let got = submit(&soup, st.into(), vec![("r", json!(if k % 2 == 0 { "R-1" } else { "R-2" })), ("h", json!(h))], init, format!("idea-{k}"));
+            ideas.push(got[0]["i.id"].as_str().unwrap().to_string());
+        }
+        for (id, flag, by) in [(&ideas[1], "approved", "tty"), (&ideas[2], "rejected", "agent")] {
+            let st = format!("MATCH (n: ws/idea {{ id: $id }})\nEXPECT COUNT(n) = 1\nSET n.meta.{flag} = $v");
+            let init = Initiator::Agent { thread: "owner".into(), dispatch: "decide".into() };
+            submit(&soup, st, vec![("id", json!(id)), ("v", json!({"at": "2026-11-24T00:00:00Z", "by": by}))], init, format!("decide-{id}"));
+        }
+        let opts = |f: &dyn Fn(&mut ReadOpts)| {
+            let mut o = ReadOpts { limit: Some(7), max_chars: Some(5), ..Default::default() };
+            f(&mut o);
+            o
+        };
+        let cases: Vec<(&str, ReadOpts, Vec<String>)> = vec![
+            ("default", opts(&|_| {}), vec![]),
+            ("rejected kept", opts(&|o| o.include_rejected = true), vec![]),
+            ("superseded kept", opts(&|o| o.include_superseded = true), vec![]),
+            ("both kept", opts(&|o| { o.include_rejected = true; o.include_superseded = true; }), vec![]),
+            ("one region", opts(&|o| o.include_rejected = true), vec!["R-2".into()]),
+            ("two regions", opts(&|o| o.include_rejected = true), vec!["R-1".into(), "R-2".into()]),
+            ("pending", opts(&|o| o.review = Some("pending".into())), vec![]),
+            ("reviewed", opts(&|o| { o.review = Some("reviewed".into()); o.include_rejected = true; }), vec![]),
+            ("by-tty", opts(&|o| { o.review = Some("by-tty".into()); o.include_rejected = true; }), vec![]),
+            ("by-agent", opts(&|o| { o.review = Some("by-agent".into()); o.include_rejected = true; }), vec![]),
+            ("type", opts(&|o| o.node_type = Some("idea".into())), vec![]),
+            ("state", opts(&|o| o.state = Some("ready".into())), vec![]),
+        ];
+        for (what, o, regions) in &cases {
+            for offset in [0, 3, 7, 30, 40] {
+                let new = span(&t, o, regions, offset).unwrap();
+                let old = span_by_catalog(&t, o, regions, offset).unwrap();
+                assert_eq!(new, old, "{what} at offset {offset}");
+            }
+        }
+        // The refusals are the same too.
+        for (o, regions) in [(opts(&|o| o.node_type = Some("nope".into())), vec![]), (opts(&|_| {}), vec!["T-1".to_string()]), (opts(&|_| {}), vec!["R-99".to_string()])] {
+            let new = span(&t, &o, &regions, 0).unwrap_err();
+            let old = span_by_catalog(&t, &o, &regions, 0).unwrap_err();
+            assert_eq!((new.code, new.message), (old.code, old.message));
+        }
+        // A cancelled build stops.
+        assert!(span_index(&t, &ReadOpts::default(), &[], &|| true).is_err());
+        // The index says where a record is.
+        let idx = span_index(&t, &ReadOpts { include_rejected: true, ..Default::default() }, &[], &|| false).unwrap();
+        assert_eq!(idx.position(&ideas[3]), Some(0), "the newest first");
+    }
 }

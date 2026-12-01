@@ -90,12 +90,12 @@ fn line_with<'a>(s: &'a str, needle: &str) -> &'a str {
 #[test]
 fn the_cauldrons_switch_is_its_tabs_first_row_enabled_or_disabled_and_asks_first() {
     let (mut a, root) = open_env_fresh();
-    let top = render_to_text(&mut a, 120, 30).unwrap()[1].clone();
+    let top = render_to_text(&mut a, 120, 30).unwrap()[0].clone();
     assert!(top.starts_with("  prod  ▾") && !top.contains('●') && !top.contains(" on "), "A1: {top}");
     assert!(!a.hits.iter().any(|(_, h)| matches!(h, Hit::Strip(_))), "no strip on Surface");
-    // THIS cauldron's tab (V1.1: Settings, F5), and its first row is the
-    // switch (no sub-tab strip above it now).
-    a.handle(key(KeyCode::F(5)));
+    // THIS cauldron's tab (Settings, F4 since issue #29), and its first row
+    // is the switch (no sub-tab strip above it now).
+    a.handle(key(KeyCode::F(4)));
     assert_eq!(a.cfg_tab, CfgTab::Cauldron);
     let first = a.selectable().into_iter().next().unwrap();
     assert!(matches!(&first, Entry::Set(b) if b.key == "cauldron.enabled"), "A2: {first:?}");
@@ -161,16 +161,16 @@ fn contents_splash_and_bucket_are_the_words_on_screen() {
     // msg 235: the root tabs are Surface · Threads · Status · Config;
     // 8e4fca10 msg 457 renamed them Cauldron · Threads · Status · Config.
     // b964d571 msg 23: a `|` parts the menu items.
-    // V1.1: the environment bar, row 1, under the global bar.
-    assert!(s.lines().nth(1).unwrap().ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "N1");
+    // Issue #29: the main bar, row 0.
+    assert!(s.lines().next().unwrap().ends_with("Cauldron | Threads | Status | Settings | Summary"), "N1");
     assert!(!s.contains("Contents ·") && !s.contains("System"));
     assert_eq!(CTab::parse("cauldron"), Some(CTab::Cauldron));
     assert_eq!(CTab::parse("surface"), None, "renamed at the source (msg 457), no alias");
     assert_eq!(CTab::parse("contents"), None, "renamed at the source, no alias");
     assert_eq!(CTab::Cauldron.label(), "Cauldron");
     // The Cauldron tab is two boxes: `surface` above (msg 457), `bucket` below.
-    assert!(s.lines().nth(2).unwrap().starts_with("╭") && s.lines().nth(2).unwrap().contains(" surface "), "{s}");
-    assert!(!s.lines().nth(2).unwrap().contains(" soup "), "{s}");
+    assert!(s.lines().nth(1).unwrap().starts_with("╭") && s.lines().nth(1).unwrap().contains(" surface "), "{s}");
+    assert!(!s.lines().nth(1).unwrap().contains(" soup "), "{s}");
     assert!(s.lines().any(|l| l.starts_with("╭") && l.contains(" bucket ")), "{s}");
     // Its copy at its bottom right (8e4fca10 msg 457).
     assert!(s.lines().last().unwrap().ends_with("┤ ⧉ copy ├╯"), "{s}");
@@ -429,11 +429,11 @@ fn config_is_global_and_cauldron_and_the_token_sources_are_kept_once() {
     let g = std::fs::read_to_string(global_dir(&a.env).join("settings.toml")).unwrap();
     assert!(g.contains("[pools.claude_code.accounts.acct2]\nshare = 30"), "adopted: {g}");
     assert!(!std::fs::read_to_string(dir.join("settings.toml")).unwrap().contains("pools."), "and gone from the cauldron's file");
-    // THIS cauldron's tab: Settings on the environment bar (V1.1).
-    a.handle(key(KeyCode::F(5)));
+    // THIS cauldron's tab: Settings on the main bar (issue #29: F4).
+    a.handle(key(KeyCode::F(4)));
     assert_eq!(a.cfg_tab, CfgTab::Cauldron);
     let s = screen(&mut a);
-    assert!(line_with(&s, "| Permissions | Settings").contains("prod  ▾"), "{s}");
+    assert!(line_with(&s, "| Status | Settings").contains("prod  ▾"), "{s}");
     let labels: Vec<String> = a.selectable().iter().filter_map(|e| match e {
         Entry::Sub { label, .. } => Some(label.clone()),
         Entry::Set(b) => Some(b.key.to_string()),
@@ -527,11 +527,11 @@ fn config_is_global_and_cauldron_and_the_token_sources_are_kept_once_ungreyed() 
     let g = std::fs::read_to_string(global_dir(&a.env).join("settings.toml")).unwrap();
     assert!(g.contains("[pools.claude_code.accounts.acct2]\nshare = 30"), "adopted: {g}");
     assert!(!std::fs::read_to_string(dir.join("settings.toml")).unwrap().contains("pools."), "and gone from the cauldron's file");
-    // THIS cauldron's tab: Settings on the environment bar (V1.1).
-    a.handle(key(KeyCode::F(5)));
+    // THIS cauldron's tab: Settings on the main bar (issue #29: F4).
+    a.handle(key(KeyCode::F(4)));
     assert_eq!(a.cfg_tab, CfgTab::Cauldron);
     let s = screen(&mut a);
-    assert!(line_with(&s, "| Permissions | Settings").contains("prod  ▾"), "{s}");
+    assert!(line_with(&s, "| Status | Settings").contains("prod  ▾"), "{s}");
     let labels: Vec<String> = a.selectable().iter().filter_map(|e| match e {
         Entry::Sub { label, .. } => Some(label.clone()),
         Entry::Set(b) => Some(b.key.to_string()),

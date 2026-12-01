@@ -96,6 +96,15 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   checks the account it signs in as; `soup_put` lands while the `mcp`
   service is stopped; the threads daemon holds a large store; and the test
   suites never reach your keychain.
+- **0.1.22: the interface release** (issue #29): a cauldron's Threads tab
+  lists that cauldron's own threads, a page at a time from the threads
+  daemon's `threads/cauldron-list`, with an Unassigned band for the rest,
+  and starts new threads there, choosing where each runs (the Claude
+  accounts, or local inference when the daemon has models registered) and
+  its model; one tab bar, the settings pages under Settings, permissions
+  global with a per-cauldron override; the Cauldron tab shows the
+  environment's soups read-only; and the daemon catches a slow interface up
+  with only the rows it missed, so a burst no longer stalls it.
 
 ## Next
 

@@ -105,6 +105,7 @@ pub mod dump;
 pub mod manage;
 pub mod menu;
 pub mod settings;
+pub mod soups;
 pub mod toggle;
 pub mod store;
 pub mod tags;

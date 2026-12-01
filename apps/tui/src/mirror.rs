@@ -147,6 +147,32 @@ pub const THE_ENVELOPED_QUEUE_READS: &[&str] = &["queue", "queue_failed"];
 //  The handle — D5
 // ──────────────────────────────────────────────────────────────────────────
 
+/// A drawn row's name and status ([`Handle::briefs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Brief {
+    pub name: Option<String>,
+    pub state: String,
+    pub executing: bool,
+    pub unread: u64,
+}
+
+/// One page of `threads/cauldron-list` ([`Handle::page`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListPage {
+    pub total: u64,
+    pub from: u64,
+    pub entries: Vec<ListEntry>,
+}
+
+/// One entry of a page: a thread, the stamp it is ordered by, and whether
+/// he has spoken in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub id: String,
+    pub at: Option<DateTime<Utc>>,
+    pub spoken: bool,
+}
+
 /// **WHAT THE FACE HOLDS**, and a drop-in for the `transport::Handle` it
 /// replaces: `is_live`, `queued`, and one door for each thing the face can say.
 ///
@@ -187,6 +213,82 @@ impl Handle {
     /// Read the mirror under the one lock.
     pub fn read<T>(&self, f: impl FnOnce(&held::Held) -> T) -> T {
         self.seam.read(f)
+    }
+
+    /// **DOES THIS DAEMON SERVE `threads/cauldron-list`?** `None` until its
+    /// `shapes/list` was learned; then whether it named the shape.
+    pub fn lists_threads(&self) -> Option<bool> {
+        self.read(|h| h.learned.then(|| h.mirror(held::CAULDRON_LIST).is_some_and(|m| m.contract().is_some())))
+    }
+
+    /// Hold one page of `threads/cauldron-list` (its key is the page).
+    pub async fn hold_page(&self, key: &str) {
+        crate::diag!("shape", "HOLD shape={} key={key}", held::CAULDRON_LIST);
+        self.seam.hold(held::CAULDRON_LIST, key).await;
+    }
+
+    /// Let one page go.
+    pub async fn release_page(&self, key: &str) {
+        self.seam.release(held::CAULDRON_LIST, key).await;
+    }
+
+    /// One held page as the daemon answered it: `(total, from, entries)`,
+    /// each entry `(id, at, spoken)`; `None` before it has answered.
+    pub fn page(&self, key: &str) -> Option<ListPage> {
+        self.read(|h| {
+            let m = h.mirror(held::CAULDRON_LIST)?;
+            let row = m.row(key);
+            let total = row.get("total")?.as_u64()?;
+            let from = row.get("from").and_then(Value::as_u64).unwrap_or(0);
+            let entries = row
+                .get("threads")?
+                .as_array()?
+                .iter()
+                .filter_map(|e| {
+                    let id = e.get("id")?.as_str()?.to_string();
+                    let at = e.get("at").and_then(Value::as_str).and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+                    Some(ListEntry { id, at, spoken: e.get("spoken").and_then(Value::as_bool).unwrap_or(false) })
+                })
+                .collect();
+            Some(ListPage { total, from, entries })
+        })
+    }
+
+    /// **THE DRAWN ROWS' NAMES AND STATUS**, off the `threads` rows this face
+    /// holds for them, in ONE read of the mirror (DF2i F1/F4): what a list
+    /// row needs, without putting the rows in the store's projection.
+    /// **THE MESSAGES WAITING IN A THREAD'S QUEUE**, by id, off its `queue`
+    /// cell (DF3i F2); empty when the cell is not known.
+    pub fn waiting(&self, id: &str) -> Vec<u64> {
+        self.read(|h| {
+            view::queue(h, id)
+                .known()
+                .map(|q| q.into_iter().filter(|m| m.state == seam::inventory::threads::queue::state::WAITING).map(|m| m.message_id).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn briefs(&self, ids: &[String]) -> std::collections::HashMap<String, Brief> {
+        self.read(|h| {
+            ids.iter()
+                .filter_map(|id| {
+                    let status = view::status(h, id).known()?;
+                    let name = view::app_payload(h, id, SUMMARY_EVENT_TYPE)
+                        .known()
+                        .and_then(|p| p.get("summary").and_then(Value::as_str).map(str::to_string))
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| view::title(h, id).known().flatten());
+                    let unread = h.mirror(held::THREADS).and_then(|m| m.row(id).get("unread").and_then(Value::as_u64)).unwrap_or(0);
+                    Some((id.clone(), Brief { name, state: status.state.clone(), executing: status.executing, unread }))
+                })
+                .collect()
+        })
+    }
+
+    /// Let one hold on a thread's row go (the last holder's release sends
+    /// the keyed `unsubscribe`).
+    pub async fn release_thread(&self, id: &str) {
+        self.seam.release(held::THREADS, id).await;
     }
 
     /// Hold one thread's row, so its cells arrive. Idempotent.
@@ -339,6 +441,10 @@ impl Handle {
                     .await
             }
             Verb::Cancel { thread } => self.cancel(&thread, via).await,
+            Verb::QueueCancel { thread, message_id } => {
+                crate::diag!("cancel", "SEND thread={thread} verb=queue_cancel message_id={message_id} via={via:?}");
+                seam::commands::queue_cancel(&self.seam, &thread, message_id).await.map_err(refusal)
+            }
             Verb::Create {
                 thread,
                 settings,
@@ -856,12 +962,16 @@ pub fn check_ports() -> Result<(), String> {
 /// carries no state on its events — every subscriber reads the mirror when it
 /// wakes — which is why a `Lagged` here needs no handler: a missed wake-up is a
 /// missed wake-up, and the next one reads the same mirror.
+/// The shortest interval between two projections of the seam (see `forward`).
+pub const PACE: std::time::Duration = std::time::Duration::from_millis(25);
+
 async fn forward(seam: Arc<Seam>, tx: mpsc::Sender<TransportEvent>, bodies: Bodies) {
     let mut rx = seam.events();
     let mut p = Projection::default();
     let tried: Tried = Tried::default();
+    let mut last = tokio::time::Instant::now() - PACE;
     loop {
-        let e = match rx.recv().await {
+        let mut e = match rx.recv().await {
             Ok(e) => Some(e),
             // Not a hole. A wake-up carries no fact, so the only cost of a
             // dropped one is latency, and the re-projection below repairs it.
@@ -871,6 +981,24 @@ async fn forward(seam: Arc<Seam>, tx: mpsc::Sender<TransportEvent>, bodies: Bodi
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
+        // **AT MOST ONE PROJECTION PER [`PACE`]** (DF2i F4, measured against
+        // a real daemon streaming 100 changes a second: every frame woke a
+        // projection that takes the seam's one lock several times, and the
+        // face's tick waited behind them — a 24.7 ms frame). The wake-ups that
+        // arrive meanwhile are drained: each carries no fact (`step` reads
+        // the event only to log it), so one projection after them sees all.
+        let since = last.elapsed();
+        if since < PACE {
+            tokio::time::sleep(PACE - since).await;
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => e = None,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
+            }
+        }
+        last = tokio::time::Instant::now();
         // **HOLD BEFORE PROJECTING.** A key the window named for the first
         // time is subscribed here and projected on the next wake-up, which is
         // the right order: `Holding::NotAsked` is not a fact about a thread and
@@ -2012,6 +2140,10 @@ fn header_row(h: &held::Held, id: &str) -> Value {
         if let Some(a) = s.get("metadata").and_then(|m| m.get("agent")).and_then(Value::as_str) {
             r["agent"] = json!(a);
         }
+        // **WHAT IT RUNS WITH** (N3i B1): the daemon's own `permission_mode`
+        // for this thread (`null`: its default, permissions skipped), so a
+        // face says what the daemon applies, never what the face asked.
+        r["permission_mode"] = s.get("permission_mode").cloned().unwrap_or(Value::Null);
     }
     r
 }
@@ -2799,6 +2931,30 @@ mod tests {
         s.write(|h| h.fold(&named_export("t2", json!({}), Value::Null, None)));
         let row = s.read(|h| header_row(h, "t2"));
         assert!(row.get("name").is_none(), "an unnamed thread was given a name: {row}");
+    }
+
+    /// **N3i B1: WHAT IT RUNS WITH, AS THE DAEMON SAYS** — the settings
+    /// cell's `permission_mode` reaches the row (`null`: the daemon's
+    /// default, permissions skipped), and so the store and the header.
+    #[tokio::test]
+    async fn the_row_carries_the_daemons_permission_mode() {
+        let (s, _) = seeded(&[fx::recent_export(&[("p", 0, 0), ("q", 0, 0)])]);
+        for id in ["p", "q"] {
+            hold(&s, held::THREADS, id);
+        }
+        s.write(|h| {
+            h.fold(&named_export("p", json!({}), json!({"app_id": "harness-tui", "permission_mode": "plan"}), None));
+            h.fold(&named_export("q", json!({}), json!({"app_id": "harness-tui"}), None));
+        });
+        let (p, q) = s.read(|h| (header_row(h, "p"), header_row(h, "q")));
+        assert_eq!(p["permission_mode"], json!("plan"), "{p}");
+        assert_eq!(q["permission_mode"], Value::Null, "{q}");
+        let mut store = crate::store::Store::new("test".into(), "/home/x".into());
+        store.apply(crate::transport::TransportEvent::Threads { rows: vec![p, q], capped: false }, chrono::Utc::now());
+        assert_eq!(store.permission_of("p"), Some(Some("plan")));
+        assert_eq!(store.permission_of("q"), Some(None), "the daemon's default is said, not guessed");
+        assert_eq!(crate::cauldron::settings::permission_mode_word(Some("acceptEdits")), "accept edits");
+        assert_eq!(crate::cauldron::settings::permission_mode_word(None), "bypass");
     }
 
     /// **WHO STARTED IT: `app_id` AND AN AGENT'S TAG, AND `identity` ONLY ONCE

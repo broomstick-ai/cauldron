@@ -11,9 +11,11 @@ spine = { path = "../spine" }
 # The connections `spine::offline` opens, named in the change feed's and
 # the cursor's signatures (one connection per store for a whole call);
 # also a plain reader holding the store's log open, for the erasure tests.
-# The version spine already links. Also a plain read-only look at a spine's
-# halted flag (`merge::stuck`), without the private copy
-# `spine::offline::read_only_connection` makes.
+# The version spine already links. Also `reads::span_index` / `span_window`:
+# a few set-based queries on the pool and the spine through
+# `spine::offline::read_only_connection` (so the types are spine's own); and
+# a plain read-only look at a spine's halted flag (`merge::stuck`), without
+# the private copy `spine::offline::read_only_connection` makes.
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

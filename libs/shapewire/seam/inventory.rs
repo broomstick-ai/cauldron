@@ -7,8 +7,8 @@
 //! file and `inventory.json` are the same surface at the same commit, and names
 //! the field that moved when they are not.
 //!
-//! Read from `cauldron` at **`eeaa739`**
-//! (eeaa739617ce5c8655bc45c8dff45a9795947eeb), via `declared:cargo run -p threads --bin shapes-manifest`.
+//! Read from `cauldron` at **`8d5856d`**
+//! (8d5856dd9902293104e97af980931ea18dbae362), via `declared:cargo run -p threads --bin shapes-manifest`.
 //!
 //! ## What is here, and what a missing name looks like
 //!
@@ -39,10 +39,10 @@ pub const SOURCE_REPO: &str = "cauldron";
 /// **THE COMMIT THIS SURFACE IS.** `mod.rs`'s `SHAPE_VERSION` carries the short
 /// form of the same commit, and `seamdiff --inventory` asserts all three agree:
 /// this const, `inventory.json`'s `source_commit`, and that stamp.
-pub const SOURCE_COMMIT: &str = "eeaa739617ce5c8655bc45c8dff45a9795947eeb";
+pub const SOURCE_COMMIT: &str = "8d5856dd9902293104e97af980931ea18dbae362";
 
 /// The short form, as `SHAPE_VERSION` spells it.
-pub const SOURCE_COMMIT_SHORT: &str = "eeaa739";
+pub const SOURCE_COMMIT_SHORT: &str = "8d5856d";
 
 /// **EVERY METHOD THE PRODUCER DISPATCHES**, as templates, in its own spelling —
 /// `CHASSIS_METHODS` u `WS_METHODS`. The machine-readable twin of [`methods`].
@@ -111,7 +111,7 @@ pub const METHODS: &[&str] = &[
 ];
 
 /// **EVERY SHAPE THE PRODUCER SERVES.** One module below carries each one's cells.
-pub const SHAPES: &[&str] = &["accounts", "accounts/gauge-history", "boot", "heartbeat", "narration", "threads", "threads/log", "threads/non-idle", "threads/recent-updates", "threads/recent-visits", "threads/summary", "warnings"];
+pub const SHAPES: &[&str] = &["accounts", "accounts/gauge-history", "boot", "heartbeat", "narration", "threads", "threads/cauldron-list", "threads/log", "threads/non-idle", "threads/recent-updates", "threads/recent-visits", "threads/summary", "warnings"];
 
 /// **ONE CONST PER METHOD, SEALED.** A name that is not in here cannot be
 /// requested: `Link::request` takes a `Dialed`, and `Method::at` is the only
@@ -859,6 +859,52 @@ pub mod threads {
             pub const USER_MESSAGE: &str = "user_message";
             pub const ASSISTANT_TEXT: &str = "assistant_text";
         }
+    }
+}
+
+/// **SHAPE `threads/cauldron-list`** — contract v1, serves [1].
+///
+/// Per-key cells: total, from, threads.
+///
+/// Shape-level cells: shape_version, order, max_page.
+///
+/// A cell that is not named above is a cell no export will ever carry.
+pub mod threads_cauldron_list {
+    use super::Carried;
+
+    /// The shape's name on the wire. `held.rs`'s shape const is this one.
+    pub const SHAPE: &str = "threads/cauldron-list";
+
+    /// Every per-key cell the producer declares (`Shape::CELLS`).
+    pub const CELLS: &[&str] = &["total", "from", "threads"];
+
+    /// Every shape-level cell the producer declares (`Shape::SHARED`).
+    pub const SHARED: &[&str] = &["shape_version", "order", "max_page"];
+
+    // ── the per-key cells ──
+    /// `total` — `scalar:Int`, required.
+    pub const TOTAL: Carried = Carried::__declared(SHAPE, "total", false);
+    /// `from` — `scalar:Int`, required.
+    pub const FROM: Carried = Carried::__declared(SHAPE, "from", false);
+    /// `threads` — `list<struct:ListedThread>`, required.
+    pub const THREADS: Carried = Carried::__declared(SHAPE, "threads", false);
+
+    // ── the shape-level cells ──
+    /// `shape_version` — `scalar:Int`, required.
+    pub const SHAPE_VERSION: Carried = Carried::__declared(SHAPE, "shape_version", true);
+    /// `order` — `scalar:Str`, required.
+    pub const ORDER: Carried = Carried::__declared(SHAPE, "order", true);
+    /// `max_page` — `scalar:Int`, required.
+    pub const MAX_PAGE: Carried = Carried::__declared(SHAPE, "max_page", true);
+
+    /// Cell `threads` — `list<struct:ListedThread>`.
+    /// Its declared fields: id, at, spoken.
+    pub mod threads {
+        /// Every field the producer declares on this cell.
+        pub const FIELDS: &[&str] = &["id", "at", "spoken"];
+        pub const ID: &str = "id";
+        pub const AT: &str = "at";
+        pub const SPOKEN: &str = "spoken";
     }
 }
 

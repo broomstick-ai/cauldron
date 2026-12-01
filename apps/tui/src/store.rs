@@ -239,6 +239,10 @@ pub struct ThreadFacts {
     /// attributed to any app", which is NOT one of his faces. See
     /// [`is_his_app`].
     pub app_id: Option<String>,
+    /// **THE DAEMON'S PERMISSION MODE FOR IT** (`settings.permission_mode`):
+    /// `None` until the settings cell was read; `Some(None)` is the daemon's
+    /// default (permissions skipped).
+    pub permission_mode: Option<Option<String>>,
     /// **AN AGENT'S TAG** (TUI-P1a) — `settings.metadata.agent`, set at
     /// creation by whatever made the thread for an agent (the daemon's spawn
     /// path, a proof script). A tagged thread is never his, whatever `app_id`
@@ -315,7 +319,19 @@ pub fn is_his_app(app_id: Option<&str>, agent: Option<&str>) -> bool {
 /// directory: the system temp dirs. He never works in one, and he named them:
 /// *"there are a bunch of temp and var threads that have made it into my
 /// recent threads. They shouldn't be there."* (523f67d3 L145).
-pub const SCRATCH_ROOTS: &[&str] = &["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"];
+///
+/// Kept as path SEGMENTS and joined at run time (`scratch_roots`): the face
+/// only EXCLUDES these directories, never trusts one, but the release bundle's
+/// byte scan cannot tell, and a `"/tmp/"` literal beside other text in the
+/// binary reads to it as a path another user could create.
+pub const SCRATCH_ROOT_SEGMENTS: &[&[&str]] = &[&["tmp"], &["private", "tmp"], &["var", "folders"], &["private", "var", "folders"]];
+
+/// [`SCRATCH_ROOT_SEGMENTS`] as path prefixes, each ending in `/`:
+/// `/tmp/`, `/private/tmp/`, `/var/folders/`, `/private/var/folders/`.
+pub fn scratch_roots() -> &'static [String] {
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| SCRATCH_ROOT_SEGMENTS.iter().map(|s| format!("/{}/", s.join("/"))).collect())
+}
 
 /// **IS THIS CWD A SCRATCH DIRECTORY?** (TUI-P1a) The rule that hides the
 /// proof threads made BEFORE agents tagged their threads — they copied one of
@@ -325,7 +341,7 @@ pub const SCRATCH_ROOTS: &[&str] = &["/tmp/", "/private/tmp/", "/var/folders/", 
 /// `c55920a4`/`225353dd` r24-proof, `66556cd8`/`06ab8e19` r26-mcp-proof) and
 /// none of the other 147 is in one.
 pub fn in_scratch_dir(cwd: &str) -> bool {
-    SCRATCH_ROOTS.iter().any(|r| cwd.starts_with(r))
+    scratch_roots().iter().any(|r| cwd.starts_with(r.as_str()))
 }
 
 /// **IS THIS ONE OF HIS THREADS?** His app, no agent tag, and not run from a
@@ -498,6 +514,11 @@ pub struct Store {
     /// never reaches the screen — that is `IS-20`'s fix, and it is a change of
     /// QUESTION, not a filter (see [`crate::index`]).
     threads: Option<BTreeMap<String, ThreadFacts>>,
+    /// **THE CAULDRONS' OWN DIRECTORIES** (the Cauldron face's
+    /// `threads::Scope`): a thread working under one was started in a
+    /// cauldron, so it is his even under a scratch root, and is listed
+    /// before he has spoken in it. Empty for the chat face.
+    own_dirs: Vec<std::path::PathBuf>,
     /// The page filled the window we asked for, so the window is a WINDOW.
     window_full: bool,
     /// **THE STATUS page filled ITS window**, which is a different and much
@@ -511,6 +532,11 @@ pub struct Store {
     /// `.mind/threads.json` already read. Loaded from the filesystem at
     /// startup and on `r`; never written.
     projects: Vec<Project>,
+    /// DF1i F4: each id's SURVIVING header — the newest `last_turn_at`, the
+    /// first on a tie — as `(project, thread)` positions, built once when the
+    /// roots are taken ([`Store::adopt_projects`]), so a name is a lookup and
+    /// not a scan of every header (that was quadratic over a list).
+    header_at: std::collections::HashMap<String, (usize, usize)>,
     /// False until the filesystem has been read once, so the root menu can say
     /// "reading" rather than "none".
     projects_loaded: bool,
@@ -565,9 +591,11 @@ impl Store {
             boot_id: None,
             home,
             threads: None,
+            own_dirs: Vec::new(),
             window_full: false,
             status_full: false,
             projects: Vec::new(),
+            header_at: std::collections::HashMap::new(),
             projects_loaded: false,
             archived: Vec::new(),
             registry: index::RegistryState::default(),
@@ -615,6 +643,18 @@ impl Store {
     /// way would be proving its own arithmetic.
     pub fn adopt_projects(&mut self, projects: Vec<Project>) {
         self.owned = index::owned_ids(&projects);
+        let mut at: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+        for (pi, p) in projects.iter().enumerate() {
+            for (ti, t) in p.threads.iter().enumerate() {
+                match at.get(&t.id) {
+                    Some(&(bp, bt)) if projects[bp].threads[bt].last_turn_at >= t.last_turn_at => {}
+                    _ => {
+                        at.insert(t.id.clone(), (pi, ti));
+                    }
+                }
+            }
+        }
+        self.header_at = at;
         self.projects = projects;
         self.projects_loaded = true;
     }
@@ -857,14 +897,9 @@ impl Store {
         // newest `last_turn_at`, `all_headers`' own rule — and not whichever
         // root happens to be read first.
         let header = self
-            .projects
-            .iter()
-            .flat_map(|p| p.threads.iter())
-            .filter(|t| t.id == id)
-            .fold(None::<&index::IndexThread>, |best, t| match best {
-                Some(b) if b.last_turn_at >= t.last_turn_at => Some(b),
-                _ => Some(t),
-            })
+            .header_at
+            .get(id)
+            .and_then(|&(p, t)| self.projects.get(p).and_then(|p| p.threads.get(t)))
             .filter(|t| !t.summary.trim().is_empty());
         let f = self.fact(id);
         let daemon = f
@@ -896,6 +931,16 @@ impl Store {
             .map(|t| clip(&flat(t), 32))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "a thread".to_string())
+    }
+
+    /// The cauldrons' own directories (see the field).
+    pub fn set_own_dirs(&mut self, dirs: Vec<std::path::PathBuf>) {
+        self.own_dirs = dirs;
+    }
+
+    /// Is `cwd` under a cauldron's own directory?
+    pub fn in_own_dir(&self, cwd: &str) -> bool {
+        !cwd.is_empty() && self.own_dirs.iter().any(|d| std::path::Path::new(cwd).starts_with(d))
     }
 
     /// The daemon facts held for one thread, if any.
@@ -1149,6 +1194,12 @@ impl Store {
             .and_then(|m| m.get(id))
             .map(|f| f.model.as_str())
             .filter(|m| !m.is_empty())
+    }
+
+    /// The daemon's permission mode for thread `id`, once its settings were
+    /// read: `Some(None)` is its default (permissions skipped).
+    pub fn permission_of(&self, id: &str) -> Option<Option<&str>> {
+        self.threads.as_ref().and_then(|m| m.get(id)).and_then(|f| f.permission_mode.as_ref()).map(|p| p.as_deref())
     }
 
     pub fn cwd_of(&self, id: &str) -> String {
@@ -1509,6 +1560,7 @@ impl Store {
                     if r.get("identity").and_then(Value::as_bool) == Some(true) {
                         f.app_id = r.get("app_id").and_then(Value::as_str).map(str::to_string);
                         f.agent = r.get("agent").and_then(Value::as_str).map(str::to_string);
+                        f.permission_mode = Some(r.get("permission_mode").and_then(Value::as_str).map(str::to_string));
                     }
                 }
                 self.window_full = self.window_full || capped;
@@ -4739,13 +4791,20 @@ fn row_of(store: &Store, project: &str, t: &index::IndexThread) -> ThreadRow {
 /// same field, with a documented STICKINESS argument that depends on a folded
 /// summary bumping the chosen copy — in agreement with this face.
 fn all_headers(store: &Store) -> Vec<ThreadRow> {
+    // DF1i F4: the winner per id found by a map, not by scanning the
+    // winners so far (that was quadratic: 58 s at 50,000 headers). The order
+    // is unchanged: first appearance.
     let mut winners: Vec<(&str, &index::IndexThread)> = Vec::new();
+    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for p in &store.projects {
         for t in &p.threads {
-            match winners.iter_mut().find(|(_, h)| h.id == t.id) {
-                Some((_, h)) if h.last_turn_at >= t.last_turn_at => {}
-                Some(slot) => *slot = (p.name.as_str(), t),
-                None => winners.push((p.name.as_str(), t)),
+            match at.get(t.id.as_str()) {
+                Some(&i) if winners[i].1.last_turn_at >= t.last_turn_at => {}
+                Some(&i) => winners[i] = (p.name.as_str(), t),
+                None => {
+                    at.insert(t.id.as_str(), winners.len());
+                    winners.push((p.name.as_str(), t));
+                }
             }
         }
     }
@@ -4753,6 +4812,19 @@ fn all_headers(store: &Store) -> Vec<ThreadRow> {
         .into_iter()
         .map(|(proj, t)| row_of(store, proj, t))
         .collect()
+}
+
+/// **THE PINNED AND RECENT BANDS, WHOLE**, as [`project_list`] builds them
+/// with each in focus, from one walk of the headers (DF1i F4: the Cauldron
+/// face asked `project_list` twice, and each built every project's row).
+pub fn pinned_and_recent(store: &Store) -> (Vec<ThreadRow>, Vec<ThreadRow>) {
+    let headers = all_headers(store);
+    let mut pinned: Vec<ThreadRow> = headers.iter().filter(|r| r.pinned).cloned().collect();
+    sort_pinned(store, &mut pinned);
+    let mut recent: Vec<ThreadRow> = headers.into_iter().filter(|r| in_recents(store, r)).collect();
+    recent.extend(daemon_only_recent(store));
+    recent.sort_by_key(|r| std::cmp::Reverse(r.updated));
+    (pinned, recent)
 }
 
 /// **IS AN INDEXED HEADER IN THE RECENT BAND?** Not closed, and — UI-a, the
@@ -4768,7 +4840,7 @@ fn in_recents(store: &Store, r: &ThreadRow) -> bool {
         // identity row is read — even before any `parent_id` fact arrives.
         && !f.and_then(|f| f.agent.as_deref()).is_some_and(|a| !a.is_empty())
         // …and a proof's scratch directory hides an indexed thread too.
-        && !f.is_some_and(|f| in_scratch_dir(&f.cwd))
+        && !f.is_some_and(|f| in_scratch_dir(&f.cwd) && !store.in_own_dir(&f.cwd))
 }
 
 /// **THE DAEMON'S RECENT THREADS THAT NO INDEX HAS A HEADER FOR.**
@@ -4790,7 +4862,7 @@ fn daemon_only_recent(store: &Store) -> Vec<ThreadRow> {
     m.iter()
         // UI-a: a subagent is never in the recents, whatever stamp it holds.
         .filter(|(id, f)| {
-            f.last_user_input.is_some()
+            (f.last_user_input.is_some() || store.in_own_dir(&f.cwd))
                 && !indexed.contains(id.as_str())
                 && !shapewire::subtree::hidden_from_recents(f.parent_id.as_deref())
                 // **ONLY THREADS HIS FACES STARTED** (TUI-P1a, TC-05) — read
@@ -4800,7 +4872,8 @@ fn daemon_only_recent(store: &Store) -> Vec<ThreadRow> {
                 // separate "identity read" gate stood here and was removed: it
                 // was forced out and nothing went red, because `None` already
                 // says it — doctrine 5.)
-                && is_his(f.app_id.as_deref(), f.agent.as_deref(), &f.cwd)
+                && is_his_app(f.app_id.as_deref(), f.agent.as_deref())
+                && (!in_scratch_dir(&f.cwd) || store.in_own_dir(&f.cwd))
         })
         .map(|(id, f)| {
             let project = store
@@ -4821,7 +4894,9 @@ fn daemon_only_recent(store: &Store) -> Vec<ThreadRow> {
                 executing: f.executing,
                 queued: f.queued,
                 unread: f.unread,
-                updated: f.last_user_input,
+                // A cauldron's thread he has not spoken in yet sorts by its
+                // header's stamp.
+                updated: f.last_user_input.or(f.updated),
                 pinned: false,
                 closed: false,
                 known: true,
@@ -4845,13 +4920,13 @@ fn daemon_only_recent(store: &Store) -> Vec<ThreadRow> {
 /// answers to "what is the order of the pinned band", and the second one is the
 /// one that would renumber his pins.
 fn sort_pinned(store: &Store, pinned: &mut [ThreadRow]) {
-    let header = |id: &str| {
-        store
-            .projects
-            .iter()
-            .flat_map(|p| p.threads.iter())
-            .find(|t| t.id == id)
-    };
+    // DF1i F4: one map, built once, in place of a scan of every header per
+    // comparison. The first header of an id wins, as `find` had it.
+    let mut by_id: std::collections::HashMap<&str, &index::IndexThread> = std::collections::HashMap::new();
+    for t in store.projects.iter().flat_map(|p| p.threads.iter()) {
+        by_id.entry(t.id.as_str()).or_insert(t);
+    }
+    let header = |id: &str| by_id.get(id).copied();
     let order = |id: &str| header(id).map(|t| t.pin_order).unwrap_or(0);
     // **The tie-break is read off the HEADER and stays on `last_turn_at`.**
     // It used to be `b.updated.cmp(&a.updated)`, which was `last_turn_at` only

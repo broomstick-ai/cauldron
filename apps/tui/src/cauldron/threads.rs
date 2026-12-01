@@ -76,6 +76,61 @@ pub struct Thread {
     pub age: String,
     pub pinned: bool,
     pub archived: bool,
+    /// In no cauldron (see [`Scope`]): listed under Unassigned.
+    pub unassigned: bool,
+}
+
+/// **WHICH THREADS ARE THIS CAULDRON'S** (owner's report: "only show threads
+/// associated with a specific cauldron").
+///
+/// The association is the daemon's own `cwd` cell (`header.cwd` of the
+/// `threads` shape): a thread is a cauldron's when its working directory is
+/// under that cauldron's directory, [`Scope::dir`] (`<its data root>/workspace`).
+/// A thread started here is started
+/// there, so it belongs here. Under two cauldrons' directories, the deeper
+/// one has it. Under none — every thread made before this release, and any
+/// started elsewhere — it is UNASSIGNED, listed in its own band in every
+/// cauldron, never hidden. The face keeps no list of its own: what a thread
+/// belongs to is read off the daemon's row each time it is projected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    /// This cauldron's name.
+    pub name: String,
+    /// Where its threads work.
+    pub dir: PathBuf,
+    /// Every other cauldron of this root, with its directory.
+    pub others: Vec<(String, PathBuf)>,
+}
+
+/// Who owns a thread whose working directory is `cwd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    This,
+    Other(String),
+    Unassigned,
+}
+
+impl Scope {
+    pub fn owner(&self, cwd: &str) -> Owner {
+        if cwd.trim().is_empty() {
+            return Owner::Unassigned;
+        }
+        let cwd = std::path::Path::new(cwd);
+        let mut best: Option<(usize, Owner)> = None;
+        let mut consider = |dir: &std::path::Path, who: Owner| {
+            if cwd.starts_with(dir) {
+                let depth = dir.components().count();
+                if best.as_ref().map_or(true, |(d, _)| depth > *d) {
+                    best = Some((depth, who));
+                }
+            }
+        };
+        consider(&self.dir, Owner::This);
+        for (n, d) in &self.others {
+            consider(d, Owner::Other(n.clone()));
+        }
+        best.map(|(_, o)| o).unwrap_or(Owner::Unassigned)
+    }
 }
 
 /// A subagent of the open thread: a MANAGED child, a thread of its own
@@ -152,6 +207,131 @@ fn block_of(b: &tui_render::Block, agents: &[SubagentRow]) -> Block {
     }
 }
 
+/// **WORK IN FLIGHT ON A THREAD** (DF2i F2): a turn executing, a turn
+/// waiting to retry or parked, a message queued — everything the daemon's
+/// `cancel` stops. Read off the daemon's own status cell and queue count.
+pub fn work_of(store: &crate::store::Store, id: &str, stopped: &HashSet<String>) -> Option<String> {
+    let f = store.fact(id)?;
+    if f.executing {
+        return Some("running".into());
+    }
+    match f.state.as_str() {
+        w @ ("active" | "retrying" | "parked" | "queued") => return Some(w.to_string()),
+        _ => {}
+    }
+    if let tui_render::Known::Known(n) = f.queued {
+        if n > 0 {
+            return Some("queued".into());
+        }
+    }
+    // **ITS CHILDREN'S WORK IS ITS WORK TOO** (DF3i F3, DF4i F3-a): the
+    // daemon's `cancel` on a thread cancels its whole managed subtree, so ^C
+    // in a parent stops children that are running, waiting to retry, parked
+    // or queued, exactly as it stops the thread's own. Running descendants
+    // at every depth come from `rolled`; the direct children's other states
+    // from each child's own row.
+    let running = f.rolled.as_ref().map(|r| r.active_descendants).unwrap_or(0) as usize;
+    let mut waiting: Vec<String> = Vec::new();
+    if let Some(kids) = f.children.as_ref() {
+        for run in &kids.runs {
+            let Some(c) = store.fact(&run.id) else { continue };
+            if c.executing {
+                continue; // counted in `running`
+            }
+            // **A CHILD A ^C STOPPED IS NOT WORK** (DF5i F3): its message
+            // rides its next turn, which nothing here starts; see
+            // [`stopped_of`] for what is said instead.
+            if stopped.contains(&run.id) {
+                continue;
+            }
+            match c.state.as_str() {
+                w @ ("retrying" | "parked" | "queued") => waiting.push(w.to_string()),
+                _ => {
+                    if let tui_render::Known::Known(n) = c.queued {
+                        if n > 0 {
+                            waiting.push("queued".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let n = running + waiting.len();
+    if n == 0 {
+        return None;
+    }
+    let word = if waiting.is_empty() {
+        "running".to_string()
+    } else if running == 0 && waiting.iter().all(|w| *w == waiting[0]) {
+        waiting[0].clone()
+    } else {
+        "at work".to_string()
+    };
+    Some(if n == 1 { format!("1 child {word}") } else { format!("{n} children {word}") })
+}
+
+/// **WHETHER A CHILD IS AT WORK NOW** (DF6i N2): running, or waiting to
+/// retry, parked or queued — what [`work_of`] counts for a direct child.
+pub fn child_at_work(store: &crate::store::Store, id: &str) -> bool {
+    let Some(c) = store.fact(id) else { return false };
+    c.executing
+        || matches!(c.state.as_str(), "active" | "retrying" | "parked" | "queued")
+        || matches!(c.queued, tui_render::Known::Known(n) if n > 0)
+}
+
+/// **THE DIRECT CHILDREN A ^C STOPPED, SAID AS SUCH** (DF5i F3): a child
+/// cancelled while it retried reads `queued`, its message riding its next
+/// turn. It is not work ^C can stop (another cancel changes nothing), so it
+/// is named for what happened: "1 child cancelled · its message waits".
+pub fn stopped_of(store: &crate::store::Store, id: &str, stopped: &HashSet<String>) -> Option<String> {
+    let kids = store.fact(id)?.children.as_ref()?;
+    let mut n = 0usize;
+    let mut waiting = 0usize;
+    for run in &kids.runs {
+        if !stopped.contains(&run.id) {
+            continue;
+        }
+        let Some(c) = store.fact(&run.id) else { continue };
+        if c.executing {
+            continue;
+        }
+        n += 1;
+        let held = c.state == "queued" || matches!(c.queued, tui_render::Known::Known(q) if q > 0);
+        if held {
+            waiting += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let who = if n == 1 { "1 child cancelled".to_string() } else { format!("{n} children cancelled") };
+    Some(match waiting {
+        0 => who,
+        1 if n == 1 => format!("{who} · its message waits for its next turn"),
+        w => format!("{who} · {w} messages wait for their next turn"),
+    })
+}
+
+/// **THE `threads/cauldron-list` KEY** of band `b`'s page `page` for scope
+/// `sc`: Recent is `under` this cauldron's directory; Unassigned is
+/// `outside` every cauldron's, scratch roots left out; both only his faces'
+/// threads (`HIS_APPS`). One compact JSON object (its specification is in
+/// `services/threads/src/shapes/cauldron_list.rs`).
+pub fn page_key_for(sc: &Scope, b: ListBand, page: usize) -> String {
+    let mut k = match b {
+        ListBand::Mine => serde_json::json!({"v": 1, "under": sc.dir}),
+        ListBand::Unassigned => {
+            let dirs: Vec<&std::path::Path> = std::iter::once(sc.dir.as_path()).chain(sc.others.iter().map(|(_, d)| d.as_path())).collect();
+            let scratch: Vec<&str> = crate::store::scratch_roots().iter().map(|r| r.trim_end_matches('/')).collect();
+            serde_json::json!({"v": 1, "outside": dirs, "except_under": scratch})
+        }
+    };
+    k["apps"] = serde_json::json!(crate::store::HIS_APPS);
+    k["from"] = serde_json::json!(page * PAGE);
+    k["count"] = serde_json::json!(PAGE);
+    k.to_string()
+}
+
 /// `3m`, `2h`, `5d` since `t`; empty when the daemon has not said.
 fn age(t: Option<DateTime<Utc>>) -> String {
     let Some(t) = t else { return String::new() };
@@ -195,23 +375,107 @@ pub enum TFocus {
 /// One selectable row of the thread list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LItem {
-    /// A band: `pinned`, `recent` or `archived`.
+    /// The list's first row, `+ new thread` (issue #29): → or Enter (or `n`
+    /// anywhere on the list) asks for a new thread's name and model.
+    New,
+    /// A band: `pinned`, `recent`, `archived` or `unassigned`.
     Band(String),
     /// A thread, by its id.
     Thread(String),
+    /// A position of a listed band whose page has not answered yet.
+    Pending(ListBand, usize),
 }
+
+/// The band of threads that are in no cauldron.
+pub const UNASSIGNED: &str = "unassigned";
+
+/// What the list says against a daemon without `threads/cauldron-list`
+/// (DF2i F1): it shows what that daemon can — its newest threads and the
+/// index files — and says the rest cannot be listed.
+pub const NO_LISTING: &str = "older threads cannot be shown by this daemon";
+
+/// What the Unassigned band says of itself, under its rows.
+pub const UNASSIGNED_NOTE: &str =
+    "threads whose directory is in no cauldron: started before cauldrons kept their own threads, or elsewhere";
 
 /// What a key asked of the connection; [`settle`] does it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Want {
     Open(String),
     Send(String, String),
+    /// `+ new thread`: raise the box that names it and says its model.
+    New,
 }
 
 /// A laid-out page: its lines, and the line range of each selectable thing.
 pub struct Laid<T> {
     pub lines: Vec<Line<'static>>,
     pub items: Vec<(std::ops::Range<usize>, T)>,
+}
+
+/// What one line of the list is ([`Threads::layout`]).
+#[derive(Debug, Clone)]
+pub enum Src {
+    Said(String, Tone),
+    Blank,
+    NewRow,
+    Hint(String),
+    Note(&'static str),
+    /// `n` is `None` while the daemon has not said a count (DF3i): no count is drawn.
+    Band { key: String, name: &'static str, open: bool, n: Option<usize>, active: usize, unread: usize },
+    /// Row `i` of [`Threads::rows`] (the daemon's recents window).
+    Win(usize),
+    /// Position `pos` of a band the daemon lists (`threads/cauldron-list`).
+    Listed(ListBand, usize),
+}
+
+/// A band the daemon lists, a page at a time (DF2i F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ListBand {
+    /// This cauldron's root threads: its Recent band.
+    Mine,
+    /// The root threads of no cauldron.
+    Unassigned,
+}
+
+/// How many positions one page this face holds covers.
+pub const PAGE: usize = 100;
+
+/// What the daemon has answered of one listed band.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BandList {
+    /// The scope's root threads, once a page has answered.
+    pub total: Option<u64>,
+    /// The threads at the positions held, as drawn.
+    pub at: std::collections::BTreeMap<usize, Thread>,
+}
+
+/// The daemon's listing of this cauldron (DF2i F1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Whether the daemon serves `threads/cauldron-list`; `None` until known.
+    pub supported: Option<bool>,
+    pub mine: BandList,
+    pub unassigned: BandList,
+}
+
+impl Listing {
+    fn band(&self, b: ListBand) -> &BandList {
+        match b {
+            ListBand::Mine => &self.mine,
+            ListBand::Unassigned => &self.unassigned,
+        }
+    }
+}
+
+/// What a cached [`Layout`] was built from ([`Threads::layout`]).
+type LayoutKey = (u64, usize, String, bool, bool, usize, bool);
+
+/// The list's layout: a [`Src`] per line, and the selectable items.
+#[derive(Debug, Clone, Default)]
+pub struct Layout {
+    pub src: Vec<Src>,
+    pub items: Vec<(std::ops::Range<usize>, LItem)>,
 }
 
 /// The link, as the tab says it.
@@ -241,9 +505,35 @@ pub struct Threads {
     pub transcript: Vec<Block>,
     /// The open thread's subagents, projected from the store.
     pub agent_rows: Vec<Agent>,
-    /// The environment's project root (Q-T1): only threads under it are
-    /// listed. None lists every thread.
+    /// This cauldron's directory, where a thread started here works. None
+    /// (a face with no environment's settings): the chat face's bucket.
     pub root: Option<PathBuf>,
+    /// Which threads are this cauldron's ([`Scope`]). None lists every
+    /// thread, as before cauldrons kept their own.
+    pub scope: Option<Scope>,
+    /// DF2i F1: the daemon's listing of this cauldron's root threads and of
+    /// the threads of no cauldron, the pages this face holds.
+    pub listing: Listing,
+    /// The listed positions the last frame drew, as pages and thread ids:
+    /// what this face holds next ([`settle`]). The consumer owns its span.
+    span: std::cell::RefCell<(std::collections::BTreeSet<(ListBand, usize)>, std::collections::BTreeSet<String>)>,
+    /// DF1i F4: the list's layout, built once per change ([`Threads::gen`]),
+    /// never per frame or per key.
+    layout: std::cell::RefCell<Option<(LayoutKey, std::rc::Rc<Layout>)>>,
+    /// Moved by every change the list's layout depends on.
+    gen: u64,
+    /// The store was projected and nothing arrived since ([`settle_key`]).
+    pub projected: bool,
+    /// DF2i F2: what the open thread's daemon is doing that ^C can stop —
+    /// `running`, or its status word (`active`, `retrying`, `parked`,
+    /// `queued`), or `queued` for a message waiting — `None` when idle.
+    head_work: Option<String>,
+    /// DF5i F3: what a ^C stopped in the open thread's children, said
+    /// instead of counted as work ([`stopped_of`]).
+    head_stopped: Option<String>,
+    /// DF5i F3: the direct children a ^C on their parent stopped. One leaves
+    /// this set when it runs again (a new turn).
+    pub stopped: HashSet<String>,
     pub link: Link,
     /// Whether this connection's daemon EVER answered (REL-6e F3): a link
     /// that went down before it was reached has said nothing to show.
@@ -289,6 +579,24 @@ pub struct Threads {
     /// A draft owed to the journal, and since when (coalesced, 100 ms).
     draft_owed: Option<(String, std::time::Instant)>,
     wants: Vec<Want>,
+    /// **THE THREAD THIS FACE ASKED THE DAEMON TO MAKE**, by the id it
+    /// minted, and the model it asked for: opened when the daemon ACKS the
+    /// create, never on the send (a view over a refused create would be a
+    /// screen pretending to be a thread). Not the thread's state — the
+    /// daemon holds that; this is only which ack the face is waiting for.
+    pub pending_new: Option<(String, String)>,
+    /// The new-thread box's name and model choice while its create is
+    /// asked: a refusal reopens the box with them.
+    pub pending_box: Option<(String, Pick)>,
+    /// The models registered for local inference, for showing a thread's
+    /// model by its own name (`shown_model`).
+    pub locals: Vec<LocalModel>,
+    /// The open thread's model, as the daemon's `threads` row says it
+    /// (`Store::model_of`); empty before it has said.
+    pub head_model: String,
+    /// The open thread's permission mode, as the daemon's settings say it
+    /// (`Store::permission_of`); empty before it has said.
+    pub head_permissions: String,
 }
 
 /// **THE CAP ON THE FACE'S SUBAGENT CACHE** (REL-6a2, REL-6ab-I F5): how
@@ -344,6 +652,7 @@ impl Threads {
     /// transcript and its subagents. Once per batch, never per fact.
     pub fn refresh(&mut self, live: &Live) {
         let store = &live.store;
+        let was = self.link.clone();
         self.link = if live.is_up() {
             Link::Up
         } else if live.is_down() {
@@ -353,10 +662,28 @@ impl Threads {
         } else {
             Link::None
         };
+        if was != self.link || self.reached != live.was_reached() || self.why_not != live.why_not {
+            self.gen += 1;
+        }
         self.reached = live.was_reached();
         self.why_not = live.why_not.clone();
-        let rows = project(store, self.root.as_deref());
+        let rows = project(store, self.scope.as_ref());
+        if rows != self.rows {
+            self.gen += 1;
+        }
         self.rows = rows;
+        let _ = self.read_listing(live);
+        self.head_model = self.open.as_deref().and_then(|id| store.model_of(id)).unwrap_or_default().to_string();
+        // A stopped child that runs again is work again.
+        self.stopped.retain(|k| !store.fact(k).is_some_and(|c| c.executing || c.state == "active"));
+        self.head_work = self.open.as_deref().and_then(|id| work_of(store, id, &self.stopped));
+        self.head_stopped = self.open.as_deref().and_then(|id| stopped_of(store, id, &self.stopped));
+        self.head_permissions = self
+            .open
+            .as_deref()
+            .and_then(|id| store.permission_of(id))
+            .map(|p| format!("permissions {}", crate::cauldron::settings::permission_mode_word(p)))
+            .unwrap_or_default();
         self.head = self.open.as_deref().map(|id| {
             self.rows.iter().find(|r| r.id == id).cloned().unwrap_or_else(|| {
                 let shown = store.shown_word(id).unwrap_or_default();
@@ -370,9 +697,18 @@ impl Threads {
                     age: String::new(),
                     pinned: false,
                     archived: false,
+                    unassigned: false,
                 }
             })
         });
+        // **THE HEADER SAYS WHAT IT IS DOING** (DF3i F2): a daemon word of
+        // "idle" beside a message still waiting in the queue is replaced by
+        // the work the label names.
+        if let (Some(h), Some(w)) = (self.head.as_mut(), self.head_work.as_deref()) {
+            if h.state.is_empty() || h.state == "idle" {
+                h.state = w.to_string();
+            }
+        }
         // The direct (Task) subagents of whatever thread the store has open,
         // from the rows the mirror holds (the chat face's attribution).
         let here: Vec<SubagentRow> = match store.open_id() {
@@ -446,7 +782,7 @@ impl Threads {
 
     /// Unread across every thread that is not archived.
     pub fn unread(&self) -> usize {
-        self.rows.iter().filter(|t| !t.archived).map(|t| t.unread).sum()
+        self.rows.iter().filter(|t| !t.archived && !t.unassigned).map(|t| t.unread).sum()
     }
 
     pub fn active(&self) -> usize {
@@ -483,11 +819,12 @@ impl Threads {
     }
 
     fn band_open(&self, key: &str) -> bool {
-        let default = key != "archived";
+        let default = key != "archived" && key != UNASSIGNED;
         default ^ self.bands.contains(key)
     }
 
     fn set_band(&mut self, key: &str, open: bool) {
+        self.gen += 1;
         if open == self.band_open(key) {
             return;
         }
@@ -555,62 +892,323 @@ impl Threads {
 
     // ── the list ──
 
-    fn list_items(&self) -> Vec<(std::ops::Range<usize>, LItem)> {
-        self.list(100).items
+    /// What the open thread's daemon is doing that ^C can stop (DF2i F2).
+    pub fn work(&self) -> Option<&str> {
+        self.head_work.as_deref()
     }
 
-    /// The thread list: PINNED, RECENT and ARCHIVED, on the one band line.
-    /// No Projects band (REL-6: "with no Projects grouping").
-    pub fn list(&self, width: usize) -> Laid<LItem> {
-        let mut lines = Vec::new();
+    /// What a ^C stopped in the open thread's children (DF5i F3).
+    pub fn stopped_note(&self) -> Option<&str> {
+        self.head_stopped.as_deref()
+    }
+
+    /// **THE PAGE KEY** of band `b`'s page `page`, for this cauldron: the
+    /// `threads/cauldron-list` key the daemon reads (its specification is in
+    /// `services/threads/src/shapes/cauldron_list.rs`).
+    pub fn page_key(&self, b: ListBand, page: usize) -> Option<String> {
+        self.scope.as_ref().map(|sc| page_key_for(sc, b, page))
+    }
+
+    /// The pages and rows to hold: the first page of each band (its count)
+    /// and every page the last frame drew, plus the next; the thread rows it
+    /// drew.
+    pub fn span(&self) -> (Vec<String>, std::collections::BTreeSet<String>) {
+        let (pages, ids) = self.span.borrow().clone();
+        let mut want: std::collections::BTreeSet<(ListBand, usize)> = pages;
+        want.insert((ListBand::Mine, 0));
+        want.insert((ListBand::Unassigned, 0));
+        let keys = want.into_iter().filter_map(|(b, p)| self.page_key(b, p)).collect();
+        (keys, ids)
+    }
+
+    /// **READ THE PAGES THE DAEMON ANSWERED** into the listing (DF2i F1): the
+    /// count, and a [`Thread`] per held position, named and stated from the
+    /// `threads` rows this face holds for them (so a rename or a new turn
+    /// shows in place).
+    fn read_listing(&mut self, live: &Live) -> bool {
+        let store = &live.store;
+        let mut l = Listing { supported: live.lists_threads(), ..Default::default() };
+        // **DOWN IS NOT EMPTY** (DF3i F4). While the daemon is unreachable it
+        // says nothing about this cauldron, so the list keeps what it last said;
+        // the banner says the daemon is down.
+        if l.supported.is_none() && self.listing.supported == Some(true) {
+            return false;
+        }
+        let mut unanswered: Vec<(ListBand, usize)> = Vec::new();
+        if l.supported == Some(true) && self.scope.is_some() {
+            let (pages, _) = self.span.borrow().clone();
+            let mut want: std::collections::BTreeSet<(ListBand, usize)> = pages;
+            want.insert((ListBand::Mine, 0));
+            want.insert((ListBand::Unassigned, 0));
+            for (b, page) in want {
+                let Some(key) = self.page_key(b, page) else { continue };
+                let Some(p) = live.page(&key) else {
+                    unanswered.push((b, page));
+                    continue;
+                };
+                let band_of = b;
+                let band = match b {
+                    ListBand::Mine => &mut l.mine,
+                    ListBand::Unassigned => &mut l.unassigned,
+                };
+                band.total = Some(p.total);
+                // Names and status off the rows held for what is drawn, in
+                // one read; the rest of the page by id only.
+                let (_, drawn) = self.span.borrow().clone();
+                let ids: Vec<String> = p.entries.iter().filter(|e| drawn.contains(&e.id)).map(|e| e.id.clone()).collect();
+                let briefs = live.briefs(&ids);
+                for (i, e) in p.entries.iter().enumerate() {
+                    let b = briefs.get(&e.id);
+                    let index_name = store.name_of(&e.id);
+                    // A row the mirror does not hold this instant (the link
+                    // dropping, a row re-read) keeps the name and state the
+                    // list last drew for it (DF3i F4), never "…".
+                    let shown = if b.is_none() { self.listing.mine.at.values().chain(self.listing.unassigned.at.values()).find(|t| t.id == e.id) } else { None };
+                    band.at.insert(
+                        p.from as usize + i,
+                        Thread {
+                            id: e.id.clone(),
+                            name: b.and_then(|b| b.name.clone()).or(index_name).or_else(|| shown.map(|t| t.name.clone())).unwrap_or_else(|| if b.is_some() { crate::store::UNTITLED.to_string() } else { "…".to_string() }),
+                            project: String::new(),
+                            state: b.map(|b| b.state.clone()).or_else(|| shown.map(|t| t.state.clone())).unwrap_or_default(),
+                            active: b.map(|b| b.executing || b.state == "active").or_else(|| shown.map(|t| t.active)).unwrap_or(false),
+                            unread: b.map(|b| b.unread as usize).or_else(|| shown.map(|t| t.unread)).unwrap_or(0),
+                            age: age(e.at),
+                            pinned: false,
+                            archived: false,
+                            unassigned: matches!(band_of, ListBand::Unassigned),
+                        },
+                    );
+                }
+            }
+            // **A PAGE WITH NO ANSWER KEEPS WHAT IT SHOWED** (DF3i F1): not yet
+            // answered, or unsaid by a daemon re-reading its index, is not a
+            // page that says the cauldron is empty. Only an answer replaces it.
+            for (b, page) in unanswered {
+                let old = self.listing.band(b);
+                let band = match b {
+                    ListBand::Mine => &mut l.mine,
+                    ListBand::Unassigned => &mut l.unassigned,
+                };
+                if band.total.is_none() {
+                    band.total = old.total;
+                }
+                for pos in page * PAGE..(page + 1) * PAGE {
+                    if let Some(t) = old.at.get(&pos) {
+                        band.at.entry(pos).or_insert_with(|| t.clone());
+                    }
+                }
+            }
+        }
+        if l != self.listing {
+            self.listing = l;
+            self.gen += 1;
+            return true;
+        }
+        false
+    }
+
+    fn list_items(&self) -> Vec<(std::ops::Range<usize>, LItem)> {
+        self.layout().items.clone()
+    }
+
+    /// **THE LIST'S LAYOUT, CACHED** (DF1i F4): which line is what, and the
+    /// selectable items, for every row — built when something it depends on
+    /// changed ([`Threads::gen`]), never per frame or per key. Lines are
+    /// drawn only for the rows on screen ([`Threads::list_window`]).
+    pub fn layout(&self) -> std::rc::Rc<Layout> {
+        let key = self.layout_key();
+        if let Some((k, l)) = self.layout.borrow().as_ref() {
+            if *k == key {
+                return l.clone();
+            }
+        }
+        let l = std::rc::Rc::new(self.build_layout());
+        *self.layout.borrow_mut() = Some((key, l.clone()));
+        l
+    }
+
+    /// What the cached layout was built from: the change counter, and the
+    /// few fields a caller may set directly (a test, a dump), so a stale
+    /// layout is never drawn.
+    fn layout_key(&self) -> LayoutKey {
+        (
+            self.gen,
+            self.rows.len(),
+            format!("{:?}", self.link),
+            self.reached,
+            self.why_not.is_some(),
+            self.bands.len(),
+            self.scope.is_some(),
+        )
+    }
+
+    fn build_layout(&self) -> Layout {
+        let mut src: Vec<Src> = Vec::new();
         let mut items = Vec::new();
         let threads = &self.rows;
         // What the link is, above the bands, when it is not simply up.
         let said = match (&self.link, threads.is_empty()) {
             (Link::Up, _) => None,
-            (Link::Down, _) => Some((self.down_words().to_string(), palette::amber())),
-            (Link::Connecting, true) => Some(("loading threads from the daemon…".to_string(), palette::muted())),
+            (Link::Down, _) => Some((self.down_words().to_string(), Tone::Warn)),
+            (Link::Connecting, true) => Some(("loading threads from the daemon…".to_string(), Tone::Plain)),
             (Link::Connecting, false) => None,
-            (Link::None, _) => Some((format!("no threads daemon · {}", self.why_not.as_deref().unwrap_or("not connected")), palette::muted())),
+            (Link::None, _) => Some((format!("no threads daemon · {}", self.why_not.as_deref().unwrap_or("not connected")), Tone::Plain)),
         };
-        if let Some((text, style)) = said {
-            lines.push(Line::from(Span::styled(text, style)));
-            lines.push(Line::raw(""));
+        if let Some((text, tone)) = said {
+            src.push(Src::Said(text, tone));
+            src.push(Src::Blank);
         }
-        // One table for every thread row on the page, so their columns line
-        // up whatever band they are in.
-        let cells: Vec<Vec<String>> = threads.iter().map(|t| thread_cells(t, width)).collect();
-        let widths = look::widths(&cells);
-        let count = |idx: &[usize]| {
-            let unread: usize = idx.iter().map(|&i| threads[i].unread).sum();
-            let active = idx.iter().filter(|&&i| threads[i].active).count();
-            look::meta([
-                look::seg("", idx.len(), if idx.len() == 1 { "thread" } else { "threads" }, Tone::Plain),
-                if active > 0 { look::seg("●", active, "active", Tone::Good) } else { Span::raw("") },
-                if unread > 0 { look::seg("•", unread, "unread", Tone::Warn) } else { Span::raw("") },
-            ])
-        };
-        let mut band = |lines: &mut Vec<Line<'static>>, key: &str, name: &str, idx: Vec<usize>| {
-            if !lines.is_empty() && !lines.last().is_some_and(|l| l.width() == 0) {
-                lines.push(Line::raw(""));
+        // `+ new thread` (issue #29): the list's first row, above the bands.
+        items.push((src.len()..src.len() + 1, LItem::New));
+        src.push(Src::NewRow);
+        // DF2i F1: with the daemon's listing, Recent and Unassigned are its
+        // pages; without it (a daemon of 0.1.18), the window and the index, as
+        // before, said plainly.
+        let listed = self.listing.supported == Some(true) && self.scope.is_some();
+        // DF2i (C): never say a cauldron is empty before the daemon has said
+        // so — only when its listing answered a count of zero.
+        if listed && self.listing.mine.total == Some(0) && self.link == Link::Up {
+            let what = match &self.scope {
+                Some(s) => format!("no threads in {} yet · Enter on + new thread, or n, starts one here", s.name),
+                None => "no threads yet · Enter on + new thread, or n, starts one".to_string(),
+            };
+            src.push(Src::Hint(what));
+        }
+        if self.scope.is_none() && threads.is_empty() && self.link == Link::Up {
+            src.push(Src::Hint("no threads yet · Enter on + new thread, or n, starts one".to_string()));
+        }
+        if listed && self.listing.mine.total.is_none() && self.link == Link::Up {
+            src.push(Src::Said("reading this cauldron's threads…".to_string(), Tone::Plain));
+        }
+        if self.scope.is_some() && self.listing.supported == Some(false) {
+            src.push(Src::Said(NO_LISTING.to_string(), Tone::Warn));
+        }
+        let band = |src: &mut Vec<Src>, items: &mut Vec<(std::ops::Range<usize>, LItem)>, key: &str, name: &'static str, win: Vec<usize>, list: Option<ListBand>| {
+            if !src.is_empty() && !matches!(src.last(), Some(Src::Blank)) {
+                src.push(Src::Blank);
             }
             let open = self.band_open(key);
-            let at = lines.len();
-            lines.push(look::band_line(0, open, vec![look::name(name)], count(&idx), width));
-            items.push((at..at + 1, LItem::Band(key.to_string())));
+            let bl = list.map(|b| (b, self.listing.band(b)));
+            let n = match bl {
+                Some((_, l)) => l.total.map(|t| t as usize),
+                None => Some(win.len()),
+            };
+            let (unread, active) = match bl {
+                Some((_, l)) => (l.at.values().map(|t| t.unread).sum(), l.at.values().filter(|t| t.active).count()),
+                None => (win.iter().map(|&i| threads[i].unread).sum(), win.iter().filter(|&&i| threads[i].active).count()),
+            };
+            items.push((src.len()..src.len() + 1, LItem::Band(key.to_string())));
+            src.push(Src::Band { key: key.to_string(), name, open, n, active, unread });
             if open {
-                for i in idx {
-                    let at = lines.len();
-                    lines.push(thread_row(&threads[i], &cells[i], &widths, 1, width));
-                    items.push((at..at + 1, LItem::Thread(threads[i].id.clone())));
+                match bl {
+                    Some((b, l)) => {
+                        for pos in 0..n.unwrap_or(0) {
+                            let it = match l.at.get(&pos) {
+                                Some(t) => LItem::Thread(t.id.clone()),
+                                None => LItem::Pending(b, pos),
+                            };
+                            items.push((src.len()..src.len() + 1, it));
+                            src.push(Src::Listed(b, pos));
+                        }
+                    }
+                    None => {
+                        for i in win {
+                            items.push((src.len()..src.len() + 1, LItem::Thread(threads[i].id.clone())));
+                            src.push(Src::Win(i));
+                        }
+                    }
                 }
             }
+            open
         };
-        let live: Vec<usize> = (0..threads.len()).filter(|&i| !threads[i].archived).collect();
-        band(&mut lines, "pinned", "Pinned", live.iter().copied().filter(|&i| threads[i].pinned).collect());
-        band(&mut lines, "recent", "Recent", live.iter().copied().filter(|&i| !threads[i].pinned).collect());
-        band(&mut lines, "archived", "Archived", (0..threads.len()).filter(|&i| threads[i].archived).collect());
-        Laid { lines, items }
+        let live: Vec<usize> = (0..threads.len()).filter(|&i| !threads[i].archived && !threads[i].unassigned).collect();
+        band(&mut src, &mut items, "pinned", "Pinned", live.iter().copied().filter(|&i| threads[i].pinned).collect(), None);
+        band(&mut src, &mut items, "recent", "Recent", live.iter().copied().filter(|&i| !threads[i].pinned).collect(), listed.then_some(ListBand::Mine));
+        band(&mut src, &mut items, "archived", "Archived", (0..threads.len()).filter(|&i| threads[i].archived && !threads[i].unassigned).collect(), None);
+        // The threads of no cauldron, in every cauldron, never hidden.
+        if self.scope.is_some() {
+            let idx: Vec<usize> = (0..threads.len()).filter(|&i| threads[i].unassigned).collect();
+            if band(&mut src, &mut items, UNASSIGNED, "Unassigned", idx, listed.then_some(ListBand::Unassigned)) {
+                src.push(Src::Note(UNASSIGNED_NOTE));
+            }
+        }
+        Layout { src, items }
+    }
+
+    /// One row of the list as a [`Thread`], wherever it came from.
+    fn row_of(&self, _l: &Layout, s: &Src) -> Option<Thread> {
+        match s {
+            Src::Win(i) => self.rows.get(*i).cloned(),
+            Src::Listed(b, pos) => self.listing.band(*b).at.get(pos).cloned(),
+            _ => None,
+        }
+    }
+
+    /// **THE LINES OF ROWS `top .. top + h`, AND NOTHING ELSE** (DF1i F4):
+    /// what the render thread draws. Its cost is the screen's height, not
+    /// the list's length. Columns line up across the rows drawn.
+    pub fn list_window(&self, width: usize, top: usize, h: usize) -> Vec<Line<'static>> {
+        let l = self.layout();
+        let end = (top + h).min(l.src.len());
+        let range = top.min(end)..end;
+        let rows: Vec<Option<Thread>> = range.clone().map(|k| self.row_of(&l, &l.src[k])).collect();
+        let cells: Vec<Option<Vec<String>>> = rows.iter().map(|t| t.as_ref().map(|t| thread_cells(t, width))).collect();
+        let widths = look::widths(&cells.iter().flatten().cloned().collect::<Vec<_>>());
+        // What this frame drew of the listed bands: what is held next.
+        let mut pages = std::collections::BTreeSet::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for (i, k) in range.clone().enumerate() {
+            if let Src::Listed(b, pos) = &l.src[k] {
+                pages.insert((*b, pos / PAGE));
+                pages.insert((*b, pos / PAGE + 1));
+                if let Some(t) = &rows[i] {
+                    ids.insert(t.id.clone());
+                }
+            }
+        }
+        if top < end {
+            *self.span.borrow_mut() = (pages, ids);
+        }
+        range
+            .enumerate()
+            .map(|(i, k)| match (&l.src[k], &rows[i], &cells[i]) {
+                (Src::Win(_) | Src::Listed(..), Some(t), Some(c)) => thread_row(t, c, &widths, 1, width),
+                (Src::Listed(..), _, _) => Line::from(vec![Span::raw("    "), Span::styled("…", palette::muted())]),
+                (other, _, _) => self.src_line(other, width),
+            })
+            .collect()
+    }
+
+    fn src_line(&self, s: &Src, width: usize) -> Line<'static> {
+        match s {
+            Src::Said(text, tone) => Line::from(Span::styled(text.clone(), if *tone == Tone::Warn { palette::amber() } else { palette::muted() })),
+            Src::Blank => Line::raw(""),
+            Src::NewRow => Line::from(vec![Span::raw("  "), Span::styled(NEW_THREAD_ROW, palette::code())]),
+            Src::Hint(what) => Line::from(vec![Span::raw("    "), Span::styled(what.clone(), palette::muted())]),
+            Src::Note(n) => Line::from(vec![Span::raw("    "), Span::styled(*n, palette::muted())]),
+            Src::Band { name, open, n, active, unread, .. } => {
+                let meta = look::meta([
+                    match n {
+                        Some(n) => look::seg("", *n, if *n == 1 { "thread" } else { "threads" }, Tone::Plain),
+                        None => Span::styled("…", palette::muted()),
+                    },
+                    if *active > 0 { look::seg("●", *active, "active", Tone::Good) } else { Span::raw("") },
+                    if *unread > 0 { look::seg("•", *unread, "unread", Tone::Warn) } else { Span::raw("") },
+                ]);
+                look::band_line(0, *open, vec![look::name(*name)], meta, width)
+            }
+            Src::Win(_) | Src::Listed(..) => Line::raw(""),
+        }
+    }
+
+    /// The thread list: PINNED, RECENT and ARCHIVED (and UNASSIGNED), on the
+    /// one band line. No Projects band.
+    /// Every line laid out — for tests and dumps; the face draws
+    /// [`Threads::list_window`].
+    pub fn list(&self, width: usize) -> Laid<LItem> {
+        let l = self.layout();
+        Laid { lines: self.list_window(width, 0, l.src.len()), items: l.items.clone() }
     }
 
     // ── a thread ──
@@ -636,7 +1234,13 @@ impl Threads {
                     look::indent(&mut lines, from, width.saturating_sub(cw));
                 }
                 Block::Assistant { at: when, took, text } => {
-                    let mut head = vec![Span::styled("claude", palette::ink2().add_modifier(Modifier::BOLD)), Span::styled(format!(" · {when}"), palette::muted())];
+                    // A turn on a local model is not Claude's: it is headed
+                    // by the model it ran on, as the chat face heads it.
+                    let who = match shown_model(&self.head_model, &self.locals) {
+                        (Some(Resource::Local), name) => name,
+                        _ => "claude".to_string(),
+                    };
+                    let mut head = vec![Span::styled(who, palette::ink2().add_modifier(Modifier::BOLD)), Span::styled(format!(" · {when}"), palette::muted())];
                     if !took.is_empty() {
                         head.push(Span::styled(format!(" · {took}"), palette::muted()));
                     }
@@ -647,6 +1251,7 @@ impl Threads {
                 // rendering of it — the full arguments and the full result —
                 // under its line (REL-6b).
                 Block::Tool { tool, text, meta, open, .. } => {
+                    let text = &unlocal(text, &self.locals);
                     let first = text.lines().next().unwrap_or_default();
                     // A band carries its metadata (msg 183): an openable
                     // call's is its outcome, the projection's last clause
@@ -667,6 +1272,7 @@ impl Threads {
                     }
                 }
                 Block::Group { text, count, open, .. } => {
+                    let text = &unlocal(text, &self.locals);
                     let first = text.lines().next().unwrap_or_default();
                     let name = vec![Span::styled(format!("◇ {first}"), palette::ink2())];
                     lines.push(lane_line(b.opens(), *open, name, vec![look::seg("", count, "calls", Tone::Plain)], width));
@@ -678,8 +1284,8 @@ impl Threads {
                     let name = vec![Span::styled(format!("◆ {label}"), palette::ink2())];
                     lines.push(lane_line(true, false, name, vec![state_seg(state)], width));
                 }
-                Block::Warn { text } => lines.push(Line::from(vec![Span::raw("    "), Span::styled(format!("⚠ {text}"), palette::amber())])),
-                Block::Note { text } => lines.push(Line::from(vec![Span::raw("    "), Span::styled(format!("◇ {text}"), palette::muted())])),
+                Block::Warn { text } => lines.push(Line::from(vec![Span::raw("    "), Span::styled(format!("⚠ {}", unlocal(text, &self.locals)), palette::amber())])),
+                Block::Note { text } => lines.push(Line::from(vec![Span::raw("    "), Span::styled(format!("◇ {}", unlocal(text, &self.locals)), palette::muted())])),
                 // No `── TITLE ──` rule anywhere (msg 235: "Eradicate it.
                 // From the entire application"): a compaction is a muted
                 // line of its own, as a note is.
@@ -797,6 +1403,23 @@ impl Threads {
                     s.push(sep());
                     s.push(if t.active { Span::styled(t.state.clone(), palette::code()) } else { Span::styled(t.state.clone(), palette::muted()) });
                 }
+                // Which model it runs on, as the daemon says (issue #29: a
+                // thread started here says what it runs on).
+                // Where it runs and the model's own name, never the daemon's
+                // `local:<key>` spelling.
+                if let (Some(r), name) = shown_model(&self.head_model, &self.locals) {
+                    s.push(sep());
+                    s.push(Span::styled(name, palette::ink2()));
+                    if r == Resource::Local {
+                        s.push(sep());
+                        s.push(Span::styled("local inference", palette::muted()));
+                    }
+                }
+                // What it runs with, as the daemon applies it (N3i B1).
+                if !self.head_permissions.is_empty() {
+                    s.push(sep());
+                    s.push(Span::styled(self.head_permissions.clone(), palette::ink2()));
+                }
                 if !t.project.is_empty() {
                     s.push(sep());
                     s.push(Span::styled(t.project.clone(), palette::muted()));
@@ -805,9 +1428,11 @@ impl Threads {
                     s.push(sep());
                     s.push(Span::styled(self.down_words(), palette::amber()));
                 }
-                if elsewhere > 0 {
+                // DF1i F6: ELSEWHERE is the other threads, never the one open.
+                let others: usize = self.rows.iter().filter(|r| !r.archived && !r.unassigned && Some(&r.id) != self.open.as_ref()).map(|r| r.unread).sum();
+                if others > 0 {
                     s.push(sep());
-                    s.push(Span::styled(format!("{elsewhere} unread elsewhere"), palette::amber()));
+                    s.push(Span::styled(format!("{others} unread elsewhere"), palette::amber()));
                 }
                 s
             }
@@ -842,6 +1467,328 @@ impl Threads {
     }
 }
 
+// ── a new thread's model (issue #29) ──────────────────────────────────────
+
+/// **WHAT THE DAEMON WILL PUT A NEW THREAD ON BY DEFAULT**, read off what
+/// this face's one connection already holds — the `accounts` mirror — and
+/// the models registered for local inference. The rule is the daemon's own
+/// (`threads/create` with `model: auto`): the Claude accounts while one can
+/// take it; with none, local inference on a registered model; with
+/// neither, a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewDefault {
+    /// A Claude account is in the daemon's pool.
+    Claude,
+    /// No Claude account; local inference, on this registered model (its key).
+    Local(String),
+    /// No Claude account and no model registered for local inference.
+    Nothing,
+    /// The account list has not arrived (or there is no connection): the
+    /// face cannot say yet, and says so.
+    Unknown,
+}
+
+/// The name a daemon with local threads gives its local lane's account.
+pub const LOCAL_ACCOUNT: &str = "local";
+
+/// The Claude accounts pool's models, as the daemon spells them.
+pub const CLAUDE_MODELS: [&str; 3] = ["sonnet", "opus", "fable"];
+
+/// **WHERE A THREAD RUNS** — a resource, never a model (owner's design,
+/// 2026-10-16: a cauldron consumes resources — the Claude accounts pool,
+/// local inference on this machine — and, separately, uses a model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    /// The Claude Code accounts pool.
+    Claude,
+    /// Local inference, on this machine.
+    Local,
+}
+
+impl Resource {
+    /// How the box and the thread's header name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Resource::Claude => "Claude accounts",
+            Resource::Local => "local inference on this Mac",
+        }
+    }
+}
+
+/// One model registered for local inference: the key the daemon knows it
+/// by, and the name it is shown by (its weights file's own name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModel {
+    pub key: String,
+    pub name: String,
+}
+
+/// What the box holds: where the thread runs and which model, each `None`
+/// until he changes it (then the default stands).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pick {
+    pub resource: Option<Resource>,
+    /// A Claude model, or a local model's key.
+    pub model: Option<String>,
+}
+
+/// [`NewDefault`] from the pool this face holds and the registered models.
+pub fn new_default(pool: Option<&live::Pool>, locals: &[LocalModel]) -> NewDefault {
+    let Some(p) = pool else { return NewDefault::Unknown };
+    // A Claude account is any account the daemon lists that is not its local
+    // lane (named `local` by a daemon with local threads) and not a login
+    // that has left the roster; one still loading counts.
+    let claude = p.board.cards.iter().any(|c| c.label != LOCAL_ACCOUNT && c.registered != Some(false)) || p.loading.iter().any(|k| k != LOCAL_ACCOUNT);
+    if claude {
+        return NewDefault::Claude;
+    }
+    if !p.known {
+        return NewDefault::Unknown;
+    }
+    match locals.iter().find(|m| m.key.to_ascii_lowercase().starts_with("qwen")).or(locals.first()) {
+        Some(m) => NewDefault::Local(m.key.clone()),
+        None => NewDefault::Nothing,
+    }
+}
+
+/// Where a new thread can run, in `tab` order: the Claude accounts while
+/// the daemon lists one (or before its list has arrived), then local
+/// inference when a model is registered for it.
+pub fn new_resources(locals: &[LocalModel], d: &NewDefault) -> Vec<Resource> {
+    let mut v = Vec::new();
+    if matches!(d, NewDefault::Claude | NewDefault::Unknown) {
+        v.push(Resource::Claude);
+    }
+    if !locals.is_empty() {
+        v.push(Resource::Local);
+    }
+    v
+}
+
+/// The models of one resource, in `↑↓` order (a Claude model, or a local
+/// model's key).
+pub fn models_of(r: Resource, locals: &[LocalModel]) -> Vec<String> {
+    match r {
+        Resource::Claude => CLAUDE_MODELS.iter().map(|m| m.to_string()).collect(),
+        Resource::Local => locals.iter().map(|m| m.key.clone()).collect(),
+    }
+}
+
+/// **THE ONE PLACE A CHOICE BECOMES THE DAEMON'S MODEL STRING.** Today's
+/// daemons take local inference as a model string, `local:<key>`; that
+/// spelling lives here and is never shown (the daemon's own API is being
+/// corrected separately).
+pub fn daemon_model(r: Resource, model: &str) -> String {
+    match r {
+        Resource::Claude => model.to_string(),
+        Resource::Local => format!("local:{model}"),
+    }
+}
+
+/// **THE DAEMON'S MODEL STRING, AS SHOWN**: where the thread runs and the
+/// model's own name — never `local:<key>`. Empty for an empty string.
+pub fn shown_model(daemon: &str, locals: &[LocalModel]) -> (Option<Resource>, String) {
+    let t = daemon.trim();
+    if t.is_empty() {
+        return (None, String::new());
+    }
+    if is_local_model(t) {
+        let key = t.split_once(':').map(|(_, k)| k.trim()).unwrap_or("");
+        let name = locals.iter().find(|m| m.key == key).map(|m| m.name.clone()).unwrap_or_else(|| if key.is_empty() { "an unnamed model".to_string() } else { key.to_string() });
+        return (Some(Resource::Local), name);
+    }
+    (Some(Resource::Claude), t.to_string())
+}
+
+/// **A TEXT THE DAEMON WROTE, IN THE OWNER'S TERMS.** Local inference is
+/// where a thread runs, never a model, so a daemon note or refusal that
+/// names its internal spelling or says "local model" is shown as a thread
+/// on local inference running <model name>:
+/// - `local:<key>` → `local inference running <model name>` (the name it
+///   is registered by), and the placeholder `local:<name>` → `local
+///   inference`;
+/// - "on a local model" → "on local inference", "a local model" / "the
+///   local model" → "local inference", "local models" → "models registered
+///   for local inference", "local model" → "model on local inference".
+///
+/// The daemon's own words are corrected separately; this is the face's
+/// rendering of them, used wherever the Cauldron face shows daemon text.
+pub fn unlocal(text: &str, locals: &[LocalModel]) -> String {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("local:") && !lower.contains("local model") {
+        return text.to_string();
+    }
+    // 1. The internal spelling.
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut rest = text;
+    while let Some(i) = rest.to_ascii_lowercase().find("local:") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + "local:".len()..];
+        if let Some(tail) = after.strip_prefix("<name>") {
+            out.push_str("local inference");
+            rest = tail;
+            continue;
+        }
+        let end = after.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '.')).unwrap_or(after.len());
+        let key = after[..end].trim_end_matches('.');
+        let end = key.len();
+        if key.is_empty() {
+            out.push_str("local inference");
+        } else {
+            let (_, name) = shown_model(&format!("local:{key}"), locals);
+            out.push_str(&format!("local inference running {name}"));
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    // 2. "local model" as a model.
+    let mut s = out;
+    for (from, to) in [
+        ("on a local model", "on local inference"),
+        ("On a local model", "On local inference"),
+        ("a local model", "local inference"),
+        ("A local model", "Local inference"),
+        ("the local model", "local inference"),
+        ("The local model", "Local inference"),
+        ("local models", "models registered for local inference"),
+        ("Local models", "Models registered for local inference"),
+        ("local model", "model on local inference"),
+        ("Local model", "Model on local inference"),
+    ] {
+        s = s.replace(from, to);
+    }
+    s
+}
+
+/// What a choice SENDS and what the box SAYS before he commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewModel {
+    /// Where it runs, when the face can say.
+    pub resource: Option<Resource>,
+    /// The model chosen (a Claude model, or a local model's key).
+    pub model: Option<String>,
+    /// The `model` the create carries ([`daemon_model`]); `auto` (the
+    /// daemon's default) only while the face cannot say.
+    pub wire: String,
+    /// The model's name as shown, when the face can say.
+    pub runs_on: Option<String>,
+    /// The words under it.
+    pub words: String,
+}
+
+/// **THE TRUTH ABOUT A CHOICE**, before Enter: where the thread will run,
+/// on which model, and why.
+pub fn new_model(pick: &Pick, d: &NewDefault, locals: &[LocalModel]) -> NewModel {
+    let offered = new_resources(locals, d);
+    let resource = pick.resource.filter(|r| offered.contains(r)).or(match d {
+        NewDefault::Claude => Some(Resource::Claude),
+        NewDefault::Local(_) => Some(Resource::Local),
+        NewDefault::Nothing | NewDefault::Unknown => None,
+    });
+    let Some(r) = resource else {
+        let words = match d {
+            NewDefault::Nothing => "nothing to run on: no Claude account is logged in and no model is registered for local inference",
+            _ => "the account list has not arrived yet, so the daemon decides where it runs",
+        };
+        return NewModel { resource: None, model: None, wire: crate::acts::DAEMON_DEFAULT_MODEL.into(), runs_on: None, words: words.into() };
+    };
+    let models = models_of(r, locals);
+    let default = match (r, d) {
+        (Resource::Local, NewDefault::Local(k)) => Some(k.clone()),
+        (Resource::Local, _) => locals.iter().find(|m| m.key.to_ascii_lowercase().starts_with("qwen")).or(locals.first()).map(|m| m.key.clone()),
+        (Resource::Claude, _) => models.first().cloned(),
+    };
+    let model = pick.model.clone().filter(|m| models.contains(m)).or(default);
+    let Some(m) = model else {
+        return NewModel { resource: Some(r), model: None, wire: crate::acts::DAEMON_DEFAULT_MODEL.into(), runs_on: None, words: "no model to run on here".into() };
+    };
+    let wire = daemon_model(r, &m);
+    let (_, shown) = shown_model(&wire, locals);
+    let chose_where = pick.resource.is_some();
+    let words = match (r, d) {
+        (Resource::Claude, _) if !chose_where => "the default: a Claude account is logged in".to_string(),
+        (Resource::Local, NewDefault::Local(_)) if !chose_where => "the default: no Claude account is logged in, so local inference runs it on this Mac".to_string(),
+        (Resource::Claude, _) => "on the Claude accounts pool".to_string(),
+        (Resource::Local, _) => "on this Mac; needs no Claude account".to_string(),
+    };
+    NewModel { resource: Some(r), model: Some(m), wire, runs_on: Some(shown), words }
+}
+
+/// Is the daemon's model string the local lane's (`local` or `local:<key>`,
+/// any case)? A classifier at the daemon boundary only; nothing shows it.
+pub fn is_local_model(m: &str) -> bool {
+    let l = m.trim().to_ascii_lowercase();
+    l == "local" || l.starts_with("local:")
+}
+
+/// **THE MODELS REGISTERED FOR LOCAL INFERENCE** on the threads daemon, in
+/// the file's order: the `[local.models.<key>]` tables of `local.toml`
+/// beside the hosted daemon's config (`<data root>/threads/store/local.toml`),
+/// the one file a daemon with local threads reads them from. Each is shown
+/// by its weights file's name (`path`), else its `alias`, else its key. No
+/// shape of the daemon lists them, so this is the closest the face can come
+/// to asking it; a daemon without local threads (0.1.18) reads no such
+/// file and none is offered.
+///
+/// Every cauldron of a root talks to the one daemon the root declares, and
+/// that daemon is hosted by one environment (his `prod`): the file is this
+/// cauldron's own when it has one, else `prod`'s, else the one other
+/// cauldron's that has one. A file that is missing or not readable offers
+/// none. `TUI_LOCAL_MODELS` (comma separated keys) overrides it.
+pub fn local_models_for(env: &env::Environment) -> Vec<LocalModel> {
+    if let Ok(v) = std::env::var("TUI_LOCAL_MODELS") {
+        return parse_local_models(&v);
+    }
+    match daemon_local_file(env) {
+        Some(p) => local_models_from_file(&p),
+        None => Vec::new(),
+    }
+}
+
+/// Where the daemon's `local.toml` is, by [`local_models_for`]'s rule.
+pub fn daemon_local_file(env: &env::Environment) -> Option<PathBuf> {
+    let of = |e: &env::Environment| e.data_root.join("threads").join("store").join("local.toml");
+    let own = of(env);
+    if own.is_file() {
+        return Some(own);
+    }
+    let names = env.environments().unwrap_or_default();
+    if names.iter().any(|n| n == "prod") {
+        if let Some(p) = env.for_name("prod").ok().map(|e| of(&e)).filter(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
+    let found: Vec<PathBuf> = names.iter().filter_map(|n| env.for_name(n).ok()).map(|e| of(&e)).filter(|p| p.is_file()).collect();
+    (found.len() == 1).then(|| found[0].clone())
+}
+
+/// `TUI_LOCAL_MODELS`'s list (a key may be written `local:<key>` too).
+pub fn parse_local_models(v: &str) -> Vec<LocalModel> {
+    v.split(',')
+        .map(str::trim)
+        .map(|m| m.split_once(':').filter(|(p, _)| p.eq_ignore_ascii_case("local")).map(|(_, k)| k.trim()).unwrap_or(m))
+        .filter(|k| !k.is_empty())
+        .map(|k| LocalModel { key: k.to_string(), name: k.to_string() })
+        .collect()
+}
+
+/// The `[local.models.<key>]` entries of one `local.toml`.
+pub fn local_models_from_file(path: &std::path::Path) -> Vec<LocalModel> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else { return Vec::new() };
+    let Some(models) = doc.get("local").and_then(|l| l.get("models")).and_then(|m| m.as_table_like()) else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .map(|(k, v)| {
+            let file = v.get("path").and_then(|p| p.as_str()).and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned())).filter(|s| !s.is_empty());
+            let alias = v.get("alias").and_then(|a| a.as_str()).map(str::to_string).filter(|s| !s.is_empty());
+            LocalModel { key: k.to_string(), name: file.or(alias).unwrap_or_else(|| k.to_string()) }
+        })
+        .collect()
+}
+
 // ── the connection ────────────────────────────────────────────────────────
 
 /// **DO WHAT THE KEYS ASKED OF THE CONNECTION, THEN PROJECT**: open a
@@ -849,10 +1796,96 @@ impl Threads {
 /// empties on an ACCEPTED send only, and a refusal keeps his words), and
 /// project the store once.
 pub fn settle(app: &mut App) {
+    settle_with(app, true);
+}
+
+/// **A KEY'S SETTLE** (DF1i F4): what [`settle`] does, but the list is
+/// projected again only when the key asked the connection for something or
+/// something arrived since the last projection — a key that only moves the
+/// selection or scrolls never re-projects the store (that was the >2 s per
+/// key at 15,000 threads).
+pub fn settle_key(app: &mut App) {
+    settle_with(app, false);
+}
+
+fn settle_with(app: &mut App, always: bool) {
+    let mut acted = always || !app.threads.projected;
+    // The cauldrons' directories, for the store's recents (`Store::in_own_dir`).
+    if let Some(sc) = &app.threads.scope {
+        let dirs = std::iter::once(sc.dir.clone()).chain(sc.others.iter().map(|(_, d)| d.clone())).collect();
+        app.live.store.set_own_dirs(dirs);
+    }
+    // DF2i F1: hold the pages and thread rows the last frame drew.
+    if app.threads.scope.is_some() && app.live.lists_threads() == Some(true) {
+        let (pages, ids) = app.threads.span();
+        app.live.want_pages(pages.into_iter().collect());
+        app.live.want_rows(ids);
+    }
     // V1-ACCT: an account the connection just named may have settings under
     // its old id; they move to its id now, once.
     app.adopt_account_ids();
-    for w in std::mem::take(&mut app.threads.wants) {
+    // The creates the daemon answered: the one this face is waiting for opens,
+    // with the message box holding the keys; a refusal says why, in its words.
+    let made = app.live.take_created();
+    acted |= !made.is_empty();
+    for (id, result) in made {
+        let waited = app.threads.pending_new.as_ref().filter(|(p, _)| *p == id).map(|(_, m)| m.clone());
+        let Some(model) = waited else { continue };
+        app.threads.pending_new = None;
+        match result {
+            Ok(()) => {
+                app.error = None;
+                app.threads.open_thread(&id);
+                app.threads.focus = Some(TFocus::Input);
+                app.notice = Some(format!("thread started · {model}"));
+            }
+            Err(why) => {
+                // The box comes back as it was, the daemon's whole answer in
+                // it (it wraps there; the border cut it from the left).
+                app.notice = None;
+                let said = unlocal(&format!("no thread started: {why}"), &app.threads.locals);
+                if app.modal.is_none() {
+                    let (name, pick) = app.threads.pending_box.take().unwrap_or_default();
+                    app.open_new_thread();
+                    if let Some(crate::cauldron::app::Modal::NewThread { name: n, pick: m, error, .. }) = &mut app.modal {
+                        *n = name;
+                        *m = pick;
+                        *error = Some(said);
+                    }
+                } else {
+                    app.error = Some(said);
+                }
+            }
+        }
+    }
+    // The interrupts and renames the daemon answered (DF1i F2).
+    let replies = app.live.take_acted();
+    acted |= !replies.is_empty();
+    for (what, result) in replies {
+        match (what.as_str(), result) {
+            ("cancel", Ok(_)) => app.notice = Some("interrupted · ^C again quits".into()),
+            // DF4i F2-a: say what happened. `changed: false` is a take-back
+            // that lost the race with the dispatch: the message went to the
+            // model, and the turn it started is the work now.
+            ("queue_cancel", Ok(Some(false))) => {
+                app.notice = Some("its queued message was already sent: the turn it started is running · ^C interrupts it".into())
+            }
+            ("queue_cancel", Ok(_)) => app.notice = Some("took its queued message back · ^C again quits".into()),
+            (_, Ok(_)) => {}
+            (w, Err(why)) => {
+                app.notice = None;
+                let verb = match w {
+                    "cancel" => "not interrupted",
+                    "queue_cancel" => "not taken back",
+                    _ => "not renamed",
+                };
+                app.error = Some(unlocal(&format!("{verb}: {why}"), &app.threads.locals));
+            }
+        }
+    }
+    let wants = std::mem::take(&mut app.threads.wants);
+    acted |= !wants.is_empty();
+    for w in wants {
         match w {
             Want::Open(id) => {
                 app.live.open(&id);
@@ -864,6 +1897,7 @@ pub fn settle(app: &mut App) {
                     }
                 }
             }
+            Want::New => app.open_new_thread(),
             Want::Send(id, text) => match app.live.send(&id, &text) {
                 Ok(()) => {
                     app.error = None;
@@ -876,7 +1910,9 @@ pub fn settle(app: &mut App) {
             },
         }
     }
-    for (id, result) in app.live.take_sent() {
+    let sent = app.live.take_sent();
+    acted |= !sent.is_empty();
+    for (id, result) in sent {
         match result {
             Ok(_) => {
                 app.threads.composers.insert(id.clone(), Composer::new());
@@ -891,11 +1927,14 @@ pub fn settle(app: &mut App) {
             }
             Err(why) => {
                 app.notice = None;
-                app.error = Some(format!("not sent: {why}"));
+                app.error = Some(unlocal(&format!("not sent: {why}"), &app.threads.locals));
             }
         }
     }
-    app.threads.refresh(&app.live);
+    if acted {
+        app.threads.refresh(&app.live);
+        app.threads.projected = true;
+    }
     // The link is back: the refusal it caused is no longer true.
     if app.threads.link == Link::Up && app.error.as_deref() == Some(live::SEND_BLOCKED) {
         app.error = None;
@@ -906,14 +1945,31 @@ pub fn settle(app: &mut App) {
 /// draft, and project once if anything arrived. Returns how many events were
 /// applied — non-zero means a frame is owed.
 pub fn tick(app: &mut App) -> usize {
-    let n = app.live.drain();
+    // A create the daemon answered is something to settle too (issue #29).
+    let mut n = app.live.drain() + app.live.poll_created() + app.live.poll_acted();
+    // DF2i F1: the listing's pages are not store events; read them, and hold
+    // the span the last frame drew, on every tick (a few pages, never more).
+    if app.threads.scope.is_some() && app.live.lists_threads() == Some(true) {
+        let (pages, ids) = app.threads.span();
+        app.live.want_pages(pages.into_iter().collect());
+        app.live.want_rows(ids);
+        n += app.threads.read_listing(&app.live) as usize;
+    } else if app.threads.listing.supported != app.live.lists_threads() {
+        n += app.threads.read_listing(&app.live) as usize;
+    }
     flush_draft(app, false);
     if n > 0 {
+        app.threads.projected = false;
         settle(app);
     }
     // V1.6: what the daemon answered an account verb (Config › Accounts).
+    // The soups' reads (`soups`), answered off the render thread.
+    let soups = app.soups.drain();
+    if let Some(n) = app.soups.notice.take() {
+        app.notice = Some(n);
+    }
     // Issue #11: what the Summary tab's reads answered.
-    n + app.account_tick() + app.summary.drain()
+    n + app.account_tick() + soups + app.summary.drain()
 }
 
 /// Write the owed draft once it has waited [`DRAFT_DEBOUNCE`] (or `now`).
@@ -995,18 +2051,23 @@ fn thread_row(t: &Thread, c: &[String], w: &[usize], depth: usize, width: usize)
 /// whole (its `see all` page). A pinned thread is listed once, under Pinned.
 /// ARCHIVED is the closed threads of the indexes.
 ///
-/// `root` (Q-T1, "per environment"): only threads whose project root or
-/// working directory is under it. A FACE-SIDE filter over rows the face
-/// already holds — no shape changes.
-pub fn project(store: &crate::store::Store, root: Option<&std::path::Path>) -> Vec<Thread> {
-    use tui_render::{BandId, Known};
-    let under = |id: &str, project: &str| -> bool {
-        let Some(root) = root else { return true };
-        let in_root = store.projects().iter().any(|p| p.name == project && p.root.starts_with(root));
+/// `scope`: this cauldron's threads in the three bands, and the threads of
+/// no cauldron marked [`Thread::unassigned`]; another cauldron's threads are
+/// not listed. None lists every thread. A FACE-SIDE filter over the
+/// daemon's own `cwd` cell — no shape changes.
+pub fn project(store: &crate::store::Store, scope: Option<&Scope>) -> Vec<Thread> {
+    use tui_render::Known;
+    // None: another cauldron's. Some(true): of no cauldron.
+    let under = |id: &str, _project: &str| -> Option<bool> {
+        let Some(scope) = scope else { return Some(false) };
         let cwd = store.fact(id).map(|f| f.cwd.as_str()).unwrap_or("");
-        in_root || (!cwd.is_empty() && std::path::Path::new(cwd).starts_with(root))
+        match scope.owner(cwd) {
+            Owner::This => Some(false),
+            Owner::Unassigned => Some(true),
+            Owner::Other(_) => None,
+        }
     };
-    let row = |r: &tui_render::ThreadRow, pinned: bool, archived: bool| -> Thread {
+    let row = |r: &tui_render::ThreadRow, pinned: bool, archived: bool, unassigned: bool| -> Thread {
         let state = word(store, &r.id, &r.state);
         Thread {
             id: r.id.clone(),
@@ -1021,32 +2082,47 @@ pub fn project(store: &crate::store::Store, root: Option<&std::path::Path>) -> V
             age: age(r.updated),
             pinned,
             archived,
+            unassigned,
         }
     };
-    let pinned = crate::store::project_list(store, 0, 0, Some(BandId::Pinned)).pinned;
-    let recent = crate::store::project_list(store, 0, 0, Some(BandId::Recent)).recent;
+    let (pinned, recent) = crate::store::pinned_and_recent(store);
     let mut out: Vec<Thread> = Vec::new();
+    // DF1i F4: membership by set, never by scanning `out` (that was
+    // quadratic in the index's size).
+    let mut seen: HashSet<String> = HashSet::new();
     for r in &pinned {
-        if !r.closed && under(&r.id, &r.project) {
-            out.push(row(r, true, false));
+        if r.closed {
+            continue;
+        }
+        if let Some(u) = under(&r.id, &r.project) {
+            seen.insert(r.id.clone());
+            out.push(row(r, !u, false, u));
         }
     }
     for r in &recent {
-        if !out.iter().any(|t| t.id == r.id) && under(&r.id, &r.project) {
-            out.push(row(r, false, false));
+        if seen.contains(&r.id) {
+            continue;
+        }
+        if let Some(u) = under(&r.id, &r.project) {
+            seen.insert(r.id.clone());
+            out.push(row(r, false, false, u));
         }
     }
     // The closed threads, each once, newest input first.
-    let mut closed: Vec<(String, String, Option<DateTime<Utc>>)> = Vec::new();
+    let mut closed: Vec<(String, String, Option<DateTime<Utc>>, bool)> = Vec::new();
+    let mut closed_seen: HashSet<&str> = HashSet::new();
     for p in store.projects() {
         for t in p.threads.iter().filter(|t| t.closed) {
-            if !closed.iter().any(|(id, _, _)| id == &t.id) && under(&t.id, &p.name) {
-                closed.push((t.id.clone(), p.name.clone(), t.last_user_input_at));
+            if !closed_seen.insert(t.id.as_str()) {
+                continue;
+            }
+            if let Some(u) = under(&t.id, &p.name) {
+                closed.push((t.id.clone(), p.name.clone(), t.last_user_input_at, u));
             }
         }
     }
     closed.sort_by_key(|c| std::cmp::Reverse(c.2));
-    for (id, project, at) in closed {
+    for (id, project, at, unassigned) in closed {
         let shown = store.shown_word(&id).unwrap_or_default();
         out.push(Thread {
             name: store.name_of(&id).unwrap_or_else(|| crate::store::UNTITLED.to_string()),
@@ -1056,7 +2132,8 @@ pub fn project(store: &crate::store::Store, root: Option<&std::path::Path>) -> V
             unread: 0,
             age: age(at),
             pinned: false,
-            archived: true,
+            archived: !unassigned,
+            unassigned,
             id,
         });
     }
@@ -1064,6 +2141,9 @@ pub fn project(store: &crate::store::Store, root: Option<&std::path::Path>) -> V
 }
 
 // ── drawing ───────────────────────────────────────────────────────────────
+
+/// The words of the list's first row (issue #29).
+pub const NEW_THREAD_ROW: &str = "+ new thread";
 
 /// The message box's rows: one at least, then as many as it holds, to 8.
 const INPUT_MAX: usize = 8;
@@ -1081,7 +2161,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
     let width = area.width as usize;
-    let laid = app.threads.list(width);
+    // DF1i F4: the layout is cached; only the rows on screen are drawn.
+    let laid = app.threads.layout();
     let t = &mut app.threads;
     t.list_item = t.list_item.min(laid.items.len().saturating_sub(1));
     let h = area.height as usize;
@@ -1095,18 +2176,25 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         t.reveal = false;
     }
-    t.list_scroll = t.list_scroll.min(laid.lines.len().saturating_sub(h));
+    t.list_scroll = t.list_scroll.min(laid.src.len().saturating_sub(h));
     let top = t.list_scroll;
     let sel = laid.items.get(t.list_item).map(|(r, _)| r.clone());
-    for (i, (r, _)) in laid.items.iter().enumerate() {
+    // The items on screen: the first whose range ends below `top`, on.
+    let first = laid.items.partition_point(|(r, _)| r.end <= top);
+    for (i, (r, _)) in laid.items.iter().enumerate().skip(first) {
+        if r.start >= top + h {
+            break;
+        }
         for row in r.clone() {
             if row >= top && row < top + h {
-                app.hits.push((Rect { x: area.x, y: area.y + (row - top) as u16, width: area.width, height: 1 }, Hit::TList(i as u16)));
+                app.hits.push((Rect { x: area.x, y: area.y + (row - top) as u16, width: area.width, height: 1 }, Hit::TList(i)));
             }
         }
     }
-    frame.render_widget(Paragraph::new(laid.lines).scroll((top as u16, 0)).style(palette::base()), area);
+    let lines = app.threads.list_window(width, top, h);
+    frame.render_widget(Paragraph::new(lines).style(palette::base()), area);
     if let Some(r) = sel {
+        // `paint` takes rows relative to the drawn lines' first.
         paint(frame, area, r, top, true);
     }
 }
@@ -1197,7 +2285,17 @@ fn draw_thread(frame: &mut Frame, app: &mut App, area: Rect) {
         app.hits.push((input, Hit::TInput));
         let focused = focus == TFocus::Input && app.modal.is_none();
         let name = app.threads.thread().map(|t| t.name.clone()).unwrap_or_default();
-        let left = format!("Message · {name} ");
+        // How to interrupt it and reach its options, from inside (DF1i F2).
+        // What it is doing, and how to stop it (DF2i F2).
+        let left = match app.threads.work() {
+            Some(w @ ("running" | "active")) => format!("Message · {name} · {w} · ^C interrupts · ^O options "),
+            Some(w) if w.contains(" children ") => format!("Message · {name} · {w} · ^C stops them · ^O options "),
+            Some(w) => format!("Message · {name} · {w} · ^C stops it · ^O options "),
+            None => match app.threads.stopped_note() {
+                Some(st) => format!("Message · {name} · {st} · ^O options "),
+                None => format!("Message · {name} · ^O options "),
+            },
+        };
         let fill = width.saturating_sub(display_width(&left));
         // While the link is not up the box still takes keys, and says it
         // cannot send (consumer §9).
@@ -1261,7 +2359,9 @@ pub fn key(app: &mut App, key: KeyEvent) {
     if focus == TFocus::Input && app.threads.has_input() {
         input_key(app, key, ctrl, alt);
         app.threads.owe_draft();
-        return settle(app);
+        // Typing asks for nothing until it sends (a want), so it never
+        // re-projects the store (DF1i F4).
+        return settle_key(app);
     }
     let code = match key.code {
         KeyCode::Char('p') if ctrl => KeyCode::Up,
@@ -1284,11 +2384,20 @@ pub fn key(app: &mut App, key: KeyEvent) {
         TFocus::Agents => agents_key(t, code),
         TFocus::Input => {}
     }
-    settle(app);
+    // DF1i F4: a key on the list moves the selection and asks for nothing
+    // until it opens a thread, so it never re-projects the store; a key on
+    // a thread may open a tool call, which is the store's projection.
+    if focus == TFocus::List {
+        settle_key(app);
+    } else {
+        settle(app);
+    }
 }
 
 fn list_key(t: &mut Threads, code: KeyCode, alt: bool) {
-    let items = t.list_items();
+    // The cached layout's items, never a copy of them (100,000 rows).
+    let lay = t.layout();
+    let items = &lay.items;
     let n = items.len();
     let cur = items.get(t.list_item).map(|(_, it)| it.clone());
     t.reveal = true;
@@ -1301,15 +2410,20 @@ fn list_key(t: &mut Threads, code: KeyCode, alt: bool) {
         KeyCode::End => t.list_item = n.saturating_sub(1),
         KeyCode::PageUp => t.list_scroll = t.list_scroll.saturating_sub(10),
         KeyCode::PageDown => t.list_scroll += 10,
+        // `n` anywhere on the list: a new thread (issue #29).
+        KeyCode::Char('n') if !alt => t.wants.push(Want::New),
         KeyCode::Right | KeyCode::Enter => match cur {
+            Some(LItem::New) => t.wants.push(Want::New),
             Some(LItem::Thread(id)) => t.open_thread(&id),
             // A closed band opens where it is; on an open one, → steps to
             // its first row (rule 4).
             Some(LItem::Band(k)) if !t.band_open(&k) => t.set_band(&k, true),
             Some(LItem::Band(_)) => t.list_item = (t.list_item + 1).min(n.saturating_sub(1)),
-            None => {}
+            // Not answered yet: nothing to open.
+            Some(LItem::Pending(..)) | None => {}
         },
         KeyCode::Left => match cur {
+            Some(LItem::New) => {}
             Some(LItem::Band(k)) if t.band_open(&k) => t.set_band(&k, false),
             // A row (or a band inside a band) climbs to the band it is in.
             _ => {
@@ -1325,13 +2439,13 @@ fn list_key(t: &mut Threads, code: KeyCode, alt: bool) {
 /// The band row above `at` whose line is less indented — the band `at` is in.
 fn parent_band(items: &[(std::ops::Range<usize>, LItem)], at: usize) -> Option<usize> {
     let depth = |it: &LItem| match it {
-        LItem::Band(_) => 0,
-        LItem::Thread(_) => usize::MAX,
+        LItem::New | LItem::Band(_) => 0,
+        LItem::Thread(_) | LItem::Pending(..) => usize::MAX,
     };
     let mine = items.get(at).map(|(_, it)| depth(it))?;
     (0..at).rev().find(|&i| match &items[i].1 {
         LItem::Band(_) => mine == usize::MAX || depth(&items[i].1) < mine,
-        LItem::Thread(_) => false,
+        LItem::New | LItem::Thread(_) | LItem::Pending(..) => false,
     })
 }
 
@@ -1543,11 +2657,11 @@ pub fn mouse(app: &mut App, m: MouseEvent, hit: Option<Hit>) {
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => match hit {
             Some(Hit::TList(i)) => {
-                t.list_item = i as usize;
+                t.list_item = i;
                 t.focus = Some(TFocus::List);
-                let band = t.list_items().get(i as usize).and_then(|(_, it)| match it {
+                let band = t.list_items().get(i).and_then(|(_, it)| match it {
                     LItem::Band(k) => Some(k.clone()),
-                    LItem::Thread(_) => None,
+                    LItem::New | LItem::Thread(_) | LItem::Pending(..) => None,
                 });
                 match band {
                     Some(k) => {
@@ -1650,4 +2764,186 @@ mod down_words_tests {
         let was = text(&t);
         assert!(was.contains("threads is down · showing what it last said") && !was.contains("not answered"), "{was}");
     }
+}
+
+#[cfg(test)]
+mod new_thread_tests {
+    use super::*;
+
+    fn pool(cards: &[(&str, bool)], known: bool) -> live::Pool {
+        let mut p = live::Pool { known, board: crate::pool::model::Board { cards: Vec::new(), totals: Default::default(), exported: known, dead: None, machine_login: None, warn_below_days: 0.0 }, loading: Vec::new(), marks: Default::default(), subscriptions: Default::default() };
+        let mut accounts = crate::pool::model::Fold::new(crate::pool::model::ACCOUNTS);
+        for (k, registered) in cards {
+            accounts.rows.insert(k.to_string(), serde_json::json!({"registered": registered}));
+        }
+        let empty = crate::pool::model::Fold::new(crate::pool::model::NON_IDLE);
+        p.board.cards = crate::pool::model::project(&accounts, &empty, &crate::pool::model::Fold::new(crate::pool::model::THREADS), &crate::pool::model::Fold::new(crate::pool::model::SUMMARY), Utc::now()).cards;
+        p
+    }
+
+    fn lm(key: &str, name: &str) -> LocalModel {
+        LocalModel { key: key.into(), name: name.into() }
+    }
+
+    /// **THE DEFAULT IS THE DAEMON'S RULE**, read off the pool: a Claude
+    /// account → the accounts pool; only `local` → local inference, on Qwen
+    /// when registered, else the first; none → nothing; the pool not arrived
+    /// → unknown. A login that left the roster is not an account.
+    #[test]
+    fn the_default_follows_the_daemons_rule() {
+        let locals = vec![lm("gptoss", "gpt-oss-120b-MXFP4"), lm("qwen", "Qwen3.6-35B-A3B-Q8_0")];
+        assert_eq!(new_default(Some(&pool(&[("a@example.com", true), ("local", true)], true)), &locals), NewDefault::Claude);
+        assert_eq!(new_default(Some(&pool(&[("local", true)], true)), &locals), NewDefault::Local("qwen".into()));
+        assert_eq!(new_default(Some(&pool(&[("local", true)], true)), &locals[..1]), NewDefault::Local("gptoss".into()));
+        assert_eq!(new_default(Some(&pool(&[("local", true)], true)), &[]), NewDefault::Nothing);
+        assert_eq!(new_default(Some(&pool(&[("gone@example.com", false), ("local", true)], true)), &locals), NewDefault::Local("qwen".into()));
+        assert_eq!(new_default(Some(&pool(&[], false)), &locals), NewDefault::Unknown);
+        assert_eq!(new_default(None, &locals), NewDefault::Unknown);
+        let mut loading = pool(&[("local", true)], true);
+        loading.loading = vec!["b@example.com".into()];
+        assert_eq!(new_default(Some(&loading), &locals), NewDefault::Claude, "an account still loading is an account");
+    }
+
+    /// **LOCAL INFERENCE IS WHERE A THREAD RUNS, NEVER A MODEL** (owner,
+    /// 2026-11-24: "you added local as a model … BAD BAD"). No model list
+    /// the box offers, for any resource and any daemon state, holds a
+    /// `local` entry or the daemon's `local:<key>` spelling; what is shown
+    /// is the model's own name. The daemon's spelling exists only in
+    /// `daemon_model`'s output.
+    #[test]
+    fn no_model_list_holds_a_local_entry() {
+        let locals = vec![lm("qwen", "Qwen3.6-35B-A3B-Q8_0"), lm("gptoss", "gpt-oss-120b-MXFP4")];
+        let local = NewDefault::Local("qwen".into());
+        for d in [NewDefault::Claude, local.clone(), NewDefault::Nothing, NewDefault::Unknown] {
+            for r in new_resources(&locals, &d) {
+                for m in models_of(r, &locals) {
+                    assert!(!m.to_ascii_lowercase().starts_with("local"), "{r:?} offers the model {m:?}");
+                    let shown = new_model(&Pick { resource: Some(r), model: Some(m.clone()) }, &d, &locals);
+                    let name = shown.runs_on.clone().unwrap_or_default();
+                    assert!(!name.to_ascii_lowercase().contains("local"), "{r:?}/{m:?} is shown as {name:?}");
+                    assert!(!shown.words.contains("local:"), "{shown:?}");
+                }
+            }
+        }
+        assert!(CLAUDE_MODELS.iter().all(|m| !m.contains("local")));
+        // The shown names, and where they run.
+        assert_eq!(shown_model("local:qwen", &locals), (Some(Resource::Local), "Qwen3.6-35B-A3B-Q8_0".to_string()));
+        assert_eq!(shown_model("sonnet", &locals), (Some(Resource::Claude), "sonnet".to_string()));
+        assert_eq!(unlocal("thread started · local:qwen · /x", &locals), "thread started · local inference running Qwen3.6-35B-A3B-Q8_0 · /x");
+    }
+
+    /// **THE DAEMON'S WORDS, IN THE OWNER'S TERMS** (DF1 round 3): its
+    /// notes and refusals that say "local model" or name `local:<key>` are
+    /// shown as a thread on local inference running <model name>. The
+    /// sentences are a local-threads daemon's own.
+    #[test]
+    fn daemon_words_about_local_models_are_shown_in_the_owners_terms() {
+        let locals = vec![lm("qwen", "Qwen3.6-35B-A3B-Q8_0")];
+        let cases = [
+            (
+                "no Claude account is logged in; pick a local model instead — local:qwen — or log in a Claude account",
+                "no Claude account is logged in; pick local inference instead — local inference running Qwen3.6-35B-A3B-Q8_0 — or log in a Claude account",
+            ),
+            ("local:qwen did not finish loading within 60 s", "local inference running Qwen3.6-35B-A3B-Q8_0 did not finish loading within 60 s"),
+            ("loading a local model", "loading local inference"),
+            ("unloading the local model", "unloading local inference"),
+            ("local inference is on: `local:<name>` threads run on this Mac", "local inference is on: `local inference` threads run on this Mac"),
+            ("at the last clean stop (t): 2 thread(s) on a local model", "at the last clean stop (t): 2 thread(s) on local inference"),
+            ("no local model named \"x\" is configured", "no model on local inference named \"x\" is configured"),
+            ("session init · local:qwen · /tmp", "session init · local inference running Qwen3.6-35B-A3B-Q8_0 · /tmp"),
+            ("a Claude turn on sonnet", "a Claude turn on sonnet"),
+        ];
+        for (from, want) in cases {
+            let got = unlocal(from, &locals);
+            assert_eq!(got, want);
+            assert!(!got.contains("local:") && !got.contains("local model"), "{got}");
+        }
+    }
+
+    /// **WHAT IS SENT IS WHAT WAS SAID**: whenever the box names a resource
+    /// and a model, the create carries them (through `daemon_model`); only
+    /// an unknown default sends `auto`.
+    #[test]
+    fn the_wire_carries_the_choice_the_box_names() {
+        let locals = vec![lm("qwen", "Qwen3.6-35B-A3B-Q8_0"), lm("gptoss", "gpt-oss-120b-MXFP4")];
+        let local = NewDefault::Local("qwen".into());
+        let m = new_model(&Pick::default(), &local, &locals);
+        assert_eq!((m.resource, m.wire.as_str(), m.runs_on.as_deref()), (Some(Resource::Local), "local:qwen", Some("Qwen3.6-35B-A3B-Q8_0")));
+        let m = new_model(&Pick::default(), &NewDefault::Claude, &locals);
+        assert_eq!((m.resource, m.wire.as_str()), (Some(Resource::Claude), "sonnet"));
+        let m = new_model(&Pick { resource: Some(Resource::Local), model: Some("gptoss".into()) }, &NewDefault::Claude, &locals);
+        assert_eq!(m.wire, "local:gptoss");
+        // The Claude pool is not offered with no account: a pick of it falls
+        // back to where the daemon can run it.
+        let m = new_model(&Pick { resource: Some(Resource::Claude), model: Some("opus".into()) }, &local, &locals);
+        assert_eq!(m.resource, Some(Resource::Local));
+        assert_eq!(new_model(&Pick::default(), &NewDefault::Unknown, &[]).wire, "auto");
+        assert_eq!(new_model(&Pick::default(), &NewDefault::Nothing, &[]).wire, "auto");
+        assert_eq!(new_resources(&locals, &local), vec![Resource::Local]);
+        assert_eq!(new_resources(&locals, &NewDefault::Claude), vec![Resource::Claude, Resource::Local]);
+        assert_eq!(new_resources(&[], &NewDefault::Claude), vec![Resource::Claude]);
+    }
+
+    /// **A LOCAL THREAD SAYS WHERE IT RUNS AND ITS MODEL'S NAME**: the
+    /// header names the model and `local inference`, and the assistant's
+    /// turns are headed by the model's name — never `local:qwen`.
+    /// Opposition: a Claude thread's turns stay `claude`.
+    #[test]
+    fn a_local_thread_names_its_model_in_the_header_and_on_its_turns() {
+        let mut t = Threads { open: Some("t1".into()), ..Default::default() };
+        t.locals = vec![lm("qwen", "Qwen3.6-35B-A3B-Q8_0")];
+        t.head = Some(Thread { id: "t1".into(), name: "hash maps".into(), project: String::new(), state: "idle".into(), active: false, unread: 0, age: String::new(), pinned: false, archived: false, unassigned: false });
+        t.transcript = vec![Block::Assistant { at: "17:14".into(), took: String::new(), text: "Paris.".into() }, Block::Note { text: "thread started · local:qwen · /w".into() }];
+        let text = |t: &Threads| {
+            let mut out: Vec<String> = vec![t.header().iter().map(|s| s.content.to_string()).collect()];
+            out.extend(t.chat(80).lines.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()));
+            out.join("\n")
+        };
+        t.head_model = "local:qwen".into();
+        let s = text(&t);
+        assert!(s.lines().next().unwrap().contains("Qwen3.6-35B-A3B-Q8_0 · local inference"), "{s}");
+        assert!(s.contains("Qwen3.6-35B-A3B-Q8_0 · 17:14") && !s.contains("claude ·"), "{s}");
+        assert!(!s.contains("local:"), "the daemon's spelling is shown:\n{s}");
+        t.head_model = "sonnet".into();
+        let s = text(&t);
+        assert!(s.contains("claude · 17:14"), "{s}");
+    }
+
+    /// **DF1i F6, REPRO**: with the open thread the only one, its own unread
+    /// read "N unread elsewhere" on its own first line. Elsewhere is the
+    /// other threads.
+    #[test]
+    fn unread_elsewhere_never_counts_the_open_thread() {
+        let row = |id: &str, unread: usize| Thread { id: id.into(), name: id.into(), project: String::new(), state: "idle".into(), active: false, unread, age: String::new(), pinned: false, archived: false, unassigned: false };
+        let mut t = Threads { open: Some("t1".into()), ..Default::default() };
+        t.rows = vec![row("t1", 3)];
+        t.head = Some(row("t1", 3));
+        let line = |t: &Threads| t.header().iter().map(|s| s.content.to_string()).collect::<String>();
+        assert!(!line(&t).contains("elsewhere"), "{}", line(&t));
+        t.rows.push(row("t2", 2));
+        assert!(line(&t).contains("2 unread elsewhere"), "{}", line(&t));
+    }
+
+    /// **A THREAD IS ITS CAULDRON'S BY ITS DIRECTORY** (owner's report): under
+    /// this cauldron's directory it is this one's; under another's, that
+    /// one's and not listed here; under both, the deeper one's; under none,
+    /// or with no directory said yet, unassigned — never dropped.
+    #[test]
+    fn a_threads_cauldron_is_the_deepest_directory_its_cwd_is_under() {
+        let s = Scope {
+            name: "a".into(),
+            dir: "/r/data/a/workspace".into(),
+            others: vec![("b".into(), "/r/data/b/workspace".into()), ("repo".into(), "/code/x".into()), ("sub".into(), "/code/x/apps".into())],
+        };
+        assert_eq!(s.owner("/r/data/a/workspace"), Owner::This);
+        assert_eq!(s.owner("/r/data/a/workspace/t1"), Owner::This);
+        assert_eq!(s.owner("/r/data/b/workspace"), Owner::Other("b".into()));
+        assert_eq!(s.owner("/code/x/apps/tui"), Owner::Other("sub".into()));
+        assert_eq!(s.owner("/code/x/lib"), Owner::Other("repo".into()));
+        assert_eq!(s.owner("/Users/me/.aui/miscellaneous"), Owner::Unassigned);
+        assert_eq!(s.owner(""), Owner::Unassigned);
+        // A sibling whose name only starts the same is not under it.
+        assert_eq!(s.owner("/r/data/a/workspace2"), Owner::Unassigned);
+    }
+
 }

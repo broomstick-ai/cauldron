@@ -3387,6 +3387,13 @@ impl ThreadManager {
             }
         }
         self.emit_status(&id);
+        // `threads/cauldron-list` folds a new thread's header and settings
+        // (its cwd and app) into the pages consumers hold: the one fold that
+        // can use them for a key nobody holds yet. ADDITIVE: the pool's fold
+        // drops them for an unheld key, as the paragraph above says.
+        if self.hub.any_tracking() {
+            let _ = self.emit_thread_facts(&id);
+        }
         // `changed` is unconditionally true: this function REFUSES an id that
         // already exists, so there is no re-assertion path to report.
         Ok((id, promise.accepted(visible).changed(true)))
@@ -8104,6 +8111,9 @@ impl ThreadManager {
         // The index of recent VISITS — `recent`'s sibling, same parent.
         self.hub
             .register(crate::shapes::recent_visits::RecentVisits, self.clone());
+        // One cauldron's root threads, a page per key — also under `threads`.
+        self.hub
+            .register(crate::shapes::cauldron_list::CauldronList, self.clone());
         // The non-idle roster — the THIRD index under `threads`, so after the
         // pool for the same parents-first reason. It hydrates from the SAME read
         // `accounts` uses (`thread_rows_non_idle`), through its own request

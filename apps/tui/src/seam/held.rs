@@ -77,6 +77,11 @@ pub const SUMMARY: &str = "threads/summary";
 /// The order to look at first, plus the unread roll-up over it. One key,
 /// `fleet`.
 pub const RECENT: &str = "threads/recent-updates";
+/// **ONE CAULDRON'S ROOT THREADS, A PAGE PER KEY** — the list a face draws,
+/// newest activity first, with the scope's count. `PerKey`: the key is the
+/// page (`{"v":1,"under"|"outside":…,"from":…,"count":…}`); a face holds the
+/// pages it draws. Absent from `shapes/list` on a producer without it.
+pub const CAULDRON_LIST: &str = "threads/cauldron-list";
 /// A thread's LIVE EVENT LOG — a bounded window of raw ledger rows, every kind.
 /// This is the shape that made the seam possible: with it the legacy firehose
 /// carries nothing either face reads, and `ledger.rs` is a plain mirror rather
@@ -628,7 +633,7 @@ impl Held {
 
     pub fn new() -> Self {
         let mut mirrors = BTreeMap::new();
-        for shape in [THREADS, SUMMARY, RECENT, LOG, ACCOUNTS, GAUGE_HISTORY, NON_IDLE, NARRATION, HEARTBEAT] {
+        for shape in [THREADS, SUMMARY, RECENT, CAULDRON_LIST, LOG, ACCOUNTS, GAUGE_HISTORY, NON_IDLE, NARRATION, HEARTBEAT] {
             mirrors.insert(shape, Mirror::new(shape));
         }
         Self {

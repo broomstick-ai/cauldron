@@ -169,6 +169,10 @@ pub enum Verb {
     /// `threads/{id}/cancel` — interrupt the running turn. No parameters at
     /// all: the subject is the whole of the ask.
     Cancel { thread: String },
+    /// `threads/{id}/queue_cancel` — take one waiting message out of the
+    /// thread's queue (DF3i F2). `cancel` interrupts a turn and leaves a
+    /// queued message waiting, to go with his next one.
+    QueueCancel { thread: String, message_id: u64 },
     /// `threads/create` — the only act whose subject does not exist yet, which
     /// is why the id is a PARAMETER and not a path segment. `name` is the name
     /// he gave it in the new-thread modal (TUI-P1a, TC-01), written by the
@@ -202,6 +206,7 @@ impl Verb {
         match self {
             Verb::Send { .. } => "send",
             Verb::Cancel { .. } => "cancel",
+            Verb::QueueCancel { .. } => "queue_cancel",
             Verb::Create { .. } => "create",
             Verb::Name { .. } => "name",
             Verb::Model { .. } => "model",
@@ -213,6 +218,7 @@ impl Verb {
         match self {
             Verb::Send { thread, .. }
             | Verb::Cancel { thread }
+            | Verb::QueueCancel { thread, .. }
             | Verb::Create { thread, .. }
             | Verb::Name { thread, .. }
             | Verb::Model { thread, .. } => thread,
@@ -423,7 +429,31 @@ pub fn route_daemon_model(act: &ThreadAct, t: &ThreadRef) -> Option<Wire> {
 /// derivation of another process's identity, drifting the moment either moves,
 /// and it would make this face claim to BE the AUI. So it sends the minimum
 /// that creates a thread, says `app_id` is the TUI, and nothing more.
+/// The model word that asks the daemon for its default: `sonnet` while a
+/// Claude account can take it, a registered local model when none can.
+pub const DAEMON_DEFAULT_MODEL: &str = "auto";
+
 pub fn route_new_thread(id: &Uuid, cwd: &Path, model: Model, name: Option<&str>) -> Wire {
+    route_new_thread_plain(id, cwd, &model_alias(model), name)
+}
+
+/// [`route_new_thread`], with `extra` fields of the daemon's thread settings
+/// (`ThreadSettings`) laid over the blob: the Cauldron face's Permissions
+/// (`permission_mode`, `tools.allowed_tools`, …). A key `extra` does not
+/// name is the daemon's default.
+pub fn route_new_thread_with(id: &Uuid, cwd: &Path, model: &str, name: Option<&str>, extra: &serde_json::Map<String, Value>) -> Wire {
+    let mut wire = route_new_thread_plain(id, cwd, model, name);
+    if let Wire::Daemon(Verb::Create { settings, .. }) = &mut wire {
+        if let Some(m) = settings.as_object_mut() {
+            for (k, v) in extra {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    wire
+}
+
+fn route_new_thread_plain(id: &Uuid, cwd: &Path, model: &str, name: Option<&str>) -> Wire {
     Wire::Daemon(Verb::Create {
         thread: id.to_string(),
         // **THE NAME HE TYPED IN THE MODAL** (TUI-P1a, TC-01), trimmed; blank
@@ -436,7 +466,7 @@ pub fn route_new_thread(id: &Uuid, cwd: &Path, model: Model, name: Option<&str>)
         // nothing to be refused for.
         settings: json!({
             "cwd": cwd.display().to_string(),
-            "model": model_alias(model),
+            "model": model,
             // **WHICH LOGIN IT RUNS ON IS THE DAEMON'S, ALWAYS** (DIR-24),
             // and `auto` is the daemon's own default — sent explicitly
             // because the AUI sends it explicitly, and a face that relied
@@ -1007,15 +1037,17 @@ mod tests {
         // matched nothing, the `assert_eq!` went RED and every
         // `!src.contains(…)` under it went SILENT. A positive assertion fails
         // loudly when its subject is renamed; a negative one goes quiet.
-        for verb in ["Verb::Cancel", "Verb::Send", "Verb::Create", "Verb::Name"] {
+        for verb in ["Verb::Cancel", "Verb::QueueCancel", "Verb::Send", "Verb::Create", "Verb::Name"] {
             assert!(
                 src.contains(verb),
                 "`{verb}` is not constructed in this router, so the claims \
                  below are about a file that routes nothing to the daemon"
             );
         }
-        // And no FIFTH. `Verb` is four variants; this asserts the router uses
-        // all four and names no other, which together say the set is closed.
+        // And no SIXTH. `Verb` is five variants (`QueueCancel` added for DF3i
+        // F2, deliberately: "queued · ^C stops it" must be true); this asserts
+        // the file uses all five and names no other, which together say the
+        // set is closed.
         //
         // **`Verb::` AS A WHOLE PATH SEGMENT, NOT AS A SUBSTRING.** A bare
         // `match_indices("Verb::")` also matches inside `AccountVerb::` (V1.6),
@@ -1040,8 +1072,8 @@ mod tests {
                 .unwrap_or(rest.len());
             let name = &rest[..end];
             assert!(
-                ["Cancel", "Send", "Create", "Name", "Model"].contains(&name),
-                "`Verb::{name}` is routed and is not one of the five this face \
+                ["Cancel", "QueueCancel", "Send", "Create", "Name", "Model"].contains(&name),
+                "`Verb::{name}` is routed and is not one of the six this face \
                  speaks — widening the surface is a deliberate act, not an edit"
             );
         }

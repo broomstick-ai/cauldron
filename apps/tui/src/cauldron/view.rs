@@ -22,11 +22,19 @@ use crate::cauldron::tags;
 /// The divider's grabber: one glyph, at the middle of the line.
 pub const GRABBER: &str = "⣿";
 
+/// **ONE FRAME, AND THE ONE DOOR TO THE TERMINAL.** Whatever a page drew,
+/// from wherever its text came (a soup's records, the threads daemon, a
+/// file), every cell is passed through [`look::scrub`] before the frame is
+/// handed to the terminal: no control character, escape sequence, C1 byte
+/// or bidi override reaches it. This is the choke point; no page sanitises
+/// on its own.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_face(frame, app);
     // #34: the frame as drawn is what a drag selects; the selection is
     // painted over it.
     crate::cauldron::select::draw(app, frame.buffer_mut());
+    // N3i B2: no control character of any drawn text reaches the terminal.
+    look::scrub(frame.buffer_mut());
 }
 
 fn draw_face(frame: &mut Frame, app: &mut App) {
@@ -36,9 +44,10 @@ fn draw_face(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.select.clear_soft();
     let area = frame.area();
-    // V1.1: two tab bars, the global one on top and the environment's
-    // under it.
-    let [top, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
+    // Issue #29: one bar — the main bar — and, only while a settings page is
+    // shown, the Settings bar under it.
+    let bars = if app.ctab.is_page() { 2 } else { 1 };
+    let [top, body] = Layout::vertical([Constraint::Length(bars), Constraint::Min(1)]).areas(area);
     frame.render_widget(Block::new().style(palette::base()), area);
     if app.first_run.is_some() {
         draw_first_run(frame, app, area);
@@ -77,19 +86,22 @@ fn draw_first_run(frame: &mut Frame, app: &mut App, area: Rect) {
     app.first_run_at = at;
 }
 
-/// **THE TWO TAB BARS** (V1.1; release plan R-V1 item 1, product spec
-/// §12: *"two tab bars like on top of each other ... different colors, like
-/// the global above and then the environment below"*). Row 0 is the GLOBAL
-/// bar — what was Config: TUI · Devices · Providers · Accounts — on
-/// [`look::global_bar_bg`]; row 1 the ENVIRONMENT bar on [`look::env_bar_bg`]:
-/// the environment's dropdown at its left (it scopes that bar), then
-/// Cauldron · Threads · Status · Permissions · Settings. No caption names
-/// either bar, no tab carries a number, and exactly one tab of the two bars
-/// is lit: the one shown.
+/// **THE TAB BARS** (issue #29: *"the sub-menu tab bar sits within the
+/// Settings view (below the main bar), and shows only while Settings is
+/// open"*). Row 0 is the MAIN bar on [`look::env_bar_bg`]: the environment's
+/// dropdown at its left (it scopes that bar), then Cauldron · Threads ·
+/// Status · Settings. While a settings page is shown, row 1 is the SETTINGS
+/// bar on [`look::global_bar_bg`] — This cauldron · Permissions · TUI ·
+/// Devices · Providers · Accounts — and the main bar's Settings is lit with
+/// the page shown. No caption names either bar and no tab carries a number.
 fn draw_top(frame: &mut Frame, app: &mut App, area: Rect) {
-    let [global, envr] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-    draw_global_bar(frame, app, global);
-    draw_env_bar(frame, app, envr);
+    if app.ctab.is_page() {
+        let [envr, settings] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        draw_env_bar(frame, app, envr);
+        draw_settings_bar(frame, app, settings);
+    } else {
+        draw_env_bar(frame, app, area);
+    }
 }
 
 /// The tabs `tabs` flush right in `r` on `bg`, `sep_w` 3 (` | `) or 1
@@ -103,7 +115,9 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, r: Rect, tabs: &[CTab], labels: &
             spans.push(sep());
             x += sep_w as u16;
         }
-        let style = if t == app.ctab {
+        // The main bar's Settings is lit while any settings page is shown.
+        let lit = t == app.ctab || (t == CTab::Settings && app.ctab.is_page());
+        let style = if lit {
             palette::ink().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
             palette::muted()
@@ -119,19 +133,42 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, r: Rect, tabs: &[CTab], labels: &
     frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(bg)), r);
 }
 
-/// Row 0: the global bar, its tabs flush right as the environment bar's
-/// are, roomy (` | `, a column of margin) while that fits, else tight.
-fn draw_global_bar(frame: &mut Frame, app: &mut App, area: Rect) {
+/// The Settings bar (issue #29), under the main bar while a settings page
+/// is shown: its tabs flush right as the main bar's are, roomy (` | `, a
+/// column of margin) while that fits, else tight. Only the page shown is lit.
+fn draw_settings_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     let bg = look::global_bar_bg();
     frame.render_widget(Block::new().style(Style::new().bg(bg)), area);
-    let labels: Vec<String> = CTab::GLOBAL.iter().map(|t| app.named(t.label())).collect();
+    let labels: Vec<String> = CTab::SETTINGS.iter().map(|t| app.named(t.sub_label())).collect();
     let words_w = labels.iter().map(|l| display_width(l)).sum::<usize>();
     let gaps = labels.len() - 1;
     let roomy = words_w + 3 * gaps + 1;
     let (sep_w, tabs_w) = if roomy <= area.width as usize { (3usize, roomy) } else { (1, words_w + gaps) };
     let rw = (tabs_w as u16).min(area.width);
     let r = Rect { x: area.right().saturating_sub(rw), width: rw, ..area };
-    draw_tabs(frame, app, r, &CTab::GLOBAL, &labels, sep_w, bg);
+    draw_sub_tabs(frame, app, r, &labels, sep_w, bg);
+}
+
+/// The Settings bar's tabs: [`draw_tabs`]'s, but only the page shown lit
+/// (the main bar's Settings stays lit for all of them).
+fn draw_sub_tabs(frame: &mut Frame, app: &mut App, r: Rect, labels: &[String], sep_w: usize, bg: ratatui::style::Color) {
+    let sep = || Span::styled(if sep_w == 3 { format!(" {} ", look::STRIP_SEP) } else { look::STRIP_SEP.to_string() }, palette::muted().bg(bg));
+    let mut x = r.x;
+    let mut spans = Vec::new();
+    for (i, t) in CTab::SETTINGS.iter().copied().enumerate() {
+        if i > 0 {
+            spans.push(sep());
+            x += sep_w as u16;
+        }
+        let style = if t == app.ctab { palette::ink().add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { palette::muted() };
+        let w = display_width(&labels[i]) as u16;
+        spans.push(Span::styled(labels[i].clone(), style.bg(bg)));
+        if x < r.right() {
+            app.hits.push((Rect { x, y: r.y, width: w.min(r.right() - x), height: 1 }, Hit::CTab(t)));
+        }
+        x += w;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::new().bg(bg)), r);
 }
 
 /// Row 1: the environment bar. At its left the ENVIRONMENT, and nothing
@@ -266,8 +303,17 @@ fn draw_surface(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_soup(frame: &mut Frame, app: &mut App, area: Rect) {
+    // The environment's real soups are read off this thread (`soups`); the
+    // reader starts the first time the tab is drawn.
+    if !app.soups.is_started() {
+        let env = app.env.clone();
+        app.soups.start(&env);
+    }
     let lit = app.focus != Focus::Input;
-    let title = legend(app, area, Title::Surface, if lit { palette::ink2() } else { palette::muted() });
+    let style = if lit { palette::ink2() } else { palette::muted() };
+    // On a soup's row the box's legend says what it shows: the soup (its
+    // page says read-only).
+    let title = if app.on_soup() { Line::from(Span::styled(" soup ", style)).right_aligned() } else { legend(app, area, Title::Surface, style) };
     let block = Block::new().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(palette::muted()).title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -323,7 +369,19 @@ fn draw_tree(frame: &mut Frame, app: &mut App, area: Rect) {
         app.hits.push((Rect { x: area.x + w.saturating_sub(2) as u16, y: area.y, width: 1, height: 1 }, Hit::AddRoot));
     }
     lines.push(Line::from(Span::styled("─".repeat(w), palette::muted())));
-    let at = if app.on_add_root { 0 } else if app.on_below { vis.len().saturating_sub(1) } else { vis.iter().position(|&g| g == app.selected).unwrap_or(0) };
+    // The rows: the surface's clusters, then the soups' section (its line,
+    // its header, its rows).
+    let soup_rows = app.soups.rows();
+    let total = vis.len() + crate::cauldron::soups::sidebar_len(app);
+    let at = if app.on_add_root {
+        0
+    } else if app.on_below {
+        total.saturating_sub(1)
+    } else if let Some(p) = app.soups.at.as_ref().and_then(|x| soup_rows.iter().position(|r| r == x)) {
+        vis.len() + 2 + p
+    } else {
+        vis.iter().position(|&g| g == app.selected).unwrap_or(0)
+    };
     let mut sel_row: Option<u16> = None;
     let mut below_row: Option<(u16, u16)> = None;
     let mut covered: Vec<u16> = Vec::new();
@@ -346,7 +404,7 @@ fn draw_tree(frame: &mut Frame, app: &mut App, area: Rect) {
         // means. Just remove it"); the selection is a background, painted
         // once the tree is drawn.
         let pad = w.saturating_sub(display_width(&left) + 2);
-        let selected = id == app.selected && !app.on_add_root && !app.on_below;
+        let selected = id == app.selected && !app.on_add_root && !app.on_below && !app.on_soup();
         if selected {
             sel_row = Some(y);
         } else if app.aggregate && scope.contains(&id) {
@@ -361,6 +419,14 @@ fn draw_tree(frame: &mut Frame, app: &mut App, area: Rect) {
         let mx = area.x + 1 + (g.depth * 2) as u16;
         if !g.children.is_empty() && mx < area.right() {
             app.hits.push((Rect { x: mx, y, width: 2, height: 1 }, Hit::Disclosure(id)));
+        }
+    }
+    let drawn = lines.len() - 2;
+    if drawn < h {
+        let y = area.y + 2 + drawn as u16;
+        let first = top.saturating_sub(vis.len());
+        if let Some(y) = crate::cauldron::soups::sidebar_lines(app, area, y, first, h - drawn, &mut lines) {
+            sel_row = Some(y);
         }
     }
     // THE SWITCH AT THE FOOT (b964d571 msg 23: "a toggle at the bottom of
@@ -435,6 +501,10 @@ fn draw_ktabs(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_content(frame: &mut Frame, app: &mut App, area: Rect) {
+    // A soup's row: its page, read-only, with no cluster tabs.
+    if app.on_soup() {
+        return crate::cauldron::soups::draw_page(frame, app, area);
+    }
     // The strip, then the page under it. No header and no line between
     // them: the strip's background is the edge (msg 235).
     let [tabs, inner] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
@@ -1427,6 +1497,91 @@ fn draw_modal_body(frame: &mut Frame, app: &mut App, area: Rect) {
             form_buttons(app, &mut lines, inner, "rename");
             frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
         }
+        // Issue #29: a new thread's name, and the model it will run on —
+        // said before Enter, against the account list the connection holds.
+        // DF1i F2: the open thread's options, from inside it.
+        Modal::ThreadOptions { sel, .. } => {
+            let tw = 56usize;
+            let t = app.threads.thread().cloned();
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if let Some(t) = &t {
+                lines.push(Line::from(Span::styled(t.name.clone(), palette::ink().add_modifier(Modifier::BOLD))));
+                let (r, model) = crate::cauldron::threads::shown_model(&app.threads.head_model, &app.threads.locals);
+                let place = r.map(|r| r.label()).unwrap_or("—");
+                lines.push(Line::from(vec![Span::styled("runs on  ", palette::muted()), Span::styled(place.to_string(), palette::ink2())]));
+                lines.push(Line::from(vec![Span::styled("model    ", palette::muted()), Span::styled(if model.is_empty() { "—".to_string() } else { model }, palette::ink2())]));
+                lines.push(Line::from(vec![Span::styled("state    ", palette::muted()), Span::styled(if t.state.is_empty() { "—".to_string() } else { t.state.clone() }, palette::ink2())]));
+                lines.push(Line::default());
+            }
+            for (i, (what, can)) in app.thread_actions().into_iter().enumerate() {
+                let style = if !can { palette::muted() } else if i == sel { palette::amber().add_modifier(Modifier::BOLD) } else { palette::ink() };
+                let mark = if i == sel { "› " } else { "  " };
+                let tail = if !can { "  (no turn is running)" } else { "" };
+                lines.push(Line::from(Span::styled(format!("{mark}{what}{tail}"), style)));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("↑↓ choose · enter does it · esc closes · ^C interrupts too", palette::muted())));
+            let inner = modal_box(frame, app, area, tw as u16 + 4, lines.len() as u16 + 4, "Thread options");
+            frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
+        }
+        Modal::ThreadName { name, error, .. } => {
+            let tw = 48usize;
+            let mut lines = vec![Line::from(vec![
+                Span::styled("› ", palette::amber()),
+                Span::styled(name.clone(), palette::ink()),
+                Span::styled("▏", palette::amber()),
+            ])];
+            if let Some(err) = &error {
+                lines.push(Line::default());
+                for row in wrap_plain(err, tw) {
+                    lines.push(Line::from(Span::styled(row, palette::red())));
+                }
+            }
+            let inner = modal_box(frame, app, area, tw as u16 + 4, lines.len() as u16 + 6, "Rename the thread");
+            form_buttons(app, &mut lines, inner, "rename");
+            frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
+        }
+        Modal::NewThread { name, error, .. } => {
+            // The box's text width: what `modal_box` leaves inside its two
+            // borders and their margins.
+            let tw = 56usize;
+            let m = app.new_thread_model();
+            let mut lines = vec![Line::from(vec![
+                Span::styled("› ", palette::amber()),
+                Span::styled(name.clone(), palette::ink()),
+                Span::styled("▏", palette::amber()),
+            ])];
+            lines.push(Line::from(Span::styled("blank: it is called by its first message", palette::muted())));
+            lines.push(Line::default());
+            if let Some(m) = m {
+                // Two choices, said before Enter: WHERE it runs (a
+                // resource) and WHICH model (of that resource's).
+                let place = m.resource.map(|r| r.label().to_string()).unwrap_or_else(|| "—".to_string());
+                lines.push(Line::from(vec![
+                    Span::styled("runs on  ", palette::muted()),
+                    Span::styled(place, palette::code().add_modifier(Modifier::BOLD)),
+                    Span::styled("   tab changes it", palette::muted()),
+                ]));
+                let model = m.runs_on.clone().unwrap_or_else(|| "—".to_string());
+                lines.push(Line::from(vec![
+                    Span::styled("model    ", palette::muted()),
+                    Span::styled(model, palette::code().add_modifier(Modifier::BOLD)),
+                    Span::styled("   ↑↓ change it", palette::muted()),
+                ]));
+                for row in wrap_plain(&m.words, tw) {
+                    lines.push(Line::from(Span::styled(row, palette::ink2())));
+                }
+            }
+            if let Some(err) = &error {
+                lines.push(Line::default());
+                for row in wrap_plain(&crate::cauldron::threads::unlocal(err, &app.threads.locals), tw) {
+                    lines.push(Line::from(Span::styled(row, palette::red())));
+                }
+            }
+            let inner = modal_box(frame, app, area, tw as u16 + 4, lines.len() as u16 + 6, "New thread");
+            form_buttons(app, &mut lines, inner, "start");
+            frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
+        }
         Modal::NewCauldron { name, error }
         | Modal::AddAccount { name, error, .. }
         | Modal::AddItem { name, error, .. }
@@ -1767,13 +1922,14 @@ mod tests {
 
     /// Row `y` at `w`: the text, and whether every tab of that row's bar is
     /// whole — on screen and as a click target as wide as its label, on that
-    /// row. V1.1: row 0 the global bar, row 1 the environment bar.
+    /// row. Issue #29: row 0 the main bar; row 1, on a settings page, the
+    /// Settings bar.
     fn bar_row(a: &mut App, w: u16, y: usize) -> (String, bool) {
         let row = crate::cauldron::render_to_text(a, w, 24).unwrap().remove(y);
         let hits = tab_hits(a);
-        let tabs: &[CTab] = if y == 0 { &CTab::GLOBAL } else { &CTab::ENV };
+        let tabs: &[CTab] = if y == 0 { &CTab::ENV } else { &CTab::SETTINGS };
         let whole = tabs.iter().all(|t| {
-            let label = a.named(t.label());
+            let label = a.named(if y == 0 { t.label() } else { t.sub_label() });
             let lw = display_width(&label) as u16;
             row.contains(&label) && hits.iter().any(|(h, r)| h == t && r.width == lw && r.right() <= w && r.y as usize == y)
         });
@@ -1781,13 +1937,13 @@ mod tests {
     }
 
     fn top(a: &mut App, w: u16) -> (String, bool) {
-        bar_row(a, w, 1)
+        bar_row(a, w, 0)
     }
 
-    /// Re-audit 10 D8, with V1.1's bars: at 60 columns (V1.1 spec item 7)
-    /// both bars are whole, prod and design, and the environment still leads
-    /// its bar — whole where the bar leaves room, else its NAME crops and
-    /// never a tab (`draw_env_bar`'s rule).
+    /// Re-audit 10 D8, with issue #29's bars: at 60 columns (V1.1 spec item
+    /// 7) both bars are whole, prod and design, and the environment still
+    /// leads the main bar — whole where the bar leaves room, else its NAME
+    /// crops and never a tab (`draw_env_bar`'s rule).
     #[test]
     fn d8_the_root_tabs_never_crop_at_60_columns() {
         for env in ["prod", "design"] {
@@ -1798,39 +1954,76 @@ mod tests {
             // whole again.
             let (row, whole) = top(&mut a, 60);
             assert!(whole, "{env}: {row:?}");
-            assert!(row.ends_with("Cauldron|Threads|Status|Permissions|Settings|Summary"), "{env}: {row:?}");
+            // Five tabs now (issue #29's four and Summary): roomy or tight,
+            // every tab whole and in order; the environment leads, its name
+            // cropped where the tabs leave it no room, whole at 64.
+            assert!(row.replace(' ', "").ends_with("Cauldron|Threads|Status|Settings|Summary"), "{env}: {row:?}");
             assert!(row.trim_start().starts_with(&env[..2]), "{env}: the environment leads: {row:?}");
             let (row, whole) = top(&mut a, 64);
             assert!(whole && row.trim_start().starts_with(&format!("{env} ")), "{env}: the environment leads, whole: {row:?}");
-            let (row, whole) = bar_row(&mut a, 60, 0);
-            assert!(whole && row.ends_with("TUI | Devices | Providers | Accounts"), "{env}: {row:?}");
+            a.set_ctab(CTab::Tui);
+            let (row, whole) = bar_row(&mut a, 60, 1);
+            assert!(whole && row.ends_with("This cauldron|Permissions|TUI|Devices|Providers|Accounts"), "{env}: {row:?}");
             // Wide, the roomy strip it always had.
+            let (row, whole) = bar_row(&mut a, 120, 1);
+            assert!(whole && row.ends_with("This cauldron | Permissions | TUI | Devices | Providers | Accounts"), "{env}: {row:?}");
+            a.set_ctab(CTab::Cauldron);
             let (row, whole) = top(&mut a, 120);
-            assert!(whole && row.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{env}: {row:?}");
+            assert!(whole && row.ends_with("Cauldron | Threads | Status | Settings | Summary"), "{env}: {row:?}");
         }
     }
 
-    /// The sweep, 30..=200 columns: wherever the environment bar's tabs and
-    /// the dropdown can share the row at all (the tight strip and ` x ▾ `),
-    /// every tab is whole; a long environment name crops, the tabs never do.
-    /// The global bar is whole wherever its tight strip fits.
+    /// The sweep, 30..=200 columns: wherever the main bar's tabs and the
+    /// dropdown can share the row at all (the tight strip and ` x ▾ `), every
+    /// tab is whole; a long environment name crops, the tabs never do. The
+    /// Settings bar is whole wherever its tight strip fits.
     #[test]
     fn d8_tabs_whole_at_every_width_they_can_fit() {
         for env in ["prod", "design", "a-very-long-environment-name"] {
             let mut a = app(env);
+            a.set_ctab(CTab::Settings);
             let tight = CTab::ENV.iter().map(|t| display_width(&a.named(t.label()))).sum::<usize>() + CTab::ENV.len() - 1;
-            let gtight = CTab::GLOBAL.iter().map(|t| display_width(&a.named(t.label()))).sum::<usize>() + CTab::GLOBAL.len() - 1;
+            let stight = CTab::SETTINGS.iter().map(|t| display_width(&a.named(t.sub_label()))).sum::<usize>() + CTab::SETTINGS.len() - 1;
             for w in 30..=200u16 {
                 let (row, whole) = top(&mut a, w);
                 if w as usize >= tight + 3 + 3 {
                     assert!(whole, "{env} at {w}: {row:?}");
                 }
                 assert!(row.contains('▾'), "{env} at {w}: the dropdown is always there: {row:?}");
-                let (row, whole) = bar_row(&mut a, w, 0);
-                if w as usize >= gtight {
+                let (row, whole) = bar_row(&mut a, w, 1);
+                if w as usize >= stight {
                     assert!(whole, "{env} at {w}: {row:?}");
                 }
             }
+        }
+    }
+
+    /// **ISSUE #29, ITEM 3: THE SETTINGS BAR SHOWS ONLY INSIDE SETTINGS,
+    /// UNDER THE MAIN BAR.** On Cauldron, Threads and Status the frame has
+    /// one bar and no settings tab anywhere on it; on every settings page the
+    /// main bar is row 0 (its Settings lit) and the Settings bar row 1.
+    /// **ITEM 2:** Permissions is never on the main bar; it is on the
+    /// Settings bar.
+    #[test]
+    fn the_settings_bar_shows_only_on_a_settings_page_and_under_the_main_bar() {
+        let mut a = app("prod");
+        for t in [CTab::Cauldron, CTab::Threads, CTab::Status] {
+            a.set_ctab(t);
+            let rows = crate::cauldron::render_to_text(&mut a, 120, 24).unwrap();
+            assert!(rows[0].ends_with("Cauldron | Threads | Status | Settings | Summary"), "{t:?}: {:?}", rows[0]);
+            for word in ["Permissions", "TUI", "Devices", "Providers", "Accounts", "This cauldron"] {
+                assert!(!rows[0].contains(word) && !rows[1].contains(word), "{t:?}: `{word}` is on a bar: {:?}", &rows[..2]);
+            }
+            assert!(!tab_hits(&a).iter().any(|(h, _)| h.is_page() && *h != CTab::Settings), "{t:?}: a settings tab is clickable off Settings");
+        }
+        for t in CTab::SETTINGS {
+            a.set_ctab(t);
+            let rows = crate::cauldron::render_to_text(&mut a, 120, 24).unwrap();
+            assert!(rows[0].ends_with("Cauldron | Threads | Status | Settings | Summary") && !rows[0].contains("Permissions"), "{t:?}: {:?}", rows[0]);
+            assert!(rows[1].ends_with("This cauldron | Permissions | TUI | Devices | Providers | Accounts"), "{t:?}: {:?}", rows[1]);
+            let hits = tab_hits(&a);
+            assert!(hits.iter().any(|(h, r)| *h == t && r.y == 1), "{t:?} is not clickable on the Settings bar");
+            assert!(hits.iter().any(|(h, r)| *h == CTab::Settings && r.y == 0), "the main bar's Settings is not clickable");
         }
     }
 }

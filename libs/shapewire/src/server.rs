@@ -1222,6 +1222,15 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
 
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
+    // DF4i: a lagging connection's rows, repaired a batch at a time; the tick
+    // carries a repair on when no frame arrives to.
+    let mut repair = crate::hub::Repair::default();
+    // DF6i N1: the keys this connection let go of, with the subscribe
+    // watermark at that moment (`hub::left_behind`).
+    let mut left: std::collections::HashMap<(String, Option<String>), crate::hub::SubscribeId> =
+        std::collections::HashMap::new();
+    let mut repair_tick = tokio::time::interval(std::time::Duration::from_millis(50));
+    repair_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -1320,6 +1329,20 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                                     shapes_rx = Some(producer.hub().connect(conn_id));
                                 }
                                 let caller = conn_identity.caller_at(conn_id, peer);
+                                // DF6i N1: a subscribe or unsubscribe settles
+                                // this connection's pending repairs for what it
+                                // names, and an unsubscribe records where its
+                                // leaving falls among subscribe ids.
+                                let settles = crate::server::route(CHASSIS_METHODS, &method)
+                                    .filter(|r| r.template == "shapes/{shape}/subscribe" || r.template == "shapes/{shape}/unsubscribe")
+                                    .and_then(|r| {
+                                        let mut p = params.clone();
+                                        bind_subject(&mut p, &r).ok()?;
+                                        let shape = p.get("shape").and_then(Value::as_str)?.to_string();
+                                        let key = p.get("key").and_then(Value::as_str).map(str::to_string);
+                                        Some((r.template, shape, key))
+                                    });
+                                let watermark = producer.hub().subscribe_watermark();
                                 let outcome =
                                     dispatch(
                                         &producer,
@@ -1330,6 +1353,12 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                                         &mut shape_members,
                                     )
                                         .await;
+                                if let Some((template, shape, key)) = settles {
+                                    repair.forget(&shape, key.as_deref());
+                                    if template == "shapes/{shape}/unsubscribe" {
+                                        left.insert((shape, key), watermark);
+                                    }
+                                }
                                 let msg = ChassisServerMsg::Response { correlate: id, outcome };
                                 if send(&mut tx, &msg).await.is_err() { break; }
                             }
@@ -1400,8 +1429,18 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                         let send_it = match f.to {
                             // MY export. The only thing that ever inserts into
                             // `shape_subs`.
+                            // **NOT A FRAME FOR A KEY IT LET GO OF** (DF6i N1): an
+                            // export queued before this connection's unsubscribe
+                            // must not re-open the gate it closed.
+                            Some(c)
+                                if c == conn_id
+                                    && crate::hub::left_behind(&left, &f.shape, f.key.as_deref(), &f.wire.subscribes) =>
+                            {
+                                false
+                            }
                             Some(c) if c == conn_id => {
                                 if let Some(k) = f.key.clone() {
+                                    left.remove(&(f.shape.clone(), Some(k.clone())));
                                     shape_subs.insert((f.shape.clone(), k));
                                 }
                                 // **A MEMBERSHIP EXPORT OPENS THE MEMBERSHIP
@@ -1470,37 +1509,28 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                         // never await one consumer's drain. Read the counter after
                         // each frame — prompt by construction, since a channel is
                         // full only when there are frames to read.
-                        let dropped = shapes_rx.as_ref().map(|r| r.take_lost()).unwrap_or(0);
-                        if dropped > 0 {
-                            tracing::warn!(
-                                dropped,
-                                conn = conn_id,
-                                "this connection's shape channel overflowed — re-exporting held keys"
-                            );
-                            // **THE NEGOTIATED ASK IS CARRIED THROUGH**, and
-                            // **THE ROSTER IS REPAIRED TOO.** See
-                            // `Hub::resubscribe_lagged` for both defects: routing
-                            // this through `Hub::subscribe` handed a consumer that
-                            // had just fallen behind `Retain::Max` and `Beat::Max`,
-                            // and walking `shape_subs` alone left a `detail: keys`
-                            // subscriber — which holds no key — with no repair at
-                            // all.
-                            for (shape, key) in shape_subs.iter() {
-                                let _ = producer.hub().resubscribe_lagged(
-                                    shape,
-                                    Some(key),
-                                    conn_id,
-                                    crate::wire::Detail::Rows,
-                                );
+                        // **WHAT DID NOT FIT IS REPAIRED ROW BY ROW, COALESCED AND
+                        // PACED** (DF4i: the re-init storm). This used to
+                        // re-subscribe every held key on every frame read after an
+                        // overflow; see `hub::Repair` for why that grew the
+                        // daemon to tens of GB, and for the bound now.
+                        if let Some(r) = shapes_rx.as_ref() {
+                            let mut dirty = r.take_dirty();
+                            crate::hub::forget_left(&mut dirty, &left);
+                            let dropped = r.take_lost();
+                            if !dirty.is_empty() {
+                                if repair.pending() == 0 {
+                                    tracing::warn!(
+                                        dropped,
+                                        rows = dirty.rows.len(),
+                                        all = dirty.all,
+                                        conn = conn_id,
+                                        "this connection's shape channel overflowed — repairing the rows it was not sent"
+                                    );
+                                }
+                                repair.note(dirty, &shape_subs, &shape_members);
                             }
-                            for shape in shape_members.iter() {
-                                let _ = producer.hub().resubscribe_lagged(
-                                    shape,
-                                    None,
-                                    conn_id,
-                                    crate::wire::Detail::Keys,
-                                );
-                            }
+                            repair.step(producer.hub(), conn_id, r.queued());
                         }
                     }
                     // The hub dropped this connection's sink, which only happens
@@ -1510,6 +1540,18 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
             }
             _ = ping.tick() => {
                 if tx.send(Message::Ping(Vec::new())).await.is_err() { break; }
+            }
+            // Also while rows are owed with nothing left to read (the stalled
+            // reader): they go out once the connection has room.
+            _ = repair_tick.tick(), if repair.pending() > 0 || shapes_rx.as_ref().is_some_and(|r| r.has_dirty()) => {
+                if let Some(r) = shapes_rx.as_ref() {
+                    let mut dirty = r.take_dirty();
+                    crate::hub::forget_left(&mut dirty, &left);
+                    if !dirty.is_empty() {
+                        repair.note(dirty, &shape_subs, &shape_members);
+                    }
+                    repair.step(producer.hub(), conn_id, r.queued());
+                }
             }
         }
     }

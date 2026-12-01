@@ -34,6 +34,47 @@ use tui_render::palette;
 
 use crate::cauldron::view::{crop, display_width};
 
+/// Whether `c` may reach the terminal as text: never a C0 control (newline
+/// and tab included: a cell holds one glyph), `DEL`, a C1 control, a byte
+/// order mark, or a bidirectional override, embedding or isolate (a line
+/// that reorders itself can make a record read as another, CVE-2021-42574).
+pub fn shown_char(c: char) -> bool {
+    let u = c as u32;
+    !(u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u) || c == '\u{feff}' || BIDI.contains(&c))
+}
+
+/// The bidirectional formatting characters: LRE RLE PDF LRO RLO, LRI RLI FSI
+/// PDI, LRM RLM, ALM.
+const BIDI: [char; 12] = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}'];
+
+/// **The frame's choke point** ([`crate::cauldron::view::draw`]): every cell
+/// whose symbol holds a character the terminal must not see loses it (a
+/// cell left empty becomes a space). The cell's place and style stay.
+pub fn scrub(buf: &mut Buffer) {
+    for cell in buf.content.iter_mut() {
+        let sym = cell.symbol();
+        if sym.chars().all(shown_char) {
+            continue;
+        }
+        let clean: String = sym.chars().filter(|&c| shown_char(c)).collect();
+        cell.set_symbol(if clean.is_empty() { " " } else { &clean });
+    }
+}
+
+/// Text that leaves the face other than as cells (a copy to the clipboard):
+/// what [`shown_char`] allows, plus newlines and tabs, which a copied text
+/// keeps. A CR becomes a newline.
+pub fn safe_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|&c| c == '\n' || c == '\t' || shown_char(c)).collect()
+}
+
+/// A one-line field's text from a paste: newlines and tabs become spaces,
+/// what [`shown_char`] refuses is dropped, and the ends are trimmed.
+pub fn one_line(s: &str) -> String {
+    let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).filter(|&c| shown_char(c)).collect();
+    flat.trim().to_string()
+}
+
 /// The selection background for a pane: [`palette::Colors::sel_bg`] when it has the focus.
 pub fn sel_bg(focused: bool) -> Color {
     if focused {
@@ -496,4 +537,62 @@ pub fn button_dim(words: &str, selected: bool) -> Span<'static> {
 /// stripe of the app's background — the border in the app's colour.
 pub fn row_edge(lead: usize, width: usize, bg: Color) -> Line<'static> {
     Line::from(vec![Span::raw(" ".repeat(lead)), Span::styled("▀".repeat(width.saturating_sub(lead)), Style::new().fg(bg).bg(palette::c().surface))])
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect;
+    use ratatui::text::Line;
+    use ratatui::widgets::Paragraph;
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What reaches a terminal for one line of `text`, with or without the
+    /// frame's scrub.
+    fn bytes(text: &str, scrub: bool) -> Vec<u8> {
+        let out = Shared::default();
+        let mut t = Terminal::with_options(CrosstermBackend::new(out.clone()), TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 60, 1)) }).unwrap();
+        t.draw(|f| {
+            f.render_widget(Paragraph::new(Line::raw(text.to_string())), f.area());
+            if scrub {
+                super::scrub(f.buffer_mut());
+            }
+        })
+        .unwrap();
+        drop(t);
+        let b = out.0.lock().unwrap().clone();
+        b
+    }
+
+    /// **Why the frame is scrubbed** (N3i B2): ratatui writes a zero-width
+    /// control character into the cell before it, and crossterm prints a
+    /// cell's symbol as it is, so text holding an OSC or a BEL reaches the
+    /// terminal byte for byte. After `scrub` none of it does, and the
+    /// printable rest is still drawn.
+    #[test]
+    fn without_the_scrub_escapes_reach_the_terminal_and_with_it_none_do() {
+        let evil = "a\u{1b}]0;TITLE\u{7}b \u{1b}]52;c;ZXZp\u{7} \u{9b}31m \u{202e}rlo";
+        let raw = bytes(evil, false);
+        let hit = |b: &[u8], needle: &[u8]| b.windows(needle.len()).any(|w| w == needle);
+        let leaked = hit(&raw, b"\x1b]0;") || hit(&raw, b"\x07") || hit(&raw, b"\xc2\x9b") || hit(&raw, "\u{202e}".as_bytes());
+        eprintln!("without the scrub: {:?}", String::from_utf8_lossy(&raw));
+        let clean = bytes(evil, true);
+        eprintln!("with the scrub:    {:?}", String::from_utf8_lossy(&clean));
+        assert!(!hit(&clean, b"\x1b]") && !hit(&clean, b"\x07") && !hit(&clean, b"\xc2\x9b") && !hit(&clean, "\u{202e}".as_bytes()), "the scrub let a control through");
+        assert!(hit(&clean, b"TITLE") && hit(&clean, b"rlo"), "the printable text was dropped");
+        // Recorded, not assumed: whether this ratatui leaks without the scrub.
+        eprintln!("leaked without the scrub: {leaked}");
+    }
 }

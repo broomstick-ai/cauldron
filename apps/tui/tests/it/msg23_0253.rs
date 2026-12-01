@@ -83,19 +83,17 @@ fn click_label(a: &mut App, on: &str, label: &str) {
 fn item1_every_strip_parts_its_items_with_a_bar_and_every_label_still_clicks() {
     let mut a = app();
     let r = rows(&mut a);
-    // The top tabs: the environment bar, and the global bar over it (V1.1).
+    // The top tabs: the main bar (issue #29: one bar off Settings).
     let (y, top) = row_with(&r, " | Threads ");
-    assert!(top.contains("Cauldron | Threads | Status | Permissions | Settings"), "{top}");
-    assert_eq!(y, 1);
-    assert!(r[0].contains("TUI | Devices | Providers | Accounts"), "{}", r[0]);
+    assert!(top.contains("Cauldron | Threads | Status | Settings"), "{top}");
+    assert_eq!(y, 0);
     // The cluster tabs.
     let (_, kt) = row_with(&r, " | Actions ");
     assert!(kt.contains(" | Details"), "{kt}");
-    // Config is the global bar now (V1.1): every label on it is still its
-    // own hotspot, past the bars, and so is each settings tab of the
-    // environment bar.
+    // The Settings bar, under the main bar on a settings page: every label
+    // on it is its own hotspot, and so is the main bar's Settings.
     a.set_ctab(CTab::Settings);
-    for (on, label, want) in [("Devices", "Providers", tui::cauldron::menu::CfgTab::Providers), ("Devices", "TUI", tui::cauldron::menu::CfgTab::Tui), (" | Threads ", "Permissions", tui::cauldron::menu::CfgTab::Permissions), (" | Threads ", "Settings", tui::cauldron::menu::CfgTab::Cauldron)] {
+    for (on, label, want) in [("Devices", "Providers", tui::cauldron::menu::CfgTab::Providers), ("Devices", "TUI", tui::cauldron::menu::CfgTab::Tui), ("Devices", "Permissions", tui::cauldron::menu::CfgTab::Permissions), (" | Threads ", "Settings", tui::cauldron::menu::CfgTab::Cauldron)] {
         click_label(&mut a, on, label);
         assert_eq!(a.cfg_tab, want, "a click on {label}");
     }
@@ -138,7 +136,7 @@ fn item2_the_cauldrons_config_tab_is_first_and_config_opens_on_it() {
     assert!(!r.iter().any(|l| l.contains("prod cauldron |")), "no sub-tab strip: {}", r.join("\n"));
     a.focus = tui::cauldron::app::Focus::Content;
     press(&mut a, KeyCode::BackTab);
-    assert_eq!((a.ctab, a.cfg_tab), (CTab::Tui, CfgTab::Tui));
+    assert_eq!((a.ctab, a.cfg_tab), (CTab::Permissions, CfgTab::Permissions), "issue #29: Permissions follows this cauldron's page");
     // A --config-tab path still names each by its slug.
     assert_eq!(CfgTab::parse("cauldron"), Some(CfgTab::Cauldron));
     assert_eq!(CfgTab::parse("tui"), Some(CfgTab::Tui));

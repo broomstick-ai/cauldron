@@ -1,10 +1,13 @@
-//! V1.1 (release plan R-V1 item 1; product spec §12): the face's two tab
-//! bars. *"Global, on top: Config, with TUI, devices, providers and accounts.
-//! Environment, below: Cauldron, Threads, Status, Permissions."* — *"two tab
-//! bars like on top of each other ... different colors"*. Each guard reads
-//! the bars from what the frame RECORDS (the click targets `draw` pushes)
-//! and the colours from the rendered buffer, never from the screen's text
-//! alone, and each carries its opposition (testing doctrine 2).
+//! The face's tab bars. V1.1 drew two, a global bar over the environment
+//! bar; issue #29 (*"the sub-menu tab bar sits within the Settings view
+//! (below the main bar), and shows only while Settings is open"*;
+//! *"Permissions is nested under Settings, not a top-level menu item"*)
+//! makes it ONE main bar — the dropdown, then Cauldron · Threads · Status ·
+//! Settings — with the SETTINGS bar under it only while a settings page is
+//! shown: This cauldron · Permissions · TUI · Devices · Providers ·
+//! Accounts. Each guard reads the bars from what the frame RECORDS (the
+//! click targets `draw` pushes) and the colours from the rendered buffer,
+//! never from the screen's text alone, and each carries its opposition.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -60,7 +63,7 @@ fn bar(a: &mut App, w: u16, y: u16) -> Vec<(CTab, Rect)> {
 }
 
 fn labels(v: &[(CTab, Rect)]) -> Vec<&'static str> {
-    v.iter().map(|(t, _)| t.label()).collect()
+    v.iter().map(|(t, r)| if r.y == 0 { t.label() } else { t.sub_label() }).collect()
 }
 
 /// The tabs lit on row `y`: a lit tab is drawn in ink, every other one muted
@@ -71,41 +74,51 @@ fn lit(a: &mut App, y: u16) -> Vec<CTab> {
     tabs.into_iter().filter(|(_, r)| render_fg_at(a, W, H, r.x, r.y).unwrap() == ink).map(|(t, _)| t).collect()
 }
 
-// ── G1: two bars, the right members ─────────────────────────────────────────
+// ── G1: the main bar, and the Settings bar only on a settings page ──────────
 
 #[test]
-fn g1_row_0_is_the_global_bar_and_row_1_the_environment_bar() {
+fn g1_row_0_is_the_main_bar_and_row_1_the_settings_bar_only_on_a_settings_page() {
     let mut a = app();
-    let top = bar(&mut a, W, 0);
-    let env = bar(&mut a, W, 1);
-    assert_eq!(labels(&top), ["TUI", "Devices", "Providers", "Accounts"], "row 0");
-    assert_eq!(labels(&env), ["Cauldron", "Threads", "Status", "Permissions", "Settings", "Summary"], "row 1");
-    // Opposition: Status is on the environment bar and NOT the global one.
-    assert!(!labels(&top).contains(&"Status") && labels(&env).contains(&"Status"));
-    // The dropdown leads row 1, before its first tab; row 0 has none.
+    a.set_ctab(CTab::Status);
+    let main = bar(&mut a, W, 0);
+    assert_eq!(labels(&main), ["Cauldron", "Threads", "Status", "Settings", "Summary"], "row 0");
+    assert!(bar(&mut a, W, 1).is_empty(), "off Settings there is no second bar");
+    // The dropdown leads row 0, before its first tab.
     let drop = a.hits.iter().find(|(_, h)| *h == Hit::Env).map(|(r, _)| *r).expect("the dropdown is drawn");
-    assert_eq!(drop.y, 1, "the dropdown is on the environment bar");
-    assert!(drop.right() <= env[0].1.x, "the dropdown is at its left: {drop:?} {:?}", env[0].1);
+    assert_eq!(drop.y, 0, "the dropdown is on the main bar");
+    assert!(drop.right() <= main[0].1.x, "the dropdown is at its left: {drop:?} {:?}", main[0].1);
     let rows = render_to_text(&mut a, W, H).unwrap();
-    assert!(rows[1].trim_start().starts_with("prod  ▾"), "{:?}", rows[1]);
-    // Every tab is on the bar CTab::bar says, and nowhere else.
+    assert!(rows[0].trim_start().starts_with("prod  ▾"), "{:?}", rows[0]);
+    // On a settings page, the Settings bar is row 1, and the main bar stays.
+    a.set_ctab(CTab::Tui);
+    assert_eq!(labels(&bar(&mut a, W, 0)), ["Cauldron", "Threads", "Status", "Settings", "Summary"], "row 0 on a page");
+    assert_eq!(labels(&bar(&mut a, W, 1)), ["This cauldron", "Permissions", "TUI", "Devices", "Providers", "Accounts"], "row 1 on a page");
+    // Every tab is on the bar CTab::bar says (Settings on both: the main
+    // bar's opens the Settings bar on this cauldron's page).
     for t in CTab::ALL {
-        let y = if t.bar() == Bar::Global { 0 } else { 1 };
-        assert_eq!(a.hits.iter().filter(|(_, h)| *h == Hit::CTab(t)).map(|(r, _)| r.y).collect::<Vec<_>>(), vec![y], "{t:?}");
+        let mut ys: Vec<u16> = a.hits.iter().filter(|(_, h)| *h == Hit::CTab(t)).map(|(r, _)| r.y).collect();
+        ys.sort();
+        let want = match (t, t.bar()) {
+            (CTab::Settings, _) => vec![0, 1],
+            (_, Bar::Main) => vec![0],
+            (_, Bar::Settings) => vec![1],
+        };
+        assert_eq!(ys, want, "{t:?}");
     }
-    // No caption names a bar; no `Config` tab.
-    assert!(!rows[0].contains("Config") && !rows[1].contains("Config") && !rows[0].contains("Global"), "{:?}\n{:?}", rows[0], rows[1]);
+    let rows = render_to_text(&mut a, W, H).unwrap();
+    assert!(!rows[0].contains("Config") && !rows[1].contains("Config") && !rows[1].contains("Global"), "{:?}\n{:?}", rows[0], rows[1]);
     // A click on each tab shows it.
     for t in CTab::ALL {
         if t == CTab::Threads {
             continue; // its page dials the daemon; its hit is checked above
         }
+        a.set_ctab(CTab::Tui);
+        render_to_text(&mut a, W, H).unwrap();
         let r = a.hits.iter().find(|(_, h)| *h == Hit::CTab(t)).map(|(r, _)| *r).unwrap();
         for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
             a.handle(Event::Mouse(MouseEvent { kind, column: r.x, row: r.y, modifiers: KeyModifiers::NONE }));
         }
         assert_eq!(a.ctab, t, "a click on {}", t.label());
-        render_to_text(&mut a, W, H).unwrap();
     }
 }
 
@@ -114,42 +127,41 @@ fn g1_row_0_is_the_global_bar_and_row_1_the_environment_bar() {
 #[test]
 fn g2_the_two_bars_are_on_different_grounds() {
     let mut a = app();
-    let top = bar(&mut a, W, 0);
-    let env = bar(&mut a, W, 1);
+    a.set_ctab(CTab::Accounts);
+    let main = bar(&mut a, W, 0);
+    let sub = bar(&mut a, W, 1);
     let bg = |a: &mut App, x: u16, y: u16| render_bg_at(a, W, H, x, y).unwrap();
-    // A tab's own cell, and the bar's empty left, on each row.
-    let (g_tab, g_left) = (bg(&mut a, top[1].1.x, 0), bg(&mut a, 0, 0));
-    let (e_tab, e_gap) = (bg(&mut a, env[1].1.x, 1), bg(&mut a, env[0].1.x - 2, 1));
-    assert_ne!(g_tab, e_tab, "the global bar and the environment bar differ");
-    // Opposition: within ONE bar two cells share its colour, so the probe
-    // compares bars, not any two cells.
-    assert_eq!(g_tab, g_left, "row 0 is one ground");
-    assert_eq!(e_tab, e_gap, "row 1 is one ground (outside the dropdown)");
-    // And those are the palette roles, not ad-hoc colours.
-    assert_eq!(g_tab, tui::cauldron::look::global_bar_bg());
-    assert_eq!(e_tab, tui::cauldron::look::env_bar_bg());
-    assert_ne!(g_tab, tui_render::palette::c().surface, "the bar is not the page's ground");
+    let (s_tab, s_left) = (bg(&mut a, sub[1].1.x, 1), bg(&mut a, 0, 1));
+    let (m_tab, m_gap) = (bg(&mut a, main[1].1.x, 0), bg(&mut a, main[0].1.x - 2, 0));
+    assert_ne!(s_tab, m_tab, "the Settings bar and the main bar differ");
+    assert_eq!(s_tab, s_left, "row 1 is one ground");
+    assert_eq!(m_tab, m_gap, "row 0 is one ground (outside the dropdown)");
+    assert_eq!(s_tab, tui::cauldron::look::global_bar_bg());
+    assert_eq!(m_tab, tui::cauldron::look::env_bar_bg());
+    assert_ne!(s_tab, tui_render::palette::c().surface, "the bar is not the page's ground");
 }
 
-// ── G3: one lit tab across both bars ────────────────────────────────────────
+// ── G3: what is lit ─────────────────────────────────────────────────────────
 
+/// Off Settings exactly one tab is lit, the one shown; on a settings page
+/// the main bar's Settings and the page's own tab on the Settings bar.
 #[test]
-fn g3_exactly_one_tab_is_lit_in_the_two_bars() {
+fn g3_the_tab_shown_is_lit_and_settings_with_any_page() {
     let mut a = app();
     a.set_ctab(CTab::Accounts);
-    let (g, e) = (lit(&mut a, 0), lit(&mut a, 1));
-    assert_eq!(e, Vec::<CTab>::new(), "on Accounts, nothing on the environment bar is lit");
-    assert_eq!(g, [CTab::Accounts], "Accounts alone is lit");
+    assert_eq!(lit(&mut a, 0), [CTab::Settings], "on Accounts, the main bar's Settings is lit");
+    assert_eq!(lit(&mut a, 1), [CTab::Accounts], "and Accounts alone on the Settings bar");
     a.set_ctab(CTab::Status);
-    let (g, e) = (lit(&mut a, 0), lit(&mut a, 1));
-    assert_eq!(g, Vec::<CTab>::new(), "on Status, nothing on the global bar is lit");
-    assert_eq!(e, [CTab::Status], "Status alone is lit");
-    // Every tab: exactly one lit, and it is the one shown.
+    assert_eq!(lit(&mut a, 0), [CTab::Status], "Status alone is lit");
     for t in CTab::ALL.into_iter().filter(|t| *t != CTab::Threads) {
         a.set_ctab(t);
-        let mut both = lit(&mut a, 0);
-        both.extend(lit(&mut a, 1));
-        assert_eq!(both, [t], "{t:?}");
+        if t.is_page() {
+            assert_eq!(lit(&mut a, 0), [CTab::Settings], "{t:?}");
+            assert_eq!(lit(&mut a, 1), [t], "{t:?}");
+        } else {
+            assert_eq!(lit(&mut a, 0), [t], "{t:?}");
+            assert!(bar(&mut a, W, 1).is_empty(), "{t:?}");
+        }
     }
 }
 
@@ -165,11 +177,11 @@ fn g4_an_environment_switch_keeps_a_global_tab_and_its_open_band() {
     a.switch_env("dev").unwrap();
     // Opposition: the switch happened — the dropdown names the other one.
     let rows = render_to_text(&mut a, W, H).unwrap();
-    assert!(rows[1].trim_start().starts_with("dev  ▾"), "{:?}", rows[1]);
+    assert!(rows[0].trim_start().starts_with("dev  ▾"), "{:?}", rows[0]);
     assert_eq!(a.env.name, "dev");
     assert_eq!((a.ctab, a.cfg_tab), (CTab::Accounts, CfgTab::Accounts), "the tab stayed");
     assert!(a.snav.is_open(&band), "the band stayed open");
-    assert_eq!(lit(&mut a, 0), [CTab::Accounts]);
+    assert_eq!(lit(&mut a, 1), [CTab::Accounts]);
     // An environment tab is kept as well.
     a.set_ctab(CTab::Status);
     a.switch_env("prod").unwrap();
@@ -245,38 +257,34 @@ fn g5_tab_names_every_tab_config_tab_still_maps_and_config_is_refused() {
 #[test]
 fn g6_each_bar_is_one_line_within_the_width_at_120_80_and_60() {
     let mut a = app();
+    a.set_ctab(CTab::Accounts);
     for w in [120u16, 80, 60] {
         let rows = render_to_text(&mut a, w, H).unwrap();
-        for (y, want) in [(0u16, CTab::GLOBAL.to_vec()), (1, CTab::ENV.to_vec())] {
+        for (y, want) in [(0u16, CTab::ENV.to_vec()), (1, CTab::SETTINGS.to_vec())] {
             let tabs = bar(&mut a, w, y);
             assert_eq!(tabs.iter().map(|(t, _)| *t).collect::<Vec<_>>(), want, "{w}: row {y}");
             for (t, r) in &tabs {
-                assert_eq!(r.width as usize, t.label().chars().count(), "{w}: {t:?} is whole: {:?}", rows[y as usize]);
+                let label = if y == 0 { t.label() } else { t.sub_label() };
+                assert_eq!(r.width as usize, label.chars().count(), "{w}: {t:?} is whole: {:?}", rows[y as usize]);
                 assert!(r.right() <= w, "{w}: {t:?} is inside the width");
-                assert!(rows[y as usize].contains(t.label()), "{w}: {t:?} on its row: {:?}", rows[y as usize]);
-            }
-            // One line, never wrapped or misplaced (V1-CLEAN1, V1.1-I §5: the
-            // old `chars().count() <= w` could not fail — render_to_text trims
-            // every row to the width): under each tab's click target is that
-            // tab's whole label, cell for cell.
-            for (t, r) in &tabs {
+                // Under each tab's click target is that tab's whole label.
                 let drawn: String = rows[y as usize].chars().skip(r.x as usize).take(r.width as usize).collect();
-                assert_eq!(drawn, t.label(), "{w}: {t:?}'s target is over its label: {:?}", rows[y as usize]);
+                assert_eq!(drawn, label, "{w}: {t:?}'s target is over its label: {:?}", rows[y as usize]);
             }
         }
-        // No root-tab target landed on any row but the two bars'.
         let stray: Vec<_> = a.hits.iter().filter(|(r, h)| matches!(h, Hit::CTab(_)) && r.y > 1).collect();
         assert!(stray.is_empty(), "{w}: a root tab spilled off its bar: {stray:?}");
-        // Row 2 is the page, not a bar's spill.
         assert!(!rows[2].contains("Accounts") && !rows[2].contains("Permissions"), "{w}: {:?}", rows[2]);
     }
-    // Opposition: at 120 the full, roomy labels show (` | `), at 60 the
-    // environment bar is tight (`|`).
     let rows = render_to_text(&mut a, 120, H).unwrap();
-    assert!(rows[0].ends_with("TUI | Devices | Providers | Accounts"), "{:?}", rows[0]);
-    assert!(rows[1].ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{:?}", rows[1]);
+    assert!(rows[0].ends_with("Cauldron | Threads | Status | Settings | Summary"), "{:?}", rows[0]);
+    assert!(rows[1].ends_with("This cauldron | Permissions | TUI | Devices | Providers | Accounts"), "{:?}", rows[1]);
     let rows = render_to_text(&mut a, 60, H).unwrap();
-    assert!(rows[1].ends_with("Cauldron|Threads|Status|Permissions|Settings|Summary"), "{:?}", rows[1]);
+    assert!(rows[1].ends_with("This cauldron|Permissions|TUI|Devices|Providers|Accounts"), "{:?}", rows[1]);
+    // Off Settings: one bar, and the page starts on row 1.
+    a.set_ctab(CTab::Status);
+    render_to_text(&mut a, 120, H).unwrap();
+    assert!(!a.hits.iter().any(|(r, h)| matches!(h, Hit::CTab(_)) && r.y > 0), "a tab below the main bar off Settings");
 }
 
 // ── G7: no numbers on the root tabs ─────────────────────────────────────────
@@ -284,28 +292,30 @@ fn g6_each_bar_is_one_line_within_the_width_at_120_80_and_60() {
 #[test]
 fn g7_no_root_tab_carries_a_number() {
     let mut a = app();
+    a.set_ctab(CTab::Tui);
     let tabs: Vec<(CTab, Rect)> = [bar(&mut a, W, 0), bar(&mut a, W, 1)].concat();
-    assert_eq!(tabs.len(), 10);
+    assert_eq!(tabs.len(), 11, "five on the main bar, six on the Settings bar");
     let rows = render_to_text(&mut a, W, H).unwrap();
     for (t, r) in &tabs {
         let drawn: String = rows[r.y as usize].chars().skip(r.x as usize).take(r.width as usize).collect();
-        assert_eq!(drawn, t.label(), "{t:?}");
+        assert_eq!(drawn, if r.y == 0 { t.label() } else { t.sub_label() }, "{t:?}");
         assert!(!drawn.chars().any(|c| c.is_ascii_digit()), "{t:?}: {drawn:?}");
     }
-    // Opposition: the probe reads the root bars only — the cluster tab bar
-    // under them still carries its count.
+    // Opposition: the cluster tab bar under the main bar still carries its
+    // count.
+    a.set_ctab(CTab::Cauldron);
     let x1 = a.forest.find("X-1").unwrap();
     a.select(x1);
     let n = a.active_questions();
     assert!(n > 0, "sentinel: the seed waits on him");
     let rows = render_to_text(&mut a, W, H).unwrap();
-    assert!(rows.iter().skip(2).any(|l| l.contains(&format!("Questions {n}"))), "{}", rows.join("\n"));
+    assert!(rows.iter().skip(1).any(|l| l.contains(&format!("Questions {n}"))), "{}", rows.join("\n"));
 }
 
 // ── navigation ──────────────────────────────────────────────────────────────
 
 #[test]
-fn shift_tab_cycles_the_environment_bar_then_the_global_and_opt_shift_tab_crosses() {
+fn shift_tab_cycles_the_main_bar_then_the_settings_bar_and_opt_shift_tab_crosses() {
     let mut a = app();
     let key = |c: KeyCode, m: KeyModifiers| Event::Key(KeyEvent::new(c, m));
     // From Status, so the walk never shows Threads (it dials the daemon).
@@ -315,24 +325,22 @@ fn shift_tab_cycles_the_environment_bar_then_the_global_and_opt_shift_tab_crosse
         a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT));
         seen.push(a.ctab);
     }
-    // Issue #11: Summary, drawn last on the environment bar, is last in the
-    // walk too, so no other tab's F-key moved.
-    assert_eq!(seen, [CTab::Status, CTab::Permissions, CTab::Settings, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts, CTab::Summary]);
+    assert_eq!(seen, [CTab::Status, CTab::Settings, CTab::Permissions, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts, CTab::Summary]);
     a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT));
-    assert_eq!(a.ctab, CTab::Cauldron, "wraps to the environment bar's first");
+    assert_eq!(a.ctab, CTab::Cauldron, "wraps to the main bar's first");
     // F1 … F9 in the same order.
     a.handle(key(KeyCode::F(9), KeyModifiers::NONE));
     assert_eq!(a.ctab, CTab::Accounts);
     a.handle(key(KeyCode::F(5), KeyModifiers::NONE));
-    assert_eq!(a.ctab, CTab::Settings);
+    assert_eq!(a.ctab, CTab::Permissions);
     // ⌥⇧Tab: to the other bar, the tab last shown there — and back.
     a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT | KeyModifiers::ALT));
-    assert_eq!(a.ctab, CTab::Accounts, "the global tab last shown");
+    assert_eq!(a.ctab, CTab::Cauldron, "the main bar's tab last shown");
     a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT | KeyModifiers::ALT));
-    assert_eq!(a.ctab, CTab::Settings, "and back");
+    assert_eq!(a.ctab, CTab::Permissions, "and back");
     a.set_ctab(CTab::Devices);
     a.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT | KeyModifiers::ALT));
-    assert_eq!(a.ctab, CTab::Settings);
+    assert_eq!(a.ctab, CTab::Cauldron);
 }
 
 /// Moving between two settings pages is not leaving them (it was one tab,

@@ -511,6 +511,7 @@ fn the_manifest_tool_lists_every_registered_shape() {
                 "log" => "threads/log",
                 "recent" => "threads/recent-updates",
                 "recent_visits" => "threads/recent-visits",
+                "cauldron_list" => "threads/cauldron-list",
                 "nonidle" => "threads/non-idle",
                 "narration" => "narration",
                 "heartbeat" => "heartbeat",

@@ -43,6 +43,9 @@ fn open() -> (App, PathBuf) {
     std::env::set_var("CAULDRON_TYPE_ONE", "off");
     let root = scratch_root();
     let mut a = App::open(env_in(&root, "prod"), seed_dir(), true).expect("seed loads");
+    // These pages are about the list's shape: every fixture thread listed,
+    // as before a cauldron kept its own (`cauldron_threads.rs` has those).
+    a.threads.scope = None;
     fx::feed(&mut a);
     (a, root)
 }
@@ -107,13 +110,13 @@ fn open_thread(a: &mut App, id: &str) {
 fn n1_n2_the_top_left_is_the_name_and_threads_is_a_tab() {
     let (mut a, _r) = open();
     let s = screen(&mut a);
-    // V1.1: the environment bar is row 1, under the global bar.
-    let top = s.lines().nth(1).unwrap();
+    // Issue #29: the main bar is row 0, the only bar off Settings.
+    let top = s.lines().next().unwrap();
     assert!(top.starts_with("  prod  ▾"), "{top:?}");
-    assert!(top.trim_end().ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{top:?}");
-    let bar = render_bg_at(&mut a, 120, 60, 40, 1).unwrap();
-    assert_eq!(render_bg_at(&mut a, 120, 60, 0, 1).unwrap(), bar, "the margin is the bar's own background");
-    press_at(&mut a, 3, 1);
+    assert!(top.trim_end().ends_with("Cauldron | Threads | Status | Settings | Summary"), "{top:?}");
+    let bar = render_bg_at(&mut a, 120, 60, 40, 0).unwrap();
+    assert_eq!(render_bg_at(&mut a, 120, 60, 0, 0).unwrap(), bar, "the margin is the bar's own background");
+    press_at(&mut a, 3, 0);
     assert!(a.dropdown.is_some(), "a click at the top left is the cauldrons dropdown");
     a.dropdown = None;
     press(&mut a, Hit::CTab(CTab::Threads));
@@ -148,7 +151,7 @@ fn m2_the_threads_tab_has_no_bucket_and_its_list_is_bands() {
     for gone in [" bucket ", "Clusters", " soup ", " surface ", "Projects"] {
         assert!(!s.contains(gone), "`{gone}` is on the Threads screen:\n{s}");
     }
-    assert!(s.lines().nth(2).unwrap().starts_with('╭') && s.lines().last().unwrap().starts_with('╰'), "a box from line three (V1.1: under two bars) to the last:\n{s}");
+    assert!(s.lines().nth(1).unwrap().starts_with('╭') && s.lines().last().unwrap().starts_with('╰'), "a box from line two (issue #29: under the one bar) to the last:\n{s}");
     for band in ["▾ Pinned", "▾ Recent", "▸ Archived"] {
         assert!(s.contains(band), "no band `{band}`:\n{s}");
     }
@@ -165,12 +168,14 @@ fn m2_the_threads_tab_has_no_bucket_and_its_list_is_bands() {
     let states: Vec<usize> = s.lines().filter(|l| l.contains(P_NAME) || l.contains(R1_NAME) || l.contains(R2_NAME)).filter_map(|l| col(l, "idle").or(col(l, "● active"))).collect();
     assert!(states.len() == 3 && states.windows(2).all(|w| w[0] == w[1]), "the state column does not line up: {states:?}\n{s}");
     // ← closes a band, → opens it; → on an open band steps to its first row.
-    keys(&mut a, &[KeyCode::Left]);
+    // (Issue #29: the list opens on its `+ new thread` row, above Pinned.)
+    assert!(s.lines().position(|l| l.contains("+ new thread")) < s.lines().position(|l| l.contains("▾ Pinned")), "{s}");
+    keys(&mut a, &[KeyCode::Down, KeyCode::Left]);
     assert!(screen(&mut a).contains("▸ Pinned"));
     keys(&mut a, &[KeyCode::Right, KeyCode::Right]);
-    assert_eq!(a.threads.list_item, 1);
+    assert_eq!(a.threads.list_item, 2);
     keys(&mut a, &[KeyCode::Left]);
-    assert_eq!(a.threads.list_item, 0);
+    assert_eq!(a.threads.list_item, 1);
     // Archived opens, on the closed thread.
     assert!(!screen(&mut a).contains(X_NAME));
     keys(&mut a, &[KeyCode::End, KeyCode::Right]);
@@ -184,7 +189,7 @@ fn m2_the_threads_tab_has_no_bucket_and_its_list_is_bands() {
 fn m2_a_thread_is_the_transcript_the_message_box_and_the_subagents() {
     let (mut a, _r) = open();
     a.set_ctab(CTab::Threads);
-    keys(&mut a, &[KeyCode::Down, KeyCode::Right]);
+    keys(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Right]);
     assert_eq!(a.threads.open.as_deref(), Some(P));
     fx::transcript(&mut a);
     let s = render_to_text(&mut a, 120, 60).unwrap().join("\n");
@@ -225,7 +230,7 @@ fn m2_the_arrows_cross_the_regions_and_climb_back() {
     assert_eq!(a.live.store.open_id(), Some(K1), "the subagent's own thread is opened");
     fx::transcript(&mut a);
     let s = screen(&mut a);
-    assert!(s.lines().nth(3).unwrap().contains(&format!("{P_NAME} › builder · carve region R7")), "its first line says whose transcript:\n{s}");
+    assert!(s.lines().nth(2).unwrap().contains(&format!("{P_NAME} › builder · carve region R7")), "its first line says whose transcript:\n{s}");
     assert!(s.contains(&format!("what is the state of {K1}?")), "{s}");
     assert!(!s.contains("Message ·"), "a subagent takes no messages:\n{s}");
     a.threads.focus = Some(TFocus::Chat);
@@ -314,12 +319,12 @@ fn m2_i1_the_mouse_and_the_palette() {
     a.threads.close_thread();
     screen(&mut a);
     let pinned = a.threads.list(118).items.iter().position(|(_, it)| matches!(it, LItem::Band(k) if k == "pinned")).unwrap();
-    press(&mut a, Hit::TList(pinned as u16));
+    press(&mut a, Hit::TList(pinned));
     assert!(screen(&mut a).contains("▸ Pinned"));
-    press(&mut a, Hit::TList(pinned as u16));
+    press(&mut a, Hit::TList(pinned));
     assert!(screen(&mut a).contains("▾ Pinned"));
     let row = a.threads.list(118).items.iter().position(|(_, it)| *it == LItem::Thread(R1.into())).unwrap();
-    press(&mut a, Hit::TList(row as u16));
+    press(&mut a, Hit::TList(row));
     assert_eq!(a.threads.open.as_deref(), Some(R1));
 }
 
@@ -332,13 +337,17 @@ fn m2_i1_the_mouse_and_the_palette() {
 fn m3_a_threads_first_line_names_it() {
     let (mut a, _r) = open();
     a.set_ctab(CTab::Threads);
-    let first = |a: &mut App| unbox(&render_to_text(a, 120, 30).unwrap()[3]).to_string();
-    assert!(first(&mut a).contains("▾ Pinned"), "the list starts at once");
-    keys(&mut a, &[KeyCode::Down, KeyCode::Right]);
-    assert_eq!(first(&mut a), format!("{P_NAME} · active (+1) · harness · 3 unread elsewhere"));
+    let first = |a: &mut App| unbox(&render_to_text(a, 120, 30).unwrap()[2]).to_string();
+    assert!(first(&mut a).contains("+ new thread"), "the list starts at once, on its new-thread row (issue #29)");
+    keys(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Right]);
+    // Issue #29: the model it runs on, as the daemon says, after its state.
+    // N3i B1: then the permission mode the daemon applies (its settings
+    // say none: its default, permissions skipped).
+    // DF1i F6: elsewhere is the OTHER threads' unread (1), not this one's 2.
+    assert_eq!(first(&mut a), format!("{P_NAME} · active (+1) · opus · permissions bypass · harness · 1 unread elsewhere"));
     keys(&mut a, &[KeyCode::Left]);
     open_thread(&mut a, R1);
-    assert!(first(&mut a).starts_with(&format!("{R1_NAME} · active · harness")), "{}", first(&mut a));
+    assert!(first(&mut a).starts_with(&format!("{R1_NAME} · active · opus · permissions bypass · harness")), "{}", first(&mut a));
 }
 
 // ── the visual system, held ───────────────────────────────────────────────
@@ -351,7 +360,7 @@ fn the_selection_in_threads_mode_is_a_background() {
     a.set_ctab(CTab::Threads);
     let (rows, sel) = render_with_selection(&mut a, 120, 60).unwrap();
     assert_eq!(sel.len(), 1, "{sel:?}");
-    assert!(rows[sel[0]].contains("▾ Pinned"));
+    assert!(rows[sel[0]].contains("+ new thread"), "the list opens on its new-thread row (issue #29)");
     assert!(rows.iter().all(|r| !r.contains('▌')));
     open_thread(&mut a, P);
     a.threads.chat_item = a.threads.blocks().iter().position(|b| matches!(b, Block::User { .. })).unwrap();

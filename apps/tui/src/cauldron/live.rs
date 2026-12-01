@@ -567,6 +567,21 @@ pub struct Live {
     /// release build the selection and hit-map index a different list from
     /// the one drawn. Every read between two ticks now sees one pool.
     ticked: Option<Pool>,
+    /// Issue #29: what the daemon answered the creates this face asked for
+    /// ([`Live::create`]), by the id it minted — moved off the channel by
+    /// [`Live::poll_created`], handed out by [`Live::take_created`].
+    /// Each act the daemon answered: its verb and, on success, the ack's
+    /// `changed` (DF4i F2-a: a take-back that lost the race is `Some(false)`).
+    acted_tx: std::sync::mpsc::Sender<(String, Result<Option<bool>, String>)>,
+    acted_rx: std::sync::mpsc::Receiver<(String, Result<Option<bool>, String>)>,
+    acted: Vec<(String, Result<Option<bool>, String>)>,
+    /// DF2i F1: the `threads/cauldron-list` pages and the `threads` rows this
+    /// face holds for what it draws ([`Live::want_pages`], [`Live::want_rows`]).
+    pages_held: std::collections::BTreeSet<String>,
+    rows_held: std::collections::BTreeSet<String>,
+    made_tx: std::sync::mpsc::Sender<(String, Result<(), String>)>,
+    made_rx: std::sync::mpsc::Receiver<(String, Result<(), String>)>,
+    made: Vec<(String, Result<(), String>)>,
 }
 
 /// **WHAT THE DAEMON ANSWERED AN ACCOUNT VERB** (V1.6): the ack's payload (a
@@ -586,6 +601,8 @@ impl Live {
     /// starts one, and what a test feeds facts into by hand.
     pub fn detached(home: String) -> Self {
         let (acct_tx, acct_rx) = std::sync::mpsc::channel();
+        let (made_tx, made_rx) = std::sync::mpsc::channel();
+        let (acted_tx, acted_rx) = std::sync::mpsc::channel();
         Live {
             store: Store::new(String::new(), home),
             rx: None,
@@ -601,6 +618,14 @@ impl Live {
             acct_tx,
             acct_rx,
             ticked: None,
+            made_tx,
+            made_rx,
+            acted_tx,
+            acted_rx,
+            acted: Vec::new(),
+            pages_held: Default::default(),
+            rows_held: Default::default(),
+            made: Vec::new(),
         }
     }
 
@@ -855,6 +880,163 @@ impl Live {
         Ok(())
     }
 
+    /// **ASK THE DAEMON FOR A NEW THREAD** (issue #29): `threads/create` with
+    /// the id this face minted, its working directory, the model and the
+    /// name typed — the chat face's own act ([`crate::acts::route_new_thread`]),
+    /// through this face's one connection. Whether the thread exists is the
+    /// daemon's to say: its answer comes back on [`Live::take_created`], and
+    /// nothing is kept here meanwhile. Refused, with the reason, while the
+    /// link is not up — never queued.
+    pub fn create(&mut self, id: &uuid::Uuid, cwd: &std::path::Path, model: &str, name: Option<&str>, permissions: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        if !self.is_started() {
+            return Err(self.why_not.clone().unwrap_or_else(|| "not connected to a threads daemon".into()));
+        }
+        if !self.is_up() {
+            return Err("the threads daemon is not connected right now".into());
+        }
+        let (Some(rt), Some(h)) = (&self.rt, &self.handle) else {
+            return Err("not connected to a threads daemon".into());
+        };
+        let crate::acts::Wire::Daemon(verb) = crate::acts::route_new_thread_with(id, cwd, model, name, permissions) else {
+            return Err("a new thread is the threads daemon's act".into());
+        };
+        let (h, tx, key) = (h.clone(), self.made_tx.clone(), id.to_string());
+        rt.spawn(async move {
+            let result = h.verb(verb).await.map(|_| ());
+            let _ = tx.send((key, result));
+        });
+        Ok(())
+    }
+
+    /// **INTERRUPT A THREAD'S RUNNING TURN** (DF1i F2): `threads/{id}/cancel`,
+    /// the daemon's own verb. Its answer comes back with the creates'
+    /// ([`Live::take_acted`]).
+    pub fn cancel(&mut self, thread: &str) -> Result<(), String> {
+        self.act(crate::acts::Verb::Cancel { thread: thread.to_string() })
+    }
+
+    /// **TAKE A WAITING MESSAGE BACK** (DF3i F2): `threads/{id}/queue_cancel`.
+    pub fn queue_cancel(&mut self, thread: &str, message_id: u64) -> Result<(), String> {
+        self.act(crate::acts::Verb::QueueCancel { thread: thread.to_string(), message_id })
+    }
+
+    /// The messages waiting in `thread`'s queue, by id.
+    pub fn waiting(&self, thread: &str) -> Vec<u64> {
+        self.handle.as_ref().map(|h| h.waiting(thread)).unwrap_or_default()
+    }
+
+    /// **NAME A THREAD**: its `summary_updated`, the daemon's own act.
+    pub fn name(&mut self, thread: &str, name: &str) -> Result<(), String> {
+        self.act(crate::acts::Verb::Name { thread: thread.to_string(), name: name.to_string() })
+    }
+
+    fn act(&mut self, verb: crate::acts::Verb) -> Result<(), String> {
+        if !self.is_started() {
+            return Err(self.why_not.clone().unwrap_or_else(|| "not connected to a threads daemon".into()));
+        }
+        if !self.is_up() {
+            return Err("the threads daemon is not connected right now".into());
+        }
+        let (Some(rt), Some(h)) = (&self.rt, &self.handle) else {
+            return Err("not connected to a threads daemon".into());
+        };
+        let (h, tx) = (h.clone(), self.acted_tx.clone());
+        let what = verb.name().to_string();
+        rt.spawn(async move {
+            let result = h.verb(verb).await.map(|ack| ack.changed);
+            let _ = tx.send((what, result));
+        });
+        Ok(())
+    }
+
+    /// Move the interrupts and renames the daemon answered off their
+    /// channel; how many arrived (a frame is owed for each).
+    pub fn poll_acted(&mut self) -> usize {
+        let before = self.acted.len();
+        self.acted.extend(self.acted_rx.try_iter());
+        self.acted.len() - before
+    }
+
+    /// Does the daemon serve `threads/cauldron-list`? `None` until known.
+    pub fn lists_threads(&self) -> Option<bool> {
+        if !self.is_up() {
+            return None;
+        }
+        self.handle.as_ref().and_then(|h| h.lists_threads())
+    }
+
+    /// **HOLD EXACTLY THESE PAGES** (DF2i F1): the consumer owns its span —
+    /// new ones are held, the rest let go. Never waits.
+    pub fn want_pages(&mut self, want: std::collections::BTreeSet<String>) {
+        if want == self.pages_held || !self.is_up() {
+            return;
+        }
+        let (Some(rt), Some(h)) = (&self.rt, &self.handle) else { return };
+        let add: Vec<String> = want.difference(&self.pages_held).cloned().collect();
+        let drop: Vec<String> = self.pages_held.difference(&want).cloned().collect();
+        let h = h.clone();
+        rt.spawn(async move {
+            for k in &add {
+                h.hold_page(k).await;
+            }
+            for k in &drop {
+                h.release_page(k).await;
+            }
+        });
+        self.pages_held = want;
+    }
+
+    /// **HOLD EXACTLY THESE THREAD ROWS** — the rows the list draws, so their
+    /// names and status arrive (live) through the `threads` pool.
+    pub fn want_rows(&mut self, want: std::collections::BTreeSet<String>) {
+        if want == self.rows_held || !self.is_up() {
+            return;
+        }
+        let (Some(rt), Some(h)) = (&self.rt, &self.handle) else { return };
+        let add: Vec<String> = want.difference(&self.rows_held).cloned().collect();
+        let drop: Vec<String> = self.rows_held.difference(&want).cloned().collect();
+        let h = h.clone();
+        rt.spawn(async move {
+            for id in &add {
+                h.hold_thread(id).await;
+            }
+            for id in &drop {
+                h.release_thread(id).await;
+            }
+        });
+        self.rows_held = want;
+    }
+
+    /// The drawn rows' names and status, in one read ([`crate::mirror::Handle::briefs`]).
+    pub fn briefs(&self, ids: &[String]) -> std::collections::HashMap<String, crate::mirror::Brief> {
+        self.handle.as_ref().map(|h| h.briefs(ids)).unwrap_or_default()
+    }
+
+    /// One held page as the daemon answered it.
+    pub fn page(&self, key: &str) -> Option<crate::mirror::ListPage> {
+        self.handle.as_ref().and_then(|h| h.page(key))
+    }
+
+    /// The interrupts and renames the daemon answered, since the last call.
+    pub fn take_acted(&mut self) -> Vec<(String, Result<Option<bool>, String>)> {
+        self.poll_acted();
+        std::mem::take(&mut self.acted)
+    }
+
+    /// Move the creates the daemon answered off their channel; how many
+    /// arrived (a frame is owed for each).
+    pub fn poll_created(&mut self) -> usize {
+        let before = self.made.len();
+        self.made.extend(self.made_rx.try_iter());
+        self.made.len() - before
+    }
+
+    /// The creates the daemon answered, since the last call.
+    pub fn take_created(&mut self) -> Vec<(String, Result<(), String>)> {
+        self.poll_created();
+        std::mem::take(&mut self.made)
+    }
+
     /// The account verbs the daemon answered since the last call.
     pub fn take_account_replies(&mut self) -> Vec<AccountReply> {
         self.acct_rx.try_iter().collect()
@@ -958,7 +1140,7 @@ pub fn pool_of(h: &crate::seam::held::Held, now: chrono::DateTime<Utc>) -> Pool 
             accounts.rows.insert(k, row);
         }
         for k in m.members().keys() {
-            if k != "default" && !accounts.rows.contains_key(&k) {
+            if k != "default" && !crate::pool::model::is_local_lane(&k) && !accounts.rows.contains_key(&k) {
                 loading.push(k);
             }
         }

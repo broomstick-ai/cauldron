@@ -492,6 +492,27 @@ impl Managed {
             .collect()
     }
 
+    /// [`Self::lineage`] for the ledgers whose id is not in `skip`: the
+    /// directory is listed once and only the other ledgers are opened, each
+    /// for its FIRST LINE — the `{"thread": …}` head that holds `parent_id`,
+    /// written once at creation and never rewritten — so a parent's long
+    /// ledger costs one line, and a read changes nothing on disk.
+    pub fn lineage_except(&self, skip: &std::collections::HashSet<String>) -> Vec<(String, String)> {
+        use std::io::BufRead;
+        self.all()
+            .into_iter()
+            .filter(|id| !skip.contains(id))
+            .filter_map(|id| {
+                let f = std::fs::File::open(self.path(&id)).ok()?;
+                let mut head = String::new();
+                std::io::BufReader::new(f).read_line(&mut head).ok()?;
+                let v: serde_json::Value = serde_json::from_str(head.trim_end()).ok()?;
+                let p = v.pointer("/thread/parent_id")?.as_str()?.to_string();
+                Some((id, p))
+            })
+            .collect()
+    }
+
     /// Is `agent` the caller itself or one of its descendants? A walk up the
     /// child's `parent_id` chain, cycle-safe through [`ThreadMeta::depth`]'s
     /// own guard.

@@ -38,12 +38,12 @@ tui --cauldron — the Cauldron face (Threads is live; the rest is fake data); `
   --seeds        a fixture seed directory (tests only; default: none — an
                  environment shows only its own data)
   --dump         render ONE frame headlessly and print it; nothing is written to disk
-  --tab          the environment bar: cauldron | threads | status | permissions | settings
-                 the global bar: tui | devices | providers | accounts
+  --tab          the main bar: cauldron | threads | status | settings
+                 under Settings: permissions | tui | devices | providers | accounts
   --cluster      the cluster to focus, by its minted id (`X-2`; default: the first)
   --cluster-tab  questions | actions | tasks | nodes | status | details (tasks: the execution graph)
   --status-tab   ledger | tokens | mesh | soup | bus (implies --tab status)
-  --config-tab   DEPRECATED, accepted for this release only (Config is the global bar now):
+  --config-tab   DEPRECATED, accepted for this release only (Config is the Settings bar now):
                  cauldron = --tab settings; tui | devices | providers | permissions = that --tab
   --thread       open this thread on the Threads tab (its id or name; implies --tab threads)
   --agent        with --thread: show this subagent's transcript (its thread id)
@@ -87,9 +87,12 @@ tui --cauldron — the Cauldron face (Threads is live; the rest is fake data); `
                  the mouse, at a cell of the frame (column,row from 0, on a frame of --size
                  drawn just before it): click:X,Y press:X,Y drag:X,Y release:X,Y — a press,
                  drags and a release select that text and copy it (a --dump writes no
-                 clipboard: it says what would be copied on stderr); wait:MS lets the face
-                 tick for MS milliseconds (the daemon's answers, a login it runs); snap
-                 prints the frame at that point; paste:TEXT pastes TEXT (`+` is a space)
+                 clipboard: it says what would be copied on stderr)
+                 also text:<chars> (each typed), wait:<ms> (the face ticks meanwhile: the
+                 daemon's answers, a login it runs), answer:<ms> (wait until the open
+                 thread's reply is in), frame (print the frame as it stands, then go on),
+                 snap (the same, under a `── snap N ──` line) and paste:TEXT (a bracketed
+                 paste of TEXT, `+` is a space)
   --size         frame size for --dump (default 110x48)
   --scroll       page scroll offset for --dump
 
@@ -152,18 +155,6 @@ struct Args {
     settle: Duration,
 }
 
-/// One `--keys` step: an event a terminal would deliver, or (#30) a pause
-/// in which the face ticks as the live loop would, or a frame printed then.
-#[derive(Debug, Clone)]
-pub enum Step {
-    Ev(event::Event),
-    /// `wait:MS`: tick the face (the daemon's answers, a child it runs) for
-    /// this long.
-    Wait(Duration),
-    /// `snap`: print the frame as it is now, under a `── snap N ──` line.
-    Snap,
-}
-
 /// One bucket flag (`--draft`, `--note`, `--quote`, `--paste`), applied by
 /// [`apply_dump_ops`] in the order given.
 #[derive(Debug, Clone)]
@@ -220,7 +211,7 @@ fn parse(argv: Vec<String>) -> anyhow::Result<Args> {
                     bail!("`--tab {v}`: that tab is called {} now (msg 457, REL-6)", now.label().to_lowercase());
                 }
                 if v.eq_ignore_ascii_case("config") {
-                    bail!("`--tab config`: Config is the global bar now (V1.1) — --tab tui | devices | providers | accounts; this cauldron's own page is --tab settings");
+                    bail!("`--tab config`: Config is the Settings bar now — --tab tui | devices | providers | accounts | permissions; this cauldron's own page is --tab settings");
                 }
                 a.tab = Some(CTab::parse(&v).with_context(|| {
                     format!("no tab `{v}` (cauldron | threads | status | permissions | settings | tui | devices | providers | accounts)")
@@ -272,7 +263,7 @@ fn parse(argv: Vec<String>) -> anyhow::Result<Args> {
             }
             "--keys" => {
                 for k in val("--keys")?.split_whitespace() {
-                    a.keys.extend(steps(k)?);
+                    a.keys.extend(step(k)?);
                 }
             }
             "--scroll" => a.scroll = val("--scroll")?.parse().context("--scroll")?,
@@ -351,43 +342,97 @@ fn key_events(k: &str) -> anyhow::Result<Vec<event::Event>> {
     Ok(kinds.into_iter().map(|kind| event::Event::Mouse(MouseEvent { kind, column, row, modifiers: M::NONE })).collect())
 }
 
-/// One `--keys` token as its steps: `wait:MS`, `snap` and `paste:TEXT` (a
-/// bracketed paste of TEXT, `+` for a space) are the driver's own (#30);
-/// anything else is [`key_events`].
-fn steps(k: &str) -> anyhow::Result<Vec<Step>> {
-    if k == "snap" {
-        return Ok(vec![Step::Snap]);
-    }
-    if let Some(ms) = k.strip_prefix("wait:") {
-        return Ok(vec![Step::Wait(Duration::from_millis(ms.parse().with_context(|| format!("--keys: `{k}` is wait:MILLISECONDS"))?))]);
-    }
-    if let Some(text) = k.strip_prefix("paste:") {
-        return Ok(vec![Step::Ev(event::Event::Paste(text.replace('+', " ")))]);
-    }
-    Ok(key_events(k)?.into_iter().map(Step::Ev).collect())
+/// One step of `--keys`: a key, or (issue #29: so a dump can drive a thread
+/// from `+ new thread` to an answer) a wait or a frame printed mid-way.
+#[derive(Debug, Clone)]
+enum Step {
+    Key(event::Event),
+    /// `wait:<ms>`: tick the face's connection this long.
+    Wait(Duration),
+    /// `answer:<ms>`: tick until the open thread's newest block is the
+    /// assistant's and the thread is no longer active, at most this long.
+    Answer(Duration),
+    /// `frame`: print the frame as it stands, then go on.
+    Frame,
+    /// `snap` (#30): the same, under a `── snap N ──` line.
+    Snap,
 }
 
-/// Hand `--keys`' events to the face. A mouse event is resolved against the
-/// frame he would be looking at, so a frame of `--size` is drawn before each.
-/// A `wait:` ticks the face as the live loop does; a `snap` prints the frame.
-fn press_keys(app: &mut App, args: &Args) -> anyhow::Result<()> {
-    let mut snaps = 0;
-    for k in &args.keys {
-        match k {
-            Step::Ev(e) => {
+/// One `--keys` token as its steps: a key, `text:<chars>` (each typed),
+/// `wait:<ms>`, `answer:<ms>`, `frame`, `snap`, or `paste:TEXT` (#30: a
+/// bracketed paste of TEXT, `+` for a space).
+fn step(k: &str) -> anyhow::Result<Vec<Step>> {
+    let ms = |v: &str| -> anyhow::Result<Duration> { Ok(Duration::from_millis(v.parse().with_context(|| format!("--keys: `{k}` needs milliseconds"))?)) };
+    Ok(match k {
+        "frame" => vec![Step::Frame],
+        "snap" => vec![Step::Snap],
+        s if s.starts_with("paste:") => vec![Step::Key(event::Event::Paste(s[6..].replace('+', " ")))],
+        s if s.starts_with("wait:") => vec![Step::Wait(ms(&s[5..])?)],
+        s if s.starts_with("answer:") => vec![Step::Answer(ms(&s[7..])?)],
+        s if s.starts_with("text:") && s.len() > 5 => s[5..].chars().map(|c| Step::Key(event::Event::Key(event::KeyEvent::new(event::KeyCode::Char(c), event::KeyModifiers::NONE)))).collect(),
+        s => key_events(s)?.into_iter().map(Step::Key).collect(),
+    })
+}
+
+/// Press `steps` in order. A wait or a frame needs the dump's connection:
+/// the shown tab's is started first if it reads the daemon.
+fn press(app: &mut App, args: &Args, steps: &[Step]) -> anyhow::Result<()> {
+    let t0 = std::time::Instant::now();
+    let mut frames = 0usize;
+    let mut snaps = 0usize;
+    // A headless frame of the Cauldron tab shows the soups as read: each key
+    // is pressed on what the reads answered (`soups::settle`).
+    let settle_soups = |app: &mut App| {
+        if args.dump && app.ctab == CTab::Cauldron {
+            super::soups::settle(app, args.size.0, args.size.1, soup_settle(args));
+        }
+    };
+    if !steps.is_empty() {
+        settle_soups(app);
+    }
+    for s in steps {
+        match s {
+            Step::Key(e) => {
+                // A mouse event is resolved against the frame he would be
+                // looking at, so a frame of `--size` is drawn before each.
                 if matches!(e, event::Event::Mouse(_)) {
                     render_to_text(app, args.size.0, args.size.1)?;
                 }
                 app.handle(e.clone());
+                settle_soups(app);
             }
-            Step::Wait(d) => {
-                let t0 = std::time::Instant::now();
-                while t0.elapsed() < *d {
+            Step::Wait(d) | Step::Answer(d) => {
+                if app.shows_live() && !app.live.is_started() {
+                    app.start_live();
+                }
+                // A reply after the newest message, on a thread no longer
+                // running. The reply need not be the LAST block: the turn's
+                // own event lines (turn done, turn ended) come after it.
+                let answered = |a: &App| a.threads.open.is_some() && replied(a.threads.blocks()) && a.threads.thread().is_some_and(|t| !t.active);
+                // A turn that ran and ended with no reply (a failed turn)
+                // ends the wait too (N3i m2).
+                let mut ran = false;
+                let until = std::time::Instant::now() + *d;
+                while std::time::Instant::now() < until {
                     super::threads::tick(app);
+                    let active = app.threads.thread().is_some_and(|t| t.active);
+                    ran |= active;
+                    if matches!(s, Step::Answer(_)) && (answered(app) || (ran && !active)) {
+                        break;
+                    }
                     std::thread::sleep(crate::app::FRAME_INTERVAL);
                 }
             }
+            Step::Frame => {
+                settle_soups(app);
+                frames += 1;
+                println!("--- frame {frames} · {} ms ---", t0.elapsed().as_millis());
+                for row in render_to_text(app, args.size.0, args.size.1)? {
+                    println!("{row}");
+                }
+            }
             Step::Snap => {
+                settle_soups(app);
                 snaps += 1;
                 println!("── snap {snaps} ──");
                 for row in render_to_text(app, args.size.0, args.size.1)? {
@@ -397,6 +442,19 @@ fn press_keys(app: &mut App, args: &Args) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the transcript's newest reply comes after its newest message
+/// (`answer:`): the turn's event lines may follow the reply.
+fn replied(blocks: &[super::threads::Block]) -> bool {
+    use super::threads::Block;
+    let user = blocks.iter().rposition(|b| matches!(b, Block::User { .. }));
+    let reply = blocks.iter().rposition(|b| matches!(b, Block::Assistant { .. }));
+    match (user, reply) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(u), Some(r)) => r > u,
+    }
 }
 
 /// One `--keys` token as the key event a terminal would deliver.
@@ -497,7 +555,7 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
         }
         let seeds = super::store::no_seeds(&base);
         let mut app = App::open_first_run(base, seeds, !args.dump)?;
-        press_keys(&mut app, &args)?;
+        press(&mut app, &args, &args.keys)?;
         match args.modal.as_deref() {
             None => {}
             Some("new") => app.modal = Some(Modal::NewCauldron { name: args.new_name.clone().unwrap_or_default(), error: None }),
@@ -621,7 +679,7 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
             super::threads::settle(&mut app);
         }
     }
-    press_keys(&mut app, &args)?;
+    press(&mut app, &args, &args.keys)?;
     // Issue #11: a dump of the Summary tab waits for its reads' first answer
     // (the live face never waits: it draws `reading the soups…` first).
     if args.dump && app.ctab == CTab::Summary {
@@ -807,10 +865,20 @@ fn send(mut app: App) -> anyhow::Result<()> {
 }
 
 /// Print the one frame (`--dump`), or run the live face.
+/// How long a headless frame waits for the soups' reads: `--settle`, and
+/// at least 20 s (a read of a large soup takes seconds; the wait ends as
+/// soon as nothing is asked).
+fn soup_settle(args: &Args) -> Duration {
+    args.settle.max(Duration::from_secs(20))
+}
+
 fn show(mut app: App, args: &Args) -> anyhow::Result<()> {
     if args.dump {
         if args.item.is_none() {
             app.scroll = args.scroll;
+        }
+        if app.ctab == CTab::Cauldron {
+            super::soups::settle(&mut app, args.size.0, args.size.1, soup_settle(args));
         }
         for row in render_to_text(&mut app, args.size.0, args.size.1)? {
             println!("{row}");
@@ -933,7 +1001,8 @@ fn run(term: &mut term_shell::Tui, app: &mut App) -> anyhow::Result<()> {
         dirty |= !jobs.is_empty();
         for job in jobs {
             match job {
-                Outbox::Copy(text) => match term_shell::copy_to_clipboard(&text) {
+                // What is copied is scrubbed as the frame is (`look::safe_text`).
+                Outbox::Copy(text) => match term_shell::copy_to_clipboard(&super::look::safe_text(&text)) {
                     Ok(c) if c.is_warning() => app.error = Some(c.notice()),
                     Ok(c) => app.notice = Some(c.notice()),
                     Err(e) => app.error = Some(format!("NOT copied: {e}")),
@@ -1037,6 +1106,36 @@ mod tests {
     /// **RV1.S12a: `--send` is the one headless write, so it is valid only
     /// inside a `--dump` and only on its own.** Opposed: the same flags with
     /// `--dump`, and every other combination without `--send`, are accepted.
+    /// Issue #29: `--keys` takes `text:`, `wait:`, `answer:` and `frame`
+    /// beside its keys; a malformed wait is refused, not read as a key.
+    #[test]
+    fn keys_take_text_waits_and_frames() {
+        use super::{step, Step};
+        assert_eq!(step("text:hi").unwrap().len(), 2);
+        assert!(matches!(step("wait:250").unwrap()[..], [Step::Wait(d)] if d == Duration::from_millis(250)));
+        assert!(matches!(step("answer:9000").unwrap()[..], [Step::Answer(_)]));
+        assert!(matches!(step("frame").unwrap()[..], [Step::Frame]));
+        assert!(matches!(step("n").unwrap()[..], [Step::Key(_)]));
+        assert!(step("wait:soon").is_err());
+        assert!(step("frames").is_err());
+    }
+
+    /// Issue #29: `answer:` stops at a reply that came after the newest
+    /// message, even with the turn's event lines after it; a reply to an
+    /// EARLIER message, or none, keeps it waiting.
+    #[test]
+    fn answer_stops_at_a_reply_after_the_newest_message_whatever_follows_it() {
+        use crate::cauldron::threads::Block;
+        let user = |id: &str| Block::User { id: id.into(), at: String::new(), text: "q".into() };
+        let reply = || Block::Assistant { at: String::new(), took: String::new(), text: "a".into() };
+        let note = || Block::Note { text: "turn ended (0)".into() };
+        assert!(super::replied(&[user("1"), reply(), note(), note()]));
+        assert!(super::replied(&[user("1"), reply()]));
+        assert!(!super::replied(&[user("1"), reply(), note(), user("2"), note()]));
+        assert!(!super::replied(&[user("1"), note()]));
+        assert!(!super::replied(&[]));
+    }
+
     #[test]
     fn rv1s12a_send_is_valid_only_with_dump_and_alone() {
         use super::validate;
@@ -1079,11 +1178,11 @@ mod tests {
     #[test]
     fn the_drivers_wait_snap_and_paste_steps_parse() {
         use super::Step;
-        assert!(matches!(super::steps("wait:250").unwrap()[..], [Step::Wait(d)] if d == Duration::from_millis(250)));
-        assert!(matches!(super::steps("snap").unwrap()[..], [Step::Snap]));
-        assert!(matches!(&super::steps("paste:a+b#c").unwrap()[..], [Step::Ev(event::Event::Paste(t))] if t == "a b#c"));
-        assert!(super::steps("wait:soon").is_err());
-        assert!(matches!(super::steps("enter").unwrap()[..], [Step::Ev(event::Event::Key(_))]));
+        assert!(matches!(super::step("wait:250").unwrap()[..], [Step::Wait(d)] if d == Duration::from_millis(250)));
+        assert!(matches!(super::step("snap").unwrap()[..], [Step::Snap]));
+        assert!(matches!(&super::step("paste:a+b#c").unwrap()[..], [Step::Key(event::Event::Paste(t))] if t == "a b#c"));
+        assert!(super::step("wait:soon").is_err());
+        assert!(matches!(super::step("enter").unwrap()[..], [Step::Key(event::Event::Key(_))]));
         assert!(parse(v(&["--keys", "down enter wait:10 snap paste:x esc"])).is_ok());
     }
 

@@ -1001,10 +1001,10 @@ fn the_cluster_strip_is_the_pages_first_row_and_the_content_starts_under_it_on_e
         a.set_ktab(t);
         let rows = render_to_text(&mut a, 120, 40).unwrap();
         let page = |y: usize| rows[y].split('│').nth(2).unwrap_or("").trim().to_string();
-        // V1.1: two bars over it, so the box starts on row 2.
-        assert!(rows[2].starts_with('╭') && rows[2].contains(" surface "), "{t:?} the surface box: {:?}", rows[2]);
-        assert!(page(3).starts_with("Questions "), "{t:?} strip: {:?}", rows[3]);
-        assert!(!page(4).is_empty() && !page(4).chars().all(|c| c == '─'), "{t:?}: no rule, no blank under the tabs: {:?}", rows[4]);
+        // Issue #29: one bar over it, so the box starts on row 1.
+        assert!(rows[1].starts_with('╭') && rows[1].contains(" surface "), "{t:?} the surface box: {:?}", rows[1]);
+        assert!(page(2).starts_with("Questions "), "{t:?} strip: {:?}", rows[2]);
+        assert!(!page(3).is_empty() && !page(3).chars().all(|c| c == '─'), "{t:?}: no rule, no blank under the tabs: {:?}", rows[3]);
     }
 }
 
@@ -1332,16 +1332,16 @@ fn headless_writes_nothing() {
 fn the_top_bar_is_cauldron_its_name_then_the_tabs_and_names_no_workspace() {
     let mut a = app();
     let rows = render_to_text(&mut a, 120, 40).unwrap();
-    // V1.1: the environment bar is row 1, the global bar row 0.
-    assert!(rows[0].ends_with("TUI | Devices | Providers | Accounts"), "{}", rows[0]);
-    let top = &rows[1];
+    // Issue #29: the main bar is row 0, and off Settings the only bar.
+    assert!(!rows[1].contains("TUI | Devices"), "{}", rows[1]);
+    let top = &rows[0];
     let words: Vec<&str> = top.split_whitespace().collect();
     // No switch (msg 186: it is Config's first row now).
     // msg 235: the plain product name, the cauldrons dropdown, the tabs;
     // 8e4fca10 msg 457: the product name is gone, the environment leads.
     assert_eq!(&words[..3], &["prod", "▾", "Cauldron"], "{top}");
     assert_eq!(top.matches("Cauldron").count(), 1, "only the tab says Cauldron: {top}");
-    assert!(top.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{top}");
+    assert!(top.ends_with("Cauldron | Threads | Status | Settings | Summary"), "{top}");
     for gone in ["Cluster ·", "Energy", "Ripples", "Mesh", "Settings ›", "Soup", "System", "Services", "Contents", "Config"] {
         assert!(!top.contains(gone), "{gone}: {top}");
     }
@@ -1374,9 +1374,9 @@ fn clicking_the_name_opens_the_cauldrons_dropdown() {
     assert_clean(&s, "the cauldrons dropdown");
     // It hangs under the name, left-aligned with it.
     let (r, _) = *a.hits.iter().find(|(_, h)| *h == Hit::Env).unwrap();
-    let name: String = rows[1].chars().skip(r.x as usize).take(r.width as usize).collect();
+    let name: String = rows[0].chars().skip(r.x as usize).take(r.width as usize).collect();
     assert_eq!(name.split_whitespace().collect::<Vec<_>>(), ["prod", "▾"]);
-    assert_eq!((r.y, a.dropdown_anchor), (1, (r.x, 2)), "V1.1: on the environment bar, row 1");
+    assert_eq!((r.y, a.dropdown_anchor), (0, (r.x, 1)), "issue #29: on the main bar, row 0");
 }
 
 #[test]
@@ -1442,7 +1442,7 @@ fn plus_in_the_dropdown_names_a_cauldron_creates_it_and_lands_on_its_config() {
     assert!(root.join("data/trial").is_dir(), "created on disk by the explicit new");
     assert!(a.composer.is_blank(), "its own draft");
     let s = screen(&mut a);
-    let top = s.lines().nth(1).unwrap();
+    let top = s.lines().next().unwrap();
     assert!(top.contains(" trial "), "{top}");
     assert!(s.contains("created trial"), "{s}");
 
@@ -1495,8 +1495,11 @@ fn shift_tab_steps_cauldron_tabs_f_keys_jump_and_cmd_is_unbound() {
         a.handle(cmd(c));
         assert_eq!(a.ctab, CTab::Cauldron, "⌘{c} moved a tab");
     }
-    // V1.1: F1 … F9 are the environment bar's five, then the global bar's four.
+    // Issue #29: F1 … F9 are the main bar's four, then the Settings bar's
+    // pages after this cauldron's own.
     a.handle(key(KeyCode::F(4)));
+    assert_eq!(a.ctab, CTab::Settings);
+    a.handle(key(KeyCode::F(5)));
     assert_eq!(a.ctab, CTab::Permissions);
     a.handle(key(KeyCode::F(9)));
     assert_eq!(a.ctab, CTab::Accounts);
@@ -1514,7 +1517,7 @@ fn shift_tab_steps_cauldron_tabs_f_keys_jump_and_cmd_is_unbound() {
     a.handle(with(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_eq!(a.ctab, CTab::Status);
     a.handle(with(KeyCode::Tab, KeyModifiers::SHIFT));
-    assert_eq!(a.ctab, CTab::Permissions);
+    assert_eq!(a.ctab, CTab::Settings);
     for _ in 0..5 {
         a.handle(key(KeyCode::BackTab));
     }
@@ -1716,7 +1719,7 @@ fn status_and_config_render_and_their_rows_quote_into_the_dump_without_leaving()
     a.set_ctab(CTab::Settings);
     a.set_cfg_tab(tui::cauldron::menu::CfgTab::Cauldron);
     let s = screen(&mut a);
-    assert!(s.contains("Permissions | Settings") && s.contains("▸ Directories") && s.contains("▸ Accounts") && !s.contains("▸ TUI"), "{s}");
+    assert!(s.contains("This cauldron | Permissions") && s.contains("▸ Directories") && s.contains("▸ Accounts") && !s.contains("▸ TUI"), "{s}");
     assert!(!s.contains("Unclaimed") && !s.contains("UNCLAIMED") && !s.contains("Mesh devices"), "{s}");
     a.set_ctab(CTab::Status);
     a.set_sttab(tui::cauldron::status::StatusTab::Soup);

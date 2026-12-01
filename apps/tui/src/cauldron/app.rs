@@ -51,6 +51,14 @@ use crate::cauldron::tags::{self, Tag};
 /// Q-B1). Exactly one tab is shown, in either bar. The settings pages
 /// ([`crate::cauldron::menu::CfgTab`]) are still drawn by the menu's page
 /// renderers; only their addressing changed: each is a root tab now.
+///
+/// Issue #29 (*"Permissions is nested under Settings, not a top-level menu
+/// item"*; *"the sub-menu tab bar sits within the Settings view (below the
+/// main bar), and shows only while Settings is open"*): the MAIN bar, scoped
+/// by the dropdown, is Cauldron · Threads · Status · Settings, and while a
+/// settings page is shown the SETTINGS bar under it holds every page — this
+/// cauldron's own (Settings), Permissions, then the global TUI · Devices ·
+/// Providers · Accounts. Every other tab has no second bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CTab {
     Cauldron,
@@ -69,13 +77,14 @@ pub enum CTab {
     Summary,
 }
 
-/// Which of the two tab bars a tab is on (V1.1).
+/// Which bar a tab is on (issue #29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bar {
-    /// The top bar: Config, every environment shares it.
-    Global,
-    /// The bar under it, scoped by the environment dropdown at its left.
-    Env,
+    /// The main bar, scoped by the environment dropdown at its left:
+    /// Cauldron, Threads, Status (and Settings, which opens the other bar).
+    Main,
+    /// The Settings bar, under the main bar while a settings page is shown.
+    Settings,
 }
 
 /// Every tab that shows a settings page ([`CTab::page`]), as a pattern: the
@@ -99,14 +108,25 @@ pub const CTAB_RENAMED: &[(&str, CTab)] = &[("surface", CTab::Cauldron), ("agent
 /// page, which is Settings now. Typed, `--tab config` is refused (V1.1 G5).
 pub const CTAB_CONFIG_WAS: CTab = CTab::Settings;
 
+/// The Settings bar's name for this cauldron's own page (issue #29), which
+/// the main bar calls `Settings`.
+pub const SETTINGS_OWN_LABEL: &str = "This cauldron";
+
 impl CTab {
-    /// Every tab, the environment bar's first and then the global bar's, and
-    /// then Summary (issue #11), drawn last on the environment bar: the order
-    /// Shift-Tab and the function keys go through them (Summary's is the tenth).
-    pub const ALL: [CTab; 10] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Permissions, CTab::Settings, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts, CTab::Summary];
-    /// The environment bar, left to right, after the dropdown.
-    pub const ENV: [CTab; 6] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Permissions, CTab::Settings, CTab::Summary];
-    /// The global bar, left to right.
+    /// Every tab, in the order the bars draw them — the main bar's, then the
+    /// Settings bar's — and then Summary (issue #11), drawn last on the main
+    /// bar: the order Shift-Tab and F1 … F10 go through them (Summary's is the
+    /// tenth).
+    pub const ALL: [CTab; 10] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Settings, CTab::Permissions, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts, CTab::Summary];
+    /// The main bar, left to right, after the dropdown (issue #29: no
+    /// Permissions here — it is under Settings), Summary last (issue #11).
+    pub const ENV: [CTab; 5] = [CTab::Cauldron, CTab::Threads, CTab::Status, CTab::Settings, CTab::Summary];
+    /// The Settings bar, left to right: shown only while one of its pages
+    /// is (issue #29). Settings here is this cauldron's own page.
+    pub const SETTINGS: [CTab; 6] = [CTab::Settings, CTab::Permissions, CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts];
+    /// The pages whose values every cauldron shares (kept once, under
+    /// `data/shared/tui/`); Permissions holds a global value and this
+    /// cauldron's override of it.
     pub const GLOBAL: [CTab; 4] = [CTab::Tui, CTab::Devices, CTab::Providers, CTab::Accounts];
     pub fn label(self) -> &'static str {
         match self {
@@ -122,12 +142,20 @@ impl CTab {
             CTab::Summary => "Summary",
         }
     }
-    /// The bar it is on.
+    /// The bar it is on: a settings page is on the Settings bar.
     pub fn bar(self) -> Bar {
-        if Self::GLOBAL.contains(&self) {
-            Bar::Global
+        if self.is_page() {
+            Bar::Settings
         } else {
-            Bar::Env
+            Bar::Main
+        }
+    }
+    /// Its name on the Settings bar: this cauldron's own page is `This
+    /// cauldron` there, under the main bar's `Settings`.
+    pub fn sub_label(self) -> &'static str {
+        match self {
+            CTab::Settings => SETTINGS_OWN_LABEL,
+            t => t.label(),
         }
     }
     /// The settings page it shows, if it is one (every tab but Cauldron,
@@ -413,6 +441,13 @@ pub enum Hit {
     /// msg 23): its name flips it; `BelowOpt(on)` is its `on` or its `off`.
     Below,
     BelowOpt(bool),
+    /// The header of the sidebar's soups section (`Soups, read-only`):
+    /// reads the environment's cauldrons again.
+    SoupHead,
+    /// Row `.0` of the sidebar's soups section ([`crate::cauldron::soups::Soups::rows`]).
+    SoupRow(usize),
+    /// Record `.0` (its position in the list) on a soup's page.
+    SoupItem(usize),
     /// The line between the sidebar and the page: press and drag to resize.
     Divider,
     /// The grabber on the line between the soup and the bucket (msg 235:
@@ -457,7 +492,7 @@ pub enum Hit {
     OpenAt(u16),
     Input,
     /// Row `.0` of the thread list (the Threads tab).
-    TList(u16),
+    TList(usize),
     /// Block `.0` of the transcript on screen.
     TChat(u16),
     /// Row `.0` of the subagent band (0 its line, 1 the thread, then each).
@@ -550,6 +585,17 @@ pub enum Modal {
     /// configuring it something that you click on it and it opens a modal"):
     /// every setting of `page`, `sel` the selected one.
     Settings { page: crate::cauldron::menu::SPage, sel: usize },
+    /// Issue #29: a new thread, from the Threads tab's `+ new thread` (or
+    /// `n` on its list): its name (blank: called by its first message) and
+    /// its model — `None` the daemon's default, which the box names before
+    /// Enter — chosen with Tab. `locals` are the environment's registered
+    /// local models, read once when the box opened. Enter asks the daemon.
+    /// **A THREAD'S OPTIONS, FROM INSIDE IT** (DF1i F2): ^O. `sel` is the
+    /// selected action of [`App::thread_actions`].
+    ThreadOptions { id: String, sel: usize },
+    /// Renaming the open thread from its options.
+    ThreadName { id: String, name: String, error: Option<String> },
+    NewThread { name: String, pick: crate::cauldron::threads::Pick, locals: Vec<crate::cauldron::threads::LocalModel>, error: Option<String> },
 }
 
 /// A title the DEV rename can reach (msg 235): the words the face shows as
@@ -611,10 +657,10 @@ pub const KEYMAP: &[(&str, &str)] = &[
     ("click, on Cauldron", "its reference at the caret, in place of the one there · double click: a quote"),
     ("drag a ⣿", "resize the sidebar · the bucket"),
     ("drag over text", "select it; the release copies it (Shift or Option held while dragging: the terminal's own)"),
-    ("⇧Tab · F1 … F9", "next tab: the environment bar's, then the global bar's"),
+    ("\u{21e7}Tab · F1 … F9", "next tab: the main bar's, then the Settings bar's"),
     ("F10", "the Summary tab: where each cauldron stands, read-only"),
     ("r, on Summary", "read it again now (it also follows the soups by itself, every 2 s)"),
-    ("⌥⇧Tab", "to the other bar: the tab last shown there"),
+    ("⌥\u{21e7}Tab", "between the main bar and Settings: the tab last shown there"),
     ("→ ←, on a sub-tab strip · click one", "the next / previous sub-tab (Status)"),
     ("^T", "disable or enable the cauldron (asks first; also `cauldron enabled`, on Settings)"),
     ("Tab · ⌥1 … ⌥6 · ⌥, ⌥.", "next cluster tab · a cluster tab · previous / next"),
@@ -630,6 +676,8 @@ pub const KEYMAP: &[(&str, &str)] = &[
     ("a blank line, in the bucket", "starts a new note"),
     ("⌥A · click ⧉ copy", "copy the whole bucket (pastes as their text)"),
     ("^O · click a paste", "open it: its whole text, insert as text · keep · discard"),
+    ("^C, in a thread", "interrupt its turn; ^C again quits"),
+    ("^O, in a thread", "its options: interrupt, rename"),
     ("click a reference, in the bucket", "go to it: the cluster, tab and item it was put in from"),
     ("⌥Enter · ⇧Enter · ^J", "new line"),
     ("Backspace · Delete by a [reference] or paste", "remove the whole of it (← → jump it)"),
@@ -639,6 +687,9 @@ pub const KEYMAP: &[(&str, &str)] = &[
     ("^K ^U ^W ^Y · ^Z ^R", "cut to end / start / word · put back · undo / redo"),
     ("in a modal: ↑ ↓ · → · ←", "move · do it (Enter) · leave (Esc)"),
     ("+, on Clusters · on a cluster", "make a cluster at the root · under it"),
+    ("↓ past the clusters · Soups", "this environment's cauldrons and their soups' clusters, read-only"),
+    ("Enter, on a soup's record · ←", "read it whole · back to the list"),
+    ("r, on a soup", "read it again now (it also follows the soup's changes)"),
     ("Enter, on a step", "type into its field · mark it done · copy · open"),
     ("c · o · click a path · click ↗, on Nodes", "copy the path · open it"),
     ("^F", "search the cluster's contents and its nodes"),
@@ -651,7 +702,7 @@ pub const KEYMAP: &[(&str, &str)] = &[
     ("Enter, in a thread's message box", "send it"),
     ("double click a title or a tab", "rename it on screen (dev only)"),
     ("? · ^/", "this palette"),
-    ("q · ^C", "quit (^C only, in the bucket)"),
+    ("q · ^C", "quit (^C only, in the bucket; with a turn running, ^C twice)"),
 ];
 
 /// A key that moves between tabs, from anywhere.
@@ -798,6 +849,10 @@ pub struct App {
     /// The sidebar's cursor is on the switch at its foot, `Everything
     /// below`, the row after the last cluster.
     pub on_below: bool,
+    /// The environment's real soups, read-only, in their own section of the
+    /// sidebar under the surface's clusters (`soups`). While one of its rows
+    /// is selected, the page is that soup's, and `selected` waits.
+    pub soups: crate::cauldron::soups::Soups,
     pub collapsed: HashSet<ClusterId>,
     /// Show descendants' items on the page too.
     pub aggregate: bool,
@@ -937,6 +992,9 @@ pub struct App {
     /// A standing error (a failed write), shown until the next success.
     pub error: Option<String>,
     pub quit: bool,
+    /// When ^C last asked to be pressed again to quit (DF1i F2): the next
+    /// ^C quits, however long after, unless another key came first (DF5i F3).
+    pub ctrl_c_at: Option<std::time::Instant>,
     /// False on the `--dump` path: nothing is written.
     pub persist: bool,
     /// The cauldron's settings, for this environment.
@@ -1073,6 +1131,7 @@ impl App {
             selected: 0,
             on_add_root: false,
             on_below: false,
+            soups: Default::default(),
             collapsed: HashSet::new(),
             aggregate: false,
             scroll: 0,
@@ -1129,6 +1188,7 @@ impl App {
             stale_said: None,
             error: None,
             quit: false,
+            ctrl_c_at: None,
             persist,
             settings,
             snav: Nav::cauldron(),
@@ -1201,14 +1261,13 @@ impl App {
         app.aggregate = app.settings.get(settings::def("ui.aggregate_default"), &none).val.as_bool();
         app.sync_whole()?;
         app.arts = crate::cauldron::artifacts::load(&app.seeds, &app.env.name, &store::soup_dir(&app.env)?)?;
-        // The Threads tab lists this environment's threads (Q-T1): those
-        // under its cauldron root when he has set one, every thread when not.
-        let root = app.settings.get(settings::def("paths.root"), &none);
-        app.threads.root = match (root.prov, root.val) {
-            (settings::Prov::Default, _) => None,
-            (_, settings::Val::Str(p)) if !p.trim().is_empty() => Some(PathBuf::from(p)),
-            _ => None,
-        };
+        // The Threads tab lists this cauldron's threads: those whose working
+        // directory (the daemon's `cwd` cell) is under this cauldron's
+        // directory, and, apart, those of no cauldron (`threads::Scope`).
+        let scope = app.thread_scope();
+        app.threads.root = Some(scope.dir.clone());
+        app.threads.scope = Some(scope);
+        app.threads.locals = crate::cauldron::threads::local_models_for(&app.env);
         app.threads.refresh(&app.live);
         app.worktrees = app.arts.worktrees.clone();
         let seed = store::DumpSeed::load(&app.seeds, &app.env.name)?;
@@ -1361,6 +1420,27 @@ impl App {
         }
     }
 
+    /// **WHERE A CAULDRON'S THREADS WORK**: `<its data root>/workspace`.
+    /// Per cauldron by construction (`paths.root` is one global value, so it
+    /// cannot tell two cauldrons apart).
+    pub fn threads_dir_of(env: &Environment) -> PathBuf {
+        env.data_root.join("workspace")
+    }
+
+    /// This cauldron's [`crate::cauldron::threads::Scope`]: its directory and
+    /// every other cauldron's of this root.
+    pub fn thread_scope(&self) -> crate::cauldron::threads::Scope {
+        let others = self
+            .env
+            .environments()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| *n != self.env.name)
+            .filter_map(|n| self.env.for_name(&n).ok().map(|e| (n, Self::threads_dir_of(&e))))
+            .collect();
+        crate::cauldron::threads::Scope { name: self.env.name.clone(), dir: Self::threads_dir_of(&self.env), others }
+    }
+
     /// Whether cauldron `name` is on: its own `cauldron.enabled`, read from
     /// its settings (this face's, for its own).
     pub fn cauldron_on(&self, name: &str) -> bool {
@@ -1383,6 +1463,269 @@ impl App {
     /// bar, and it asks first. ^T is the same confirm, from anywhere.
     pub fn toggle_cauldron(&mut self) {
         self.ask_enable();
+    }
+
+    /// **^C** (DF1i F2). In order:
+    /// - a second ^C after one that asked, with no other key between: quit;
+    /// - the open thread's turn is running: interrupt it (`threads/{id}/cancel`)
+    ///   and say a second ^C quits;
+    /// - any other turn this face shows is running: say which, that it keeps
+    ///   running on the daemon, and that a second ^C quits;
+    /// - nothing running: quit.
+    pub fn ctrl_c(&mut self) {
+        // **A SECOND ^C ALWAYS QUITS** (DF5i F3): once a ^C has said "^C
+        // again quits", the next one does, however long after, until another
+        // key is pressed. It used to hold for 3 s only, and later ^Cs sent
+        // cancels that changed nothing while the notice still promised a quit.
+        if self.ctrl_c_at.is_some() {
+            self.quit = true;
+            return;
+        }
+        // DF2i F2: work in flight is the daemon's status, not only a turn
+        // executing — a retry, a parked turn and a queued message count.
+        let open = self.threads.thread().filter(|_| self.threads.work().is_some()).map(|t| (t.id.clone(), t.name.clone()));
+        if let Some((id, name)) = open.filter(|_| self.ctab == CTab::Threads) {
+            self.stop_work(&id, &name);
+            self.ctrl_c_at = Some(std::time::Instant::now());
+            return;
+        }
+        if let Some(t) = self.threads.rows.iter().find(|t| t.active) {
+            self.error = None;
+            self.notice = Some(format!("a turn is running in {}: ^C again quits and leaves it running on the daemon", t.name));
+            self.ctrl_c_at = Some(std::time::Instant::now());
+            return;
+        }
+        self.quit = true;
+    }
+
+    /// **STOP WHAT THE THREAD IS DOING** (DF3i F2): a message waiting in its
+    /// queue is taken back (`queue_cancel`, each one); anything else is a
+    /// turn, interrupted (`cancel`). "^C stops it" is true for each.
+    pub fn stop_work(&mut self, id: &str, name: &str) {
+        // DF5i F3: the daemon's cancel stops the whole subtree; a direct
+        // child it stops is shown as cancelled, not as work, from now on.
+        // Only a child at work is stopped by it (DF6i N2): one that had
+        // already finished is not "cancelled".
+        if let Some(kids) = self.live.store.fact(id).and_then(|f| f.children.as_ref()) {
+            let store = &self.live.store;
+            let ids: Vec<String> = kids.runs.iter().filter(|r| crate::cauldron::threads::child_at_work(store, &r.id)).map(|r| r.id.clone()).collect();
+            self.threads.stopped.extend(ids);
+        }
+        let waiting = self.live.waiting(id);
+        if self.threads.work() == Some("queued") && !waiting.is_empty() {
+            let mut failed = None;
+            for m in &waiting {
+                if let Err(why) = self.live.queue_cancel(id, *m) {
+                    failed = Some(why);
+                }
+            }
+            match failed {
+                None => {
+                    self.error = None;
+                    let what = if waiting.len() == 1 { "its queued message".to_string() } else { format!("its {} queued messages", waiting.len()) };
+                    self.notice = Some(format!("taking {what} back from {name}… · ^C again quits"));
+                }
+                Some(why) => {
+                    self.notice = None;
+                    self.error = Some(format!("not taken back: {why}"));
+                }
+            }
+            return;
+        }
+        self.interrupt_thread(id, name);
+    }
+
+    /// Ask the daemon to interrupt thread `id`'s running turn.
+    pub fn interrupt_thread(&mut self, id: &str, name: &str) {
+        match self.live.cancel(id) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(format!("interrupting {name}… · ^C again quits"));
+            }
+            Err(why) => {
+                self.notice = None;
+                self.error = Some(format!("not interrupted: {why}"));
+            }
+        }
+    }
+
+    /// The open thread's options, in order: what each says, and whether it
+    /// can be done now. The first stops what the thread is doing, named for it.
+    pub fn thread_actions(&self) -> Vec<(&'static str, bool)> {
+        let work = self.threads.work();
+        let queued = work == Some("queued") && self.threads.thread().is_some_and(|t| !self.live.waiting(&t.id).is_empty());
+        let stop = if queued { STOP_QUEUED } else { STOP_TURN };
+        vec![(stop, work.is_some()), ("rename", true), ("back to the list", true)]
+    }
+
+    fn thread_options_key(&mut self, key: KeyEvent) {
+        let n = self.thread_actions().len();
+        let Some(Modal::ThreadOptions { id, sel }) = &mut self.modal else { return };
+        match key.code {
+            KeyCode::Esc | KeyCode::Left => self.modal = None,
+            KeyCode::Up => *sel = sel.saturating_sub(1),
+            KeyCode::Down => *sel = (*sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Enter | KeyCode::Right => {
+                let (id, at) = (id.clone(), *sel);
+                let (what, can) = self.thread_actions()[at];
+                if !can {
+                    self.notice = Some("no turn is running".into());
+                    return;
+                }
+                let name = self.threads.thread().map(|t| t.name.clone()).unwrap_or_default();
+                match what {
+                    STOP_TURN | STOP_QUEUED => {
+                        self.modal = None;
+                        self.stop_work(&id, &name);
+                    }
+                    "rename" => self.modal = Some(Modal::ThreadName { id, name, error: None }),
+                    _ => {
+                        self.modal = None;
+                        self.threads.close_thread();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn thread_name_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(Modal::ThreadName { id, name, error }) = &mut self.modal else { return };
+        match key.code {
+            KeyCode::Esc => self.modal = None,
+            KeyCode::Enter => {
+                let (id, name) = (id.clone(), crate::cauldron::look::one_line(name));
+                if name.is_empty() {
+                    *error = Some("a name is needed".into());
+                    return;
+                }
+                match self.live.name(&id, &name) {
+                    Ok(()) => {
+                        self.modal = None;
+                        self.notice = Some(format!("renamed · {name}"));
+                    }
+                    Err(why) => {
+                        if let Some(Modal::ThreadName { error, .. }) = &mut self.modal {
+                            *error = Some(format!("not renamed: {why}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                name.pop();
+            }
+            KeyCode::Char('u') if ctrl => name.clear(),
+            KeyCode::Char(c) if !ctrl && crate::cauldron::look::shown_char(c) => name.push(c),
+            _ => {}
+        }
+    }
+
+    /// **`+ NEW THREAD`** (issue #29): raise the box that names it and says,
+    /// before Enter, which model it will run on. Nothing is sent yet.
+    pub fn open_new_thread(&mut self) {
+        let locals = crate::cauldron::threads::local_models_for(&self.env);
+        self.threads.locals = locals.clone();
+        self.modal = Some(Modal::NewThread { name: String::new(), pick: Default::default(), locals, error: None });
+    }
+
+    /// What the new-thread box's choice sends and says, against the pool
+    /// this face's connection holds right now.
+    pub fn new_thread_model(&self) -> Option<crate::cauldron::threads::NewModel> {
+        let Some(Modal::NewThread { pick, locals, .. }) = &self.modal else { return None };
+        let pool = self.live.pool();
+        let d = crate::cauldron::threads::new_default(pool.as_ref(), locals);
+        Some(crate::cauldron::threads::new_model(pick, &d, locals))
+    }
+
+    /// Tab in the new-thread box: where the thread runs, the next resource
+    /// (shift-Tab the previous); the model goes back to that resource's
+    /// default.
+    fn step_new_thread_resource(&mut self, back: bool) {
+        let Some(now) = self.new_thread_model() else { return };
+        let pool = self.live.pool();
+        let Some(Modal::NewThread { pick, locals, error, .. }) = &mut self.modal else { return };
+        let d = crate::cauldron::threads::new_default(pool.as_ref(), locals);
+        let choices = crate::cauldron::threads::new_resources(locals, &d);
+        if choices.is_empty() {
+            return;
+        }
+        let n = choices.len();
+        let next = match now.resource.and_then(|r| choices.iter().position(|c| *c == r)) {
+            Some(at) => choices[if back { (at + n - 1) % n } else { (at + 1) % n }],
+            None => choices[0],
+        };
+        *pick = crate::cauldron::threads::Pick { resource: Some(next), model: None };
+        *error = None;
+    }
+
+    /// ↑/↓ in the new-thread box: the previous / next model of the resource
+    /// it runs on.
+    fn step_new_thread_model(&mut self, back: bool) {
+        let Some(now) = self.new_thread_model() else { return };
+        let Some(r) = now.resource else { return };
+        let Some(Modal::NewThread { pick, locals, error, .. }) = &mut self.modal else { return };
+        let models = crate::cauldron::threads::models_of(r, locals);
+        if models.is_empty() {
+            return;
+        }
+        let n = models.len();
+        let at = now.model.as_ref().and_then(|m| models.iter().position(|x| x == m)).unwrap_or(0);
+        *pick = crate::cauldron::threads::Pick { resource: Some(r), model: Some(models[if back { (at + n - 1) % n } else { (at + 1) % n }].clone()) };
+        *error = None;
+    }
+
+    /// **ENTER IN THE NEW-THREAD BOX**: ask the daemon for the thread, with
+    /// the id minted here, in this environment's root (or, with none set,
+    /// the bucket every face's new threads run in), on the model the box
+    /// named. The box closes when the ask is sent; the thread opens when the
+    /// daemon says it exists. A refusal to send keeps the box, saying why.
+    fn create_new_thread(&mut self) {
+        let Some(m) = self.new_thread_model() else { return };
+        let Some(Modal::NewThread { name, .. }) = &self.modal else { return };
+        // Only what the box shows is sent (the daemon refuses a control
+        // character in a name too).
+        let name = crate::cauldron::look::one_line(name);
+        // A thread started in a cauldron works in its directory, and so
+        // belongs to it (`threads::Scope`).
+        let cwd = match &self.threads.root {
+            Some(r) => r.clone(),
+            None => {
+                let home = crate::cauldron::live::face_home().unwrap_or_default();
+                projects::bucket_root(&home)
+            }
+        };
+        // The directory is made when it is missing, unless this process may
+        // not write there; then the daemon's turn says why.
+        if !cwd.exists() && crate::cauldron::live::isolated_write_refusal("a new thread's directory", &cwd).is_none() {
+            let _ = std::fs::create_dir_all(&cwd);
+        }
+        let id = uuid::Uuid::new_v4();
+        // The Permissions page's values (this cauldron's, else the global
+        // ones), as the daemon's own thread settings: what it applies.
+        let permissions = self.settings.thread_permissions();
+        match self.live.create(&id, &cwd, &m.wire, (!name.is_empty()).then_some(name.as_str()), &permissions) {
+            Ok(()) => {
+                let said = match (&m.runs_on, m.resource) {
+                    (Some(name), Some(r)) => format!("{name} · {}", r.label()),
+                    _ => "the daemon's default".to_string(),
+                };
+                self.threads.pending_new = Some((id.to_string(), said.clone()));
+                // Kept until the daemon answers: a refusal reopens the box
+                // as it was, saying why in it (N3i m3).
+                if let Some(Modal::NewThread { name, pick, .. }) = &self.modal {
+                    self.threads.pending_box = Some((name.clone(), pick.clone()));
+                }
+                self.modal = None;
+                self.error = None;
+                self.notice = Some(format!("starting a thread on {said}…"));
+            }
+            Err(why) => {
+                if let Some(Modal::NewThread { error, .. }) = &mut self.modal {
+                    *error = Some(format!("not started: {why}"));
+                }
+            }
+        }
     }
 
     pub fn open_palette(&mut self) {
@@ -1862,6 +2205,32 @@ impl App {
     /// Keys while a modal is open — `docs/navigation.md` rule 8. The modal
     /// takes every key; ↑ ↓ move inside it, → acts as Enter, ← escapes it as
     /// Esc does.
+    /// The new-thread box (issue #29): letters are its name, Tab and shift-Tab
+    /// step its model, Enter (or →) asks the daemon, Esc (or ←) makes nothing.
+    fn new_thread_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Left => self.modal = None,
+            KeyCode::Enter | KeyCode::Right => self.create_new_thread(),
+            KeyCode::Tab => self.step_new_thread_resource(false),
+            KeyCode::BackTab => self.step_new_thread_resource(true),
+            KeyCode::Down => self.step_new_thread_model(false),
+            KeyCode::Up => self.step_new_thread_model(true),
+            _ => {
+                let Some(Modal::NewThread { name, error, .. }) = &mut self.modal else { return };
+                match key.code {
+                    KeyCode::Backspace => {
+                        name.pop();
+                    }
+                    KeyCode::Char('u') if ctrl => name.clear(),
+                    KeyCode::Char(c) if !ctrl && crate::cauldron::look::shown_char(c) => name.push(c),
+                    _ => return,
+                }
+                *error = None;
+            }
+        }
+    }
+
     fn modal_key(&mut self, key: KeyEvent) {
         if matches!(self.modal, Some(Modal::Settings { .. })) {
             return self.row_modal_key(key);
@@ -1875,11 +2244,20 @@ impl App {
         if matches!(self.modal, Some(Modal::Login { .. })) {
             return self.login_key(key);
         }
+        if matches!(self.modal, Some(Modal::NewThread { .. })) {
+            return self.new_thread_key(key);
+        }
+        if matches!(self.modal, Some(Modal::ThreadOptions { .. })) {
+            return self.thread_options_key(key);
+        }
+        if matches!(self.modal, Some(Modal::ThreadName { .. })) {
+            return self.thread_name_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(modal) = self.modal.as_mut() else { return };
         match modal {
-            // Routed to `row_modal_key`, `chip_modal_key` and `bus_modal_key` above.
-            Modal::Settings { .. } | Modal::Chip { .. } | Modal::Bus { .. } | Modal::Login { .. } => {}
+            // Routed to their own handlers above.
+            Modal::Settings { .. } | Modal::Chip { .. } | Modal::Bus { .. } | Modal::Login { .. } | Modal::NewThread { .. } | Modal::ThreadOptions { .. } | Modal::ThreadName { .. } => {}
             Modal::Help { .. } => match key.code {
                 KeyCode::Esc | KeyCode::Left | KeyCode::Enter | KeyCode::Right | KeyCode::Char('h' | 'q') => self.modal = None,
                 _ => {}
@@ -2360,6 +2738,7 @@ impl App {
     pub fn select(&mut self, id: ClusterId) {
         self.on_add_root = false;
         self.on_below = false;
+        self.soups.leave();
         if id != self.selected {
             self.selected = id;
             self.scroll = 0;
@@ -2382,36 +2761,74 @@ impl App {
     ///
     /// The row after the last cluster is the switch at the sidebar's foot,
     /// `Aggregated clusters` (b964d571 msg 23).
-    fn tree_move(&mut self, delta: isize) -> bool {
+    ///
+    /// Between the two are the soups' rows (`soups`), after the clusters.
+    pub(crate) fn tree_move(&mut self, delta: isize) -> bool {
         let vis = self.visible();
+        let srows = self.soups.rows();
+        let (v, s) = (vis.len(), srows.len());
         let at = if self.on_add_root {
             0
         } else if self.on_below {
-            vis.len() + 1
+            v + s + 1
+        } else if let Some(p) = self.soups.at.as_ref().and_then(|x| srows.iter().position(|r| r == x)) {
+            v + 1 + p
         } else {
             vis.iter().position(|&g| g == self.selected).map_or(1, |p| p + 1)
         } as isize;
-        let to = (at + delta).clamp(0, vis.len() as isize + 1) as usize;
+        let to = (at + delta).clamp(0, (v + s) as isize + 1) as usize;
         if to as isize == at {
             return false;
         }
-        match to.checked_sub(1).map(|i| vis.get(i)) {
-            Some(Some(&g)) => self.select(g),
-            Some(None) => {
-                self.on_add_root = false;
-                self.on_below = true;
-            }
-            None => {
-                self.on_below = false;
-                self.on_add_root = true;
-            }
+        if to == 0 {
+            self.soups.leave();
+            self.on_below = false;
+            self.on_add_root = true;
+        } else if to <= v {
+            self.select(vis[to - 1]);
+        } else if to <= v + s {
+            self.select_soup(srows[to - v - 1].clone());
+        } else {
+            self.soups.leave();
+            self.on_add_root = false;
+            self.on_below = true;
         }
         true
+    }
+
+    /// Whether a row of the soups section is selected.
+    pub fn on_soup(&self) -> bool {
+        self.soups.at.is_some()
+    }
+
+    /// Select a row of the soups section: its page, read-only.
+    pub fn select_soup(&mut self, sel: crate::cauldron::soups::Sel) {
+        self.on_add_root = false;
+        self.on_below = false;
+        self.field = None;
+        self.soups.select(sel);
+    }
+
+    /// What a write asked on a soup row says (`+`, a quote, a search).
+    fn soup_read_only(&mut self) {
+        self.notice = Some(crate::cauldron::soups::READ_ONLY.to_string());
     }
 
     /// ⌥↑ / ⌥↓ in the sidebar: the previous / next ROOT cluster — the sidebar's
     /// sections.
     fn tree_section(&mut self, delta: isize) {
+        if self.on_soup() {
+            // The soups' sections are their cauldrons.
+            use crate::cauldron::soups::Sel;
+            let rows = self.soups.rows();
+            let at = rows.iter().position(|r| Some(r) == self.soups.at.as_ref()).unwrap_or(0);
+            let heads: Vec<usize> = (0..rows.len()).filter(|&i| matches!(rows[i], Sel::Cauldron(_))).collect();
+            let to = if delta < 0 { heads.iter().rev().find(|&&i| i < at) } else { heads.iter().find(|&&i| i > at) };
+            if let Some(&i) = to {
+                self.select_soup(rows[i].clone());
+            }
+            return;
+        }
         let vis = self.visible();
         let at = if self.on_add_root || self.on_below { None } else { vis.iter().position(|&g| g == self.selected) };
         let sd = self.forest.section_depth();
@@ -2428,6 +2845,13 @@ impl App {
     }
 
     fn tree_home(&mut self, last: bool) {
+        // The last row is a soup's, when there are any (they follow the
+        // clusters).
+        if last {
+            if let Some(sel) = self.soups.rows().last().cloned() {
+                return self.select_soup(sel);
+            }
+        }
         let vis = self.visible();
         let pick = if last { vis.last() } else { vis.first() };
         if let Some(&g) = pick {
@@ -2453,6 +2877,16 @@ impl App {
         if self.on_below {
             return self.toggle_aggregate();
         }
+        if let Some(sel) = self.soups.at.clone() {
+            use crate::cauldron::soups::Sel;
+            match sel {
+                Sel::Cauldron(c) if !self.soups.expanded.contains(&c) => self.soups.toggle(&c),
+                _ => {
+                    self.focus = Focus::Content;
+                }
+            }
+            return;
+        }
         let id = self.selected;
         if !self.forest.get(id).children.is_empty() && self.collapsed.contains(&id) {
             self.collapsed.remove(&id);
@@ -2466,6 +2900,15 @@ impl App {
     /// At a closed root it stays: ← never leaves the sidebar's root.
     fn tree_left(&mut self) {
         if self.on_add_root || self.on_below {
+            return;
+        }
+        if let Some(sel) = self.soups.at.clone() {
+            use crate::cauldron::soups::Sel;
+            match sel {
+                Sel::Cauldron(c) if self.soups.expanded.contains(&c) => self.soups.toggle(&c),
+                Sel::Cluster(c, _) => self.select_soup(Sel::Cauldron(c)),
+                Sel::Cauldron(_) => {}
+            }
             return;
         }
         let id = self.selected;
@@ -3618,8 +4061,8 @@ impl App {
             TabKey::OtherBar => {
                 let to = if self.other_tab.bar() != self.ctab.bar() {
                     self.other_tab
-                } else if self.ctab.bar() == Bar::Env {
-                    CTab::GLOBAL[0]
+                } else if self.ctab.bar() == Bar::Main {
+                    CTab::SETTINGS[0]
                 } else {
                     CTab::ENV[0]
                 };
@@ -4350,6 +4793,10 @@ impl App {
     /// our bucket and we're dumping it into the cauldron"). False when it
     /// was not stored.
     pub fn send_text(&mut self, text: &str) -> bool {
+        if self.on_soup() {
+            self.notice = Some(crate::cauldron::soups::NO_BUCKET.to_string());
+            return false;
+        }
         let from = self.forest.get(self.selected).key.clone();
         let env = self.env.name.clone();
         // Resolve every tag against the soup first: the log is borrowed
@@ -4401,6 +4848,12 @@ impl App {
     pub fn focus_input(&mut self) {
         if self.ctab != CTab::Cauldron {
             self.set_ctab(CTab::Cauldron);
+        }
+        // On a soup's page the bucket is not offered: what it dumps goes to
+        // the surface's clusters, never to the soup shown above it.
+        if self.on_soup() {
+            self.notice = Some(crate::cauldron::soups::NO_BUCKET.to_string());
+            return;
         }
         if self.focus != Focus::Input {
             self.back_to = self.focus;
@@ -4538,7 +4991,9 @@ impl App {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
             Event::Paste(s) => match &mut self.modal {
                 Some(Modal::NewCluster { name, boundaries, at, caret, .. }) => {
-                    let (field, text) = if *at == 0 { (name, s.trim().replace('\n', " ")) } else { (boundaries, s.replace('\r', "")) };
+                    // A paste is text he did not type: its controls and
+                    // escapes never reach a field (`look::one_line`, `safe_text`).
+                    let (field, text) = if *at == 0 { (name, crate::cauldron::look::one_line(&s)) } else { (boundaries, crate::cauldron::look::safe_text(&s).replace('\r', "")) };
                     let c = (*caret).min(field.len());
                     field.insert_str(c, &text);
                     *caret = c + text.len();
@@ -4548,8 +5003,9 @@ impl App {
                     | Modal::AddAccount { name, .. }
                     | Modal::AddItem { name, .. }
                     | Modal::Name { name, .. }
+                    | Modal::NewThread { name, .. }
                     | Modal::DevRename { name, .. },
-                ) => name.push_str(s.trim()),
+                ) => name.push_str(&crate::cauldron::look::one_line(&s)),
                 Some(Modal::Chip { editor, .. }) => editor.insert_paste(&s),
                 Some(Modal::Login { .. }) => self.login_paste(&s),
                 // A modal with no field to take it (a confirm — a service's
@@ -4666,10 +5122,37 @@ impl App {
                     self.toggle(g);
                     self.focus = Focus::Tree;
                 }
+                Some(Hit::SoupHead) => {
+                    self.soups.relist();
+                    self.focus = Focus::Tree;
+                }
+                Some(Hit::SoupRow(i)) => {
+                    if let Some(sel) = self.soups.rows().get(i).cloned() {
+                        let again = self.soups.at.as_ref() == Some(&sel) && self.focus == Focus::Tree;
+                        self.select_soup(sel.clone());
+                        self.focus = Focus::Tree;
+                        if again {
+                            match sel {
+                                crate::cauldron::soups::Sel::Cauldron(c) => self.soups.toggle(&c),
+                                _ => self.focus = Focus::Content,
+                            }
+                        }
+                    }
+                }
+                Some(Hit::SoupItem(i)) => {
+                    let again = self.soups.page.item == i && self.focus == Focus::Content;
+                    self.soups.select_item(i);
+                    self.focus = Focus::Content;
+                    if again {
+                        if let Some(id) = self.soups.selected_record().map(|r| r.id.clone()) {
+                            self.soups.open_record(&id);
+                        }
+                    }
+                }
                 // A click selects; a click on the selected cluster opens it, as
                 // → does: expands it, or steps into its page (rule 9, F32).
                 Some(Hit::TreeRow(g)) => {
-                    let again = self.selected == g && self.focus == Focus::Tree && !self.on_add_root && !self.on_below;
+                    let again = self.selected == g && self.focus == Focus::Tree && !self.on_add_root && !self.on_below && !self.on_soup();
                     self.select(g);
                     self.focus = Focus::Tree;
                     if again {
@@ -4801,6 +5284,9 @@ impl App {
                 // A click in the text puts the caret where it landed (0220
                 // E6); on the border or padding it only takes the focus.
                 Some(Hit::Input) => {
+                    if self.on_soup() {
+                        return self.focus_input();
+                    }
                     self.focus_input();
                     let (r, top) = self.input_at;
                     if r.contains(ratatui::layout::Position { x: m.column, y: m.row }) {
@@ -4870,8 +5356,11 @@ impl App {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let d = if m.kind == MouseEventKind::ScrollUp { -1 } else { 1 };
                 match hit {
-                    Some(Hit::TreeRow(_) | Hit::Disclosure(_) | Hit::AddChild(_)) => {
+                    Some(Hit::TreeRow(_) | Hit::Disclosure(_) | Hit::AddChild(_) | Hit::SoupRow(_)) => {
                         self.tree_move(d);
+                    }
+                    Some(Hit::SoupItem(_)) => {
+                        self.soups.item_move(d);
                     }
                     Some(Hit::Item(_)) => self.scroll = (self.scroll as isize + 3 * d).max(0) as usize,
                     Some(Hit::Row(_) | Hit::Tip(_) | Hit::Opt { .. } | Hit::Revert(_)) => {
@@ -5122,9 +5611,27 @@ impl App {
         // A bare letter: no ctrl, ⌥ or ⌘ held.
         let bare = !ctrl && !alt && !key.modifiers.contains(KeyModifiers::SUPER);
 
-        // ^C quits from anywhere, a modal included.
+        // ^C: interrupt the open thread's running turn; never quit silently
+        // while a turn runs (DF1i F2). With nothing running it quits, as
+        // before, from anywhere, a modal included.
         if key.code == KeyCode::Char('c') && ctrl {
-            self.quit = true;
+            return self.ctrl_c();
+        }
+        // Any other key disarms "^C again quits" (DF5i F3), and the notice
+        // stops promising it.
+        if self.ctrl_c_at.take().is_some() {
+            if let Some(n) = self.notice.take() {
+                let kept = n.split(" · ^C again quits").next().unwrap_or("").to_string();
+                if !kept.is_empty() && !n.contains(": ^C again quits") {
+                    self.notice = Some(kept);
+                }
+            }
+        }
+        // ^O: the open thread's options, from inside it.
+        if key.code == KeyCode::Char('o') && ctrl && self.modal.is_none() && self.ctab == CTab::Threads && self.threads.open.is_some() {
+            if let Some(id) = self.threads.open.clone() {
+                self.modal = Some(Modal::ThreadOptions { id, sel: 0 });
+            }
             return;
         }
         // An F-key jumps tabs from a modal that only shows (a row's
@@ -5183,6 +5690,16 @@ impl App {
         if !ctrl && !typed_here && matches!((key.code, alt), (KeyCode::Char('a' | 'A'), true) | (KeyCode::Char('å' | 'Å'), _)) {
             return self.copy_bucket();
         }
+        // A soup's page moves its records by a page.
+        if self.ctab == CTab::Cauldron && self.on_soup() && self.focus == Focus::Content && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let d = if key.code == KeyCode::PageUp { -10 } else { 10 };
+            if self.soups.page.open.is_some() {
+                self.soups.page.open_scroll = (self.soups.page.open_scroll as isize + d).max(0) as usize;
+            } else {
+                self.soups.item_move(d);
+            }
+            return;
+        }
         match key.code {
             KeyCode::PageUp => {
                 self.scroll = self.scroll.saturating_sub(10);
@@ -5207,6 +5724,9 @@ impl App {
             c => c,
         };
         let on_work = self.ctab == CTab::Cauldron;
+        if on_work && self.on_soup() && self.soup_key(code, bare, ctrl) {
+            return;
+        }
         match code {
             KeyCode::Char('/' | '7' | '_') if ctrl => return self.open_palette(),
             KeyCode::Char('e') if ctrl => return self.open_cauldrons(),
@@ -5258,6 +5778,9 @@ impl App {
         }
         // `+` in the sidebar: on the header's `+`, a new ROOT cluster; on a
         // cluster, a new cluster UNDER it (msg 112).
+        if on_work && self.focus == Focus::Tree && matches!(code, KeyCode::Char('+')) && self.on_soup() {
+            return self.soup_read_only();
+        }
         if on_work && self.focus == Focus::Tree && matches!(code, KeyCode::Char('+')) {
             let parent = (!self.on_add_root && !self.on_below).then_some(self.selected);
             return self.open_new_cluster(parent);
@@ -5332,6 +5855,64 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Keys on a soup row (sidebar) or a soup's page, read-only: true when
+    /// the key was the soup's. What would write, quote or search the surface
+    /// says why it does not here.
+    fn soup_key(&mut self, code: KeyCode, bare: bool, ctrl: bool) -> bool {
+        match code {
+            KeyCode::Char('i' | '+') if bare => {
+                self.soup_read_only();
+                return true;
+            }
+            // `c` and `o` copy or open the surface page's artifact: there is
+            // none on a soup's page.
+            KeyCode::Char('c' | 'o') if bare => return true,
+            KeyCode::Char('f') if ctrl => {
+                self.notice = Some("search a soup with `cauldron soup search`; ^F searches the surface's clusters".into());
+                return true;
+            }
+            KeyCode::Char('r') if bare => {
+                self.soups.reread();
+                self.soups.relist();
+                self.notice = Some("reading the soup again".into());
+                return true;
+            }
+            // There are no cluster tabs on a soup's page.
+            KeyCode::Tab => return true,
+            _ => {}
+        }
+        if self.focus != Focus::Content {
+            return false;
+        }
+        let open = self.soups.page.open.is_some();
+        match code {
+            KeyCode::Up if open => self.soups.page.open_scroll = self.soups.page.open_scroll.saturating_sub(1),
+            KeyCode::Down if open => self.soups.page.open_scroll += 1,
+            KeyCode::Up => {
+                self.soups.item_move(-1);
+            }
+            // At the last record ↓ stays: the bucket is not offered here.
+            KeyCode::Down => {
+                self.soups.item_move(1);
+            }
+            KeyCode::Home => {
+                self.soups.item_move(isize::MIN / 2);
+            }
+            KeyCode::End => {
+                self.soups.item_move(isize::MAX / 2);
+            }
+            KeyCode::Right | KeyCode::Enter if !open => {
+                if let Some(id) = self.soups.selected_record().map(|r| r.id.clone()) {
+                    self.soups.open_record(&id);
+                }
+            }
+            KeyCode::Left | KeyCode::Esc if open => self.soups.page.open = None,
+            KeyCode::Left => self.focus = Focus::Tree,
+            _ => return false,
+        }
+        true
     }
 
     /// Keys while a setting's value is being typed. Like every field: the
@@ -5634,3 +6215,8 @@ mod seed_orphan_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// The first of a thread's options when its work is a turn.
+pub const STOP_TURN: &str = "interrupt the turn";
+/// The first of a thread's options when its work is a queued message (DF3i F2).
+pub const STOP_QUEUED: &str = "take the queued message back";

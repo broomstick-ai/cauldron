@@ -114,6 +114,7 @@ const NOT_ENDPOINT: &[(&str, &str)] = &[
     ("TUI_MIC_STT", "local transcription command"),
     ("TUI_MIC_MODEL", "local model path"),
     ("TUI_MIC_PLAY", "local playback command"),
+    ("TUI_LOCAL_MODELS", "a list of local model ids the new-thread box offers, not an address"),
     ("RETRANSCRIBE_MODEL", "local model name"),
     ("TUI_POOL_ACCOUNTS_TOOL", "`tui pool` only; no drive script runs the pool verb"),
     ("CLAUDE_ACCOUNTS_HOME", "set on the `tui pool` helper child (the threads store), never read by the face; no drive script runs the pool verb"),

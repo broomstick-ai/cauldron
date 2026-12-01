@@ -30,7 +30,7 @@
 
 use threads::shape::{Input, ShapeInfo};
 use threads::shapes::{
-    accounts::Accounts, boot::Boot, gauge_history::GaugeHistory, heartbeat::Heartbeat, log::Log, narration::Narration,
+    accounts::Accounts, boot::Boot, cauldron_list::CauldronList, gauge_history::GaugeHistory, heartbeat::Heartbeat, log::Log, narration::Narration,
     nonidle::NonIdle, recent::Recent, recent_visits::RecentVisits, summary::Summary, threads::Threads, warnings::Warnings,
 };
 
@@ -45,6 +45,7 @@ pub fn declared() -> Vec<ShapeInfo> {
         ShapeInfo::declared_by::<Input, Log>(),
         ShapeInfo::declared_by::<Input, Recent>(),
         ShapeInfo::declared_by::<Input, RecentVisits>(),
+        ShapeInfo::declared_by::<Input, CauldronList>(),
         ShapeInfo::declared_by::<Input, NonIdle>(),
         ShapeInfo::declared_by::<Input, Narration>(),
         ShapeInfo::declared_by::<Input, Heartbeat>(),
@@ -55,7 +56,7 @@ pub fn declared() -> Vec<ShapeInfo> {
     // same const so the offline form carries the edge too.
     for s in &mut shapes {
         s.parent = match s.name.as_str() {
-            "threads/summary" | "threads/log" | "threads/recent-updates" | "threads/recent-visits" | "threads/non-idle" => {
+            "threads/summary" | "threads/log" | "threads/recent-updates" | "threads/recent-visits" | "threads/cauldron-list" | "threads/non-idle" => {
                 Some("threads".into())
             }
             "accounts/gauge-history" => Some("accounts".into()),

@@ -395,6 +395,24 @@ impl CfgTab {
     }
 }
 
+/// The permission settings' GLOBAL keys, in the order the page lists them
+/// (issue #29); each has this cauldron's override under `cauldron.`.
+/// What the Permissions page applies, said at its top.
+pub const PERMISSIONS_APPLY: &str = "Applied to each thread started from this interface's Threads tab, when it starts: a thread already running, or started elsewhere, keeps its own. repos is not applied.";
+
+pub const PERMISSION_KEYS: &[&str] = &["permissions.mode", "permissions.allowed_tools", "permissions.disallowed_tools", "permissions.add_dirs", "permissions.plugin_roots", "permissions.plugin_dirs", "permissions.repos"];
+
+/// This cauldron's overrides of [`PERMISSION_KEYS`], in the same order.
+pub const CAULDRON_PERMISSION_KEYS: &[&str] = &[
+    "cauldron.permissions.mode",
+    "cauldron.permissions.allowed_tools",
+    "cauldron.permissions.disallowed_tools",
+    "cauldron.permissions.add_dirs",
+    "cauldron.permissions.plugin_roots",
+    "cauldron.permissions.plugin_dirs",
+    "cauldron.permissions.repos",
+];
+
 /// A setting's value being typed into, on its row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
@@ -1087,6 +1105,17 @@ impl App {
         if d.ty == Ty::List && !d.default.is_empty() && !d.default.starts_with('@') && !bd.key.starts_with("cauldron.use.") {
             return format!("default {}", d.default);
         }
+        // A list that inherits says whether it does (N3i m5): its values are
+        // inside the band, too long for the row.
+        if d.ty == Ty::List && d.inherits.is_some() && !bd.key.starts_with("cauldron.use.") {
+            return if self.sis_set(bd) {
+                "set here".into()
+            } else if matches!(show(d, &self.sinherited(bd).val).as_str(), "" | "none") {
+                "inherits none".into()
+            } else {
+                "inherits".into()
+            };
+        }
         if matches!(d.ty, Ty::Action | Ty::List) || bd.key.ends_with(".template") || bd.key == "cauldron.use.{ep}.narrow" {
             return String::new();
         }
@@ -1581,12 +1610,19 @@ impl App {
                 }
             }
             // PERMISSIONS: what an agent may touch, and who the operator is.
+            // Issue #29: a GLOBAL value, then THIS CAULDRON's, which inherits
+            // the global one and wins where it is set.
             SPage::Tab(CfgTab::Permissions) => {
-                Self::sets(
-                    &mut out,
-                    &["permissions.mode", "permissions.allowed_tools", "permissions.disallowed_tools", "permissions.add_dirs", "permissions.plugin_roots", "permissions.plugin_dirs", "permissions.repos"],
-                    &none,
-                );
+                // B1: what the page does, in words, on the page.
+                out.push(Entry::Para(PERMISSIONS_APPLY.into()));
+                out.push(Entry::Head("Global".into(), "every cauldron".into()));
+                Self::sets(&mut out, PERMISSION_KEYS, &none);
+                let set = PERMISSION_KEYS.iter().filter(|k| self.settings.is_set(crate::cauldron::settings::def(&format!("cauldron.{k}")), &none)).count();
+                out.push(Entry::Head(
+                    format!("This cauldron · {}", self.env.name),
+                    if set == 0 { "every value from global".into() } else { format!("{set} of {} set here, the rest from global", PERMISSION_KEYS.len()) },
+                ));
+                Self::sets(&mut out, CAULDRON_PERMISSION_KEYS, &none);
                 out.push(self.sub(SPage::Identity, "Identity", format!("operator {}", self.shown("identity.operator", none.clone()))));
             }
             // THIS CAULDRON (msg 235: "there's settings for this cauldron,
@@ -1731,11 +1767,22 @@ impl App {
                     out.push(Entry::Do { act: Act::RemoveAccount { pool: p.clone(), id: a.clone() }, label: "remove".into(), summary: String::new() });
                 }
             }
-            SPage::Local => Self::sets(
-                &mut out,
-                &["local.enabled", "local.engine", "local.models", "local.max_concurrent", "local.ram_max_gb", "local.disk_max_gb", "local.gpu"],
-                &none,
-            ),
+            SPage::Local => {
+                Self::sets(&mut out, &["local.enabled", "local.engine"], &none);
+                // The models are the threads daemon's, as it offers them
+                // (its `local.toml`), never a list this interface keeps.
+                let models = crate::cauldron::threads::local_models_for(&self.env);
+                if models.is_empty() {
+                    out.push(Entry::Fact("models".into(), "none registered with the threads daemon".into()));
+                    out.push(Entry::Para(local_none_words(&self.env)));
+                } else {
+                    for m in &models {
+                        out.push(Entry::Fact("registered model".into(), m.name.clone()));
+                    }
+                    out.push(Entry::Para(LOCAL_MODELS_SAID.into()));
+                }
+                Self::sets(&mut out, &["local.max_concurrent", "local.ram_max_gb", "local.disk_max_gb", "local.gpu"], &none);
+            }
             SPage::Roles => {
                 for g in ROLE_GROUPS {
                     let roles: Vec<&Role> = ROLES.iter().filter(|r| r.group == g).collect();
@@ -2474,10 +2521,12 @@ impl App {
                         }
                     }
                 }
+                // The models registered for local inference with the threads
+                // daemon, by their own names; never a `local` entry.
                 if self.val("local.enabled", Ctx::default()).as_bool() && only("local") {
-                    for x in self.val("local.models", Ctx::default()).as_list() {
-                        if !m.contains(x) {
-                            m.push(x.clone());
+                    for x in crate::cauldron::threads::local_models_for(&self.env) {
+                        if !m.contains(&x.name) {
+                            m.push(x.name);
                         }
                     }
                 }
@@ -2821,4 +2870,18 @@ pub fn preserve_key(tab: &str) -> &'static str {
 /// A path under the home directory, written from `~`.
 fn tilde(path: &str) -> String {
     crate::cauldron::artpage::tilde(path)
+}
+
+/// Under the Local inference page's registered models.
+pub const LOCAL_MODELS_SAID: &str = "Registered with the threads daemon (its local.toml). A thread that runs on local inference runs on one of them; pick it in the new-thread box.";
+
+/// What the Local inference page says when the daemon offers no model, and
+/// how to register one.
+pub fn local_none_words(env: &env::Environment) -> String {
+    let file = crate::cauldron::threads::daemon_local_file(env)
+        .unwrap_or_else(|| env.for_name("prod").map(|e| e.data_root).unwrap_or_else(|_| env.data_root.clone()).join("threads").join("store").join("local.toml"));
+    format!(
+        "The threads daemon offers no model for local inference. To register one, add a table to {} — [local.models.<name>] with path = \"<the model's .gguf file>\" (and endpoint = \"managed\" under [local]) — then restart threads. A threads daemon without local inference reads no such file.",
+        file.display()
+    )
 }

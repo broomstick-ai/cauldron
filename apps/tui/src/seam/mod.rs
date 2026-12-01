@@ -109,7 +109,7 @@ pub use link::{SeamEvent, Supervision, Supervisor};
 /// **Rewritten by `vendor-chassis.sh`** to the commit it vendored, and asserted
 /// equal to `inventory.json`'s `source_commit` by `tools/seamdiff --inventory`.
 /// A face does not edit it; the vendor bump does.
-pub const SHAPE_VERSION: &str = "shapewire@eeaa739";
+pub const SHAPE_VERSION: &str = "shapewire@8d5856d";
 
 /// **THE INTEGER RULE 2.6 CHECKS — PER SHAPE, BECAUSE THE RULE IS PER SHAPE.**
 ///

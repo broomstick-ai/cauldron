@@ -91,6 +91,9 @@ pub mod methods {
     pub const SEEN: Method<1> = served::THREADS_SEEN;
     pub const EVENT: Method<1> = served::THREADS_EVENT;
     pub const CANCEL: Method<1> = served::THREADS_CANCEL;
+    /// Take one waiting message out of a thread's queue (DF3i F2): `cancel`
+    /// interrupts a turn and leaves a queued message waiting.
+    pub const QUEUE_CANCEL: Method<1> = served::THREADS_QUEUE_CANCEL;
 
     // ── THE ACCOUNT VERBS (V1.6) ──────────────────────────────────────────
     //
@@ -120,6 +123,7 @@ pub mod methods {
         "threads/{thread_id}/seen",
         "threads/{thread_id}/event",
         "threads/{thread_id}/cancel",
+        "threads/{thread_id}/queue_cancel",
         "accounts/login/prepare",
         "accounts/login/{session_id}/settle",
         "accounts/login/{session_id}/cancel",
@@ -187,12 +191,17 @@ pub mod methods {
         "the `account disable` method token's template is not in TEMPLATES. WHAT IS \
          MISSING: this template in TEMPLATES, in the producer's own spelling.",
     );
-    /// **AND THE OTHER DIRECTION.** Eleven tokens, eleven templates: an entry in
+    const _: () = assert!(
+        lists(TEMPLATES, QUEUE_CANCEL.template()),
+        "the `queue_cancel` method token's template is not in TEMPLATES. WHAT IS \
+         MISSING: this template in TEMPLATES, in the producer's own spelling.",
+    );
+    /// **AND THE OTHER DIRECTION.** Twelve tokens, twelve templates: an entry in
     /// `TEMPLATES` with no token above it would be a method the guard walks and
     /// the seam cannot send, which is a list describing a seam that does not
     /// exist.
     const _: () = assert!(
-        TEMPLATES.len() == 11,
+        TEMPLATES.len() == 12,
         "TEMPLATES has an entry with no method token beside it, or is missing one. The \
          list and the tokens are one fact: a template the seam cannot send is a method \
          nobody may read this list as evidence of. WHAT IS MISSING: either the token (a \
@@ -213,6 +222,9 @@ pub mod methods {
     }
     pub fn cancel(thread: &str) -> Dialed {
         CANCEL.at(thread)
+    }
+    pub fn queue_cancel(thread: &str) -> Dialed {
+        QUEUE_CANCEL.at(thread)
     }
 }
 
@@ -339,6 +351,15 @@ pub async fn cancel(s: &Seam, thread: &str) -> Result<Ack, Refusal> {
     hold(s, thread).await;
     let payload = s.link.request(methods::cancel(thread), json!({})).await?;
     Ok(Ack::of("cancel", Some(thread.to_string()), payload, s))
+}
+
+/// **TAKE ONE WAITING MESSAGE OUT OF A THREAD'S QUEUE** (DF3i F2) —
+/// `threads/{thread_id}/queue_cancel`, `{message_id}`. The queue itself is
+/// the `threads` row's `queue` cell, re-read after the write.
+pub async fn queue_cancel(s: &Seam, thread: &str, message_id: u64) -> Result<Ack, Refusal> {
+    hold(s, thread).await;
+    let payload = s.link.request(methods::queue_cancel(thread), json!({ "message_id": message_id })).await?;
+    Ok(Ack::of("queue_cancel", Some(thread.to_string()), payload, s))
 }
 
 /// A face's OWN custom event, folded into the `threads` row's `app` cell and

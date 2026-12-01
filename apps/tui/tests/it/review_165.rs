@@ -110,8 +110,8 @@ fn cluster(a: &mut App, key: &str) {
 #[test]
 fn the_top_left_is_the_word_cauldron_and_its_name_as_a_dropdown_and_no_switch() {
     let (mut a, root) = open();
-    // V1.1: the environment bar is row 1, under the global bar.
-    let top = screen_at(&mut a, 120, 30)[1].clone();
+    // Issue #29: the main bar is row 0.
+    let top = screen_at(&mut a, 120, 30)[0].clone();
     // msg 186: the switch left the top bar for Config's first row.
     // msg 235: the plain product name, then the cauldrons dropdown;
     // 8e4fca10 msg 457: only the environment, no product name.
@@ -144,10 +144,10 @@ fn the_cauldrons_dropdown_hangs_under_the_name_left_aligned_untitled_and_says_wh
     click_hit(&mut a, Hit::Env);
     assert!(a.dropdown.is_some() && a.modal.is_none(), "a dropdown, not a modal");
     let rows = screen_at(&mut a, 120, 30);
-    // V1.1: the name is on the environment bar, row 1; the dropdown under it.
-    let name_col = rows[1].find(" prod ").unwrap();
-    let box_col = rows[2].chars().enumerate().skip(1).find(|(_, c)| *c == '╭').map(|(i, _)| i).expect("the dropdown's corner (rounded, task 0209 D18)");
-    assert_eq!(box_col, rows[1][..name_col].chars().count(), "left edges aligned:\n{}\n{}", rows[1], rows[2]);
+    // Issue #29: the name is on the main bar, row 0; the dropdown under it.
+    let name_col = rows[0].find(" prod ").unwrap();
+    let box_col = rows[1].chars().enumerate().skip(1).find(|(_, c)| *c == '╭').map(|(i, _)| i).expect("the dropdown's corner (rounded)");
+    assert_eq!(box_col, rows[0][..name_col].chars().count(), "left edges aligned:\n{}\n{}", rows[0], rows[1]);
     let all = rows.join("\n");
     assert!(!all.to_lowercase().contains("environment"), "no title, no `environments`");
     let dev_row = rows.iter().find(|r| r.contains(" dev ")).unwrap();
@@ -156,8 +156,8 @@ fn the_cauldrons_dropdown_hangs_under_the_name_left_aligned_untitled_and_says_wh
     let prod_row = rows.iter().find(|r| r.contains("│ prod") || r.contains(" prod   ")).unwrap();
     assert!(prod_row.contains("enabled") && !prod_row.contains("disabled"), "{prod_row}");
     // At least 20 columns of name.
-    let inner = rows[3].chars().filter(|c| *c != ' ').count();
-    assert!(rows[2].chars().filter(|c| *c == '─').count() >= 20 + 4, "{} {inner}", rows[2]);
+    let inner = rows[2].chars().filter(|c| *c != ' ').count();
+    assert!(rows[1].chars().filter(|c| *c == '─').count() >= 20 + 4, "{} {inner}", rows[1]);
     // `+` is the last row, and makes one.
     press(&mut a, &[KeyCode::End, KeyCode::Enter]);
     assert!(matches!(a.modal, Some(Modal::NewCauldron { .. })) && a.dropdown.is_none());
@@ -172,14 +172,14 @@ fn the_cauldrons_dropdown_hangs_under_the_name_left_aligned_untitled_and_says_wh
 fn four_cauldron_tabs_with_no_numbers() {
     let (mut a, _r) = open();
     let rows = screen_at(&mut a, 120, 30);
-    let top = rows[1].clone();
+    let top = rows[0].clone();
     // msg 186: "Let's change the work tab to be called contents".
-    // msg 235, renamed by 8e4fca10 msg 457; V1.1: two bars, Config the
-    // global one over the environment's.
-    assert!(top.ends_with("Cauldron | Threads | Status | Permissions | Settings | Summary"), "{top}");
-    assert!(rows[0].ends_with("TUI | Devices | Providers | Accounts"), "{}", rows[0]);
+    // Issue #29: one main bar; the settings pages are on a Settings bar
+    // only while one is shown.
+    assert!(top.ends_with("Cauldron | Threads | Status | Settings | Summary"), "{top}");
+    assert!(!rows[1].contains("TUI | Devices"), "{}", rows[1]);
     let tabs = &top[top.find("Cauldron |").unwrap()..];
-    assert!(!tabs.chars().any(|c| c.is_ascii_digit()) && !rows[0].chars().any(|c| c.is_ascii_digit()), "{tabs}");
+    assert!(!tabs.chars().any(|c| c.is_ascii_digit()), "{tabs}");
     for (i, t) in CTab::ALL.into_iter().enumerate() {
         a.handle(key(KeyCode::F(i as u8 + 1)));
         assert_eq!(a.ctab, t);
@@ -522,9 +522,9 @@ fn a_retired_setting_in_his_file_is_unused_said_and_never_deleted() {
 fn the_sidebar_header_says_clusters_with_a_plus_and_every_row_has_its_plus() {
     let (mut a, _r) = open();
     let rows = screen_at(&mut a, 120, 30);
-    assert!(rows[3].starts_with("│ Clusters") && rows[3].contains("+ │"), "{}", rows[3]);
-    assert!(rows[4].starts_with("│───"), "a line under the header: {}", rows[4]);
-    assert!(rows[5].contains("Cauldron") && rows[5].contains("+ │"), "{}", rows[5]);
+    assert!(rows[2].starts_with("│ Clusters") && rows[2].contains("+ │"), "{}", rows[2]);
+    assert!(rows[3].starts_with("│───"), "a line under the header: {}", rows[3]);
+    assert!(rows[4].contains("Cauldron") && rows[4].contains("+ │"), "{}", rows[4]);
     assert!(!rows.join("\n").contains("+ new cluster"));
     // The header's `+` makes a ROOT cluster; a row's makes one under it.
     click_hit(&mut a, Hit::AddRoot);
