@@ -205,6 +205,9 @@ your dumps into records:
   Settings; the Cauldron tab shows the environment's soups, read-only; and
   the threads daemon no longer stalls when a burst overflows a slow
   interface.
+- 0.1.23: the installer compares versions: it names a fresh install, an
+  upgrade, a reinstall or a downgrade, and refuses a downgrade (or an
+  installed build it cannot name) unless `--allow-downgrade` is given.
 
 cauldron has three parts:
 
@@ -292,16 +295,16 @@ From 0.1.15, each release on GitHub carries two files: the bundle
 terminal UI, the `threads` daemon, the `mcp` service, from 0.1.17 the
 `inference` and `ripples` services, their declarations and the installer)
 and `SHA256SUMS`, its checksum. Download both with `curl`,
-check the checksum, unpack, and install (the commands are for 0.1.22;
+check the checksum, unpack, and install (the commands are for 0.1.23;
 change the version for another release):
 
 ```sh
 mkdir cauldron-download && cd cauldron-download
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.22/cauldron-0.1.22-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.22/SHA256SUMS
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.23/cauldron-0.1.23-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.23/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-tar -xzf cauldron-0.1.22-aarch64-apple-darwin.tar.gz
-cauldron-0.1.22-aarch64-apple-darwin/install --prebuilt cauldron-0.1.22-aarch64-apple-darwin.tar.gz
+tar -xzf cauldron-0.1.23-aarch64-apple-darwin.tar.gz
+cauldron-0.1.23-aarch64-apple-darwin/install --prebuilt cauldron-0.1.23-aarch64-apple-darwin.tar.gz
 ```
 
 `shasum -a 256 -c SHA256SUMS` must print `OK` for the tarball. The installer
@@ -327,6 +330,87 @@ launchd, and prints the same closing lines. `--dry-run` checks a local tarball
 and prints the plan without installing anything. To upgrade, run the new
 release's install the same way with `--replace-running`: it moves both
 `threads` and `mcp` to the new release's build (see **Upgrading** below).
+
+**Which install this is, and going back** (unreleased; in the next
+release). Before it installs anything, the prebuilt install reads what
+is installed in the root, for every environment:
+- each environment's `cauldron` binary in `~/.cauldron/bin`;
+- the `threads` and `mcp` pins in each environment's `env.toml`.
+
+Each piece is looked up in the release bundles kept under
+`share/cauldron/releases/`, and the binary is also asked `cauldron
+--version`. The newest piece decides, and the install says which this
+is: `fresh install`, `upgrade 0.1.19 -> 0.1.20`, `same version
+(reinstall)`, or `DOWNGRADE 0.1.20 -> 0.1.19`.
+- When the pieces are at different releases, it names each one. An
+  upgrade that stopped part-way can leave the services pinned at the new
+  release and the binary at the old one; running the new release's
+  install again finishes it ("completes a half-finished upgrade").
+- An install for a new environment replaces files every environment
+  reads: the declarations and account helpers under
+  `share/cauldron/`. So an older bundle beside a newer environment is a
+  downgrade of those shared files.
+
+A downgrade is refused unless you pass `--allow-downgrade`; the refusal
+prints the exact command. Going back re-pins `threads`, `mcp` and the
+`cauldron` binary to the older build. The install deletes nothing the
+newer release wrote, but the older build may not read all of it, and it
+may be unable to write a store that a later release created or changed.
+[CHANGELOG.md](CHANGELOG.md) says what each release changed; read the
+entries after the version you are going back to.
+
+Some installed pieces of the environment you install are not a release
+the install can name. It calls these `UNKNOWN` and treats them as a
+downgrade:
+- a hand-built or from-source binary, or one changed since it was
+  installed;
+- a binary whose `--version` disagrees with the kept bundle its bytes
+  match;
+- a kept bundle that is not as it was shipped;
+- a pin at a build no kept bundle names;
+- another build under the bundle's own version number;
+- a binary or `env.toml` that is a link, a FIFO, a device or a
+  directory. These are never opened or followed, and every read has a
+  time and size limit.
+
+Such a piece in ANOTHER environment does not stop the install. Say you
+keep a from-source `dev` environment beside a prebuilt `prod`: the
+install names the `dev` piece on a `note` line as not compared, and
+leaves it as it is. It does replace the declarations and account
+helpers under `share/cauldron/` that `dev` reads too, and keeps their
+previous copies as `.prev`.
+
+The layout's own directories may be links: `~/.cauldron` itself,
+`data` (for example, the store on another volume), `bin`, and
+`share/cauldron/releases`. They are followed as cauldron follows them,
+and the versions are read through them. A link at `data/<env>` is
+refused, as cauldron itself refuses it. A link that leads nowhere, or
+to a file, is refused before anything is written: no install can work
+through it.
+
+`--dry-run` gives the same answer and exit code, and writes nothing
+under your home. A dry run of a URL downloads the bundle into a
+temporary directory, which is removed when the run ends. The other way
+back is `cauldron --env prod rollback threads` and `rollback mcp`, which
+re-pin the builds that ran before the upgrade.
+
+**Going back with an older release's installer (0.1.22 and earlier).**
+Those installers are published and cannot be changed, and they compare
+no versions. Run over a newer install, they say nothing about going
+back:
+- With `--replace-running`, the plan says `mcp is pinned at <newer
+  build>, which is NOT this bundle's build`, then `re-pins it (upgrade)`.
+  For `threads` it says `re-pinned, replacing that pin whatever it is
+  (older, newer or hand-built)`. The run then re-pins both services, and
+  installs its `cauldron`, at the older build.
+- Without `--replace-running`, the services stay on the newer build, and
+  the closing lines call that build "the old build" and say how "to
+  upgrade it".
+
+In those installers "upgrade" only means "another build". To know which
+way you are going, compare `cauldron --version` with the version on the
+bundle's `contents` line in the plan (`--dry-run` shows it), and read the
+CHANGELOG before you go back.
 `cauldron --version` names the release and the commit it was built from
 (`cauldron 0.1.18 (012345678901)`), the commit shortened as every build
 label in `cauldron status` shortens it.

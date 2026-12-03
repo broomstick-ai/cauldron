@@ -21,8 +21,50 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 ### Not yet scheduled to a release
 
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.22, only an
+  the disable and trigger a fresh usage reading. Through 0.1.23, only an
   explicit enable clears it.
+
+## [0.1.23] — 2026-12-02
+
+A small release: the installer says which way it is going. It compares the
+release that is installed with its own, names the install a fresh one, an
+upgrade, a reinstall or a downgrade, and refuses to go back unless asked.
+
+### Changed
+
+- **The installer compares versions.** `install --prebuilt` reads which
+  release is installed (the `cauldron` in `<root>/bin`, looked up in the
+  bundles kept under `share/cauldron/releases/`) and its own, and says
+  which this is: a fresh install, an upgrade A -> B, the same version (a
+  reinstall), or a DOWNGRADE B -> A. Through 0.1.22 it compared no
+  versions, so run over a newer install it called the re-pin
+  "(upgrade)" and moved the services back to the older build.
+- **A downgrade is refused unless `--allow-downgrade` is given.** The
+  refusal says what going back means for data the newer release wrote,
+  points here, and prints the exact command. An installed `cauldron` that
+  is no release the install can name is called `UNKNOWN` and refused the
+  same way. That covers a hand-built or from-source binary, one changed
+  since it was installed, and another build under the bundle's own
+  version number. `--dry-run` gives the same answer and exit code, and
+  writes nothing. A dry run of a URL downloads the bundle into a temporary
+  directory, removed when the run ends. The installers of 0.1.22 and
+  earlier cannot be changed: the README says what they show when used to
+  go back.
+- **Everything installed counts, in every environment.** The comparison
+  covers each environment's binary and its `threads` and `mcp` pins, and
+  the newest piece decides. So an upgrade that stopped part-way is not
+  called a reinstall, and running it again finishes it. An older bundle
+  for a new environment is a downgrade of the files every environment
+  shares.
+- **Only what can be trusted is read.** A kept bundle counts only as
+  shipped (its BUNDLE matches its SHA256SUMS). The installed binary's own
+  `--version` has the last word. A link, FIFO, device or directory at
+  `bin/cauldron` or at an `env.toml` is never opened or followed, and
+  every read has a time and size limit. The layout's own directories
+  (`~/.cauldron`, `data`, `bin`, `share/cauldron/releases`) may be links,
+  and are followed as cauldron follows them. A piece of another
+  environment that the install cannot name (a hand-built `dev`, say) is
+  named, and does not stop it.
 
 ## [0.1.22] — 2026-12-01
 
@@ -3320,7 +3362,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.22...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.23...HEAD
+[0.1.23]: https://github.com/broomstick-ai/cauldron/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/broomstick-ai/cauldron/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/broomstick-ai/cauldron/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/broomstick-ai/cauldron/compare/v0.1.19...v0.1.20

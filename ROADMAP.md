@@ -105,6 +105,11 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   global with a per-cauldron override; the Cauldron tab shows the
   environment's soups read-only; and the daemon catches a slow interface up
   with only the rows it missed, so a burst no longer stalls it.
+- **0.1.23: the installer compares versions**: an install names itself a
+  fresh install, an upgrade, a reinstall or a downgrade, counting every
+  environment's binary and pins; a downgrade, or an installed build it
+  cannot name, is refused unless `--allow-downgrade` is given, and the dry
+  run gives the same answer.
 
 ## Next
 

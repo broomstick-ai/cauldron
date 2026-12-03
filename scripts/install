@@ -2,7 +2,19 @@
 # scripts/install — build cauldron (release) and install it for THE CURRENT USER.
 #
 #   scripts/install [--dry-run] [--env <name>] [--from <dir>] [--replace-running] [--owner-acts open|terminal]
-#   scripts/install --prebuilt <tarball-or-url> [--sha256 <sum>] [--dry-run] [--env <name>] [--replace-running] [--owner-acts open|terminal]
+#   scripts/install --prebuilt <tarball-or-url> [--sha256 <sum>] [--dry-run] [--env <name>] [--replace-running] [--allow-downgrade] [--owner-acts open|terminal]
+#
+# VERSIONS (--prebuilt): before anything is installed the installer reads
+# which release is installed (the cauldron at <root>/bin, looked up in the
+# release bundles kept under <root>/share/cauldron/releases) and compares it
+# with the bundle's own version, and says which this is: a fresh install, an
+# upgrade A -> B, the same version (a reinstall), or a DOWNGRADE B -> A. A
+# downgrade is REFUSED (rc 2, nothing installed) unless --allow-downgrade is
+# given, and so is an installed cauldron that is no release it can name
+# (hand-built, from source, changed, or another build under the bundle's own
+# version number), which may be newer: going back re-pins the services to the older build, and the refusal
+# says what that means for data the newer release wrote. A dry run gives
+# the same answer.
 #
 # --owner-acts open|terminal (for a headless install): step 5's `cauldron
 # install --owner-acts <value>` records the root's owner_acts choice after
@@ -48,7 +60,9 @@
 #      the marker, the upgrade of an mcp pin under --replace-running, and
 #      the closing lines are the same.
 # --dry-run verifies a local tarball the same way (in a temporary directory
-# outside HOME) and prints the plan; a URL is not downloaded by a dry run.
+# outside HOME) and prints the plan. A dry run of a URL downloads it too
+# (https only, the same checks), into that temporary directory, removed
+# when it ends, so that it gives the real run's answer and exit code.
 #
 # What it does, in order, and says as it goes:
 #   1. Refuses anything but macOS (launchd, codesign and ~/Library are the
@@ -268,12 +282,14 @@ REPLACE_RUNNING=0
 PREBUILT=""
 PB_SHA=""
 OWNER_ACTS=""
+ALLOW_DOWNGRADE=0
 
 usage() { sed -n '2,5p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY=1 ;;
         --replace-running) REPLACE_RUNNING=1 ;;
+        --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
         --env) [[ $# -ge 2 ]] || usage; ENV_NAME="$2"; shift ;;
         --env=*) ENV_NAME="${1#--env=}" ;;
         --from) [[ $# -ge 2 ]] || usage; FROM="$2"; shift ;;
@@ -296,6 +312,9 @@ if [[ -n "${OWNER_ACTS}" && "${OWNER_ACTS}" != open && "${OWNER_ACTS}" != termin
 fi
 if [[ -n "${PREBUILT}" && -n "${FROM}" ]]; then
     printf 'install: REFUSED: --prebuilt and --from are two different sources of binaries; give one.\n' >&2; exit 2
+fi
+if [[ ${ALLOW_DOWNGRADE} -eq 1 && -z "${PREBUILT}" ]]; then
+    printf 'install: REFUSED: --allow-downgrade lets a --prebuilt bundle go back to an older release than the one installed; there is no --prebuilt here (a build from source is compared by commit, step 2c).\n' >&2; exit 2
 fi
 if [[ -n "${PB_SHA}" && -z "${PREBUILT}" ]]; then
     printf 'install: REFUSED: --sha256 is the checksum of a --prebuilt tarball; there is no --prebuilt here.\n' >&2; exit 2
@@ -416,6 +435,67 @@ say "launchd    gui/${uid}, plist under ${HOME}/Library/LaunchAgents"
 step "2b. is a cauldron job for '${ENV_NAME}' already loaded?"
 if [[ "${ENV_NAME}" == prod ]]; then PNAME="cauldron"; else PNAME="cauldron-${ENV_NAME}"; fi
 MANIFEST="${ROOT}/data/${ENV_NAME}/env.toml"
+# THE LAYOUT'S OWN DIRECTORIES MAY BE LINKS, as cauldron itself follows
+# them: the root (~/.cauldron) and the directories in FOLLOWED (relative to
+# it), e.g. `data` linked to another volume, or `bin` or the kept releases
+# kept elsewhere. The files in them are still read only as regular files,
+# and bin/cauldron itself is never followed. cauldron resolves an
+# environment's data root canonically and requires it to be <canonical
+# data>/<name> (libs/env/src/alias.rs), so a link AT data/<env> is refused
+# there and here alike. Any other link between the root and a file, and a
+# link at the file itself, is never followed.
+FOLLOWED=" data bin share share/cauldron share/cauldron/releases "
+# inside_root <path>: true if every symbolic link between the root and
+# <path> is one of FOLLOWED and resolves to a directory, and <path> itself
+# is not a link (the root itself may be one).
+inside_root() {
+    local p="${1%/}" rel
+    [[ ! -L "${p}" ]] || return 1
+    p="${p%/*}"
+    while [[ "${p}" == "${ROOT%/}/"* ]]; do
+        if [[ -L "${p}" ]]; then
+            rel="${p#"${ROOT%/}/"}"
+            case "${FOLLOWED}" in *" ${rel} "*) ;; *) return 1 ;; esac
+            [[ -d "${p}" ]] || return 1
+        fi
+        p="${p%/*}"
+    done
+    [[ "${p}" == "${ROOT%/}" ]]
+}
+# layout_or_refuse: the root, and each directory in FOLLOWED, is a
+# directory, a link that resolves to one, or not there yet. A link to
+# nothing or to a file, or a plain file where the directory should be, is
+# a layout no install can work through: refused before anything is written.
+layout_or_refuse() {
+    local d rel what
+    for rel in "" ${FOLLOWED}; do
+        d="${ROOT%/}${rel:+/${rel}}"
+        [[ -e "${d}" || -L "${d}" ]] || continue
+        [[ -d "${d}" ]] && continue
+        if [[ -L "${d}" && ! -e "${d}" ]]; then what="a link to nothing (a dangling link)"
+        elif [[ -L "${d}" ]]; then what="a link to something that is not a directory"
+        else what="not a directory"; fi
+        die "${d} is ${what}. cauldron keeps its ${rel:-root} there, so no install can work through it; make it a directory (or a link to one) and run this again. Nothing was installed, written or loaded."
+    done
+}
+# safe_file <path> <max bytes>: a regular file inside the root (no link on
+# the way), of at most <max bytes>. Tested with stat; never opened.
+safe_file() {
+    local n
+    inside_root "$1" && [[ -f "$1" && ! -L "$1" ]] || return 1
+    n="$(stat -f %z "$1" 2>/dev/null)" || return 1
+    [[ "${n}" =~ ^[0-9]+$ && "${n}" -le "$2" ]]
+}
+# The prebuilt path reads env.toml (and every environment's, step 2c) only
+# as a regular file of at most 1 MiB reached through the layout's own
+# directories (FOLLOWED); anything else there (a link, a FIFO, a device, a
+# directory) is never opened.
+if [[ -n "${PREBUILT}" ]]; then
+    layout_or_refuse
+    if [[ -e "${MANIFEST}" || -L "${MANIFEST}" ]] && ! safe_file "${MANIFEST}" 1048576; then
+        die "${MANIFEST} is not a regular file of at most 1 MiB reached through ${ROOT} (it is a link, a FIFO, a device or a directory, or sits behind a link cauldron does not follow, such as one at data/${ENV_NAME}, or is larger): it is not opened. Nothing was installed, written or loaded."
+    fi
+fi
 command -v launchctl >/dev/null 2>&1 \
     || die "launchctl is not on PATH, so whether a cauldron job is already running cannot be checked."
 cfg_prefix=""
@@ -651,7 +731,7 @@ pin_state() {
 # an existing pin, and whether the step re-pins it (stdout of the caller is
 # the plan; the decision is returned as rc 0 = re-pin).
 plan_repin() {
-    local svc="$1" state="$2" pin="$3" head="$4" what="$5"
+    local svc="$1" state="$2" pin="$3" head="$4" what="$5" kind="${6:-}"
     if [[ "${state}" == current ]]; then
         say "${svc} is pinned at ${pin}, ${what}'s build (commit ${head}); it is left as it is"
         return 1
@@ -660,6 +740,11 @@ plan_repin() {
         say "${svc} is pinned at ${pin}, which is NOT ${what}'s build (commit ${head})"
     else
         say "${svc} is pinned at ${pin}, and whether that is ${what}'s build cannot be told yet"
+    fi
+    if [[ ${REPLACE_RUNNING} -eq 1 && -n "${kind}" ]]; then
+        # The prebuilt path has compared the versions (2c): it says which.
+        say "  --replace-running: ${svc} is installed from ${what} and re-pinned (${kind}); \`cauldron --env ${ENV_NAME} rollback ${svc}\` goes back to it"
+        return 0
     fi
     if [[ ${REPLACE_RUNNING} -eq 1 ]]; then
         # F5: "another build" is not always an older one (a newer pin, or a
@@ -802,8 +887,7 @@ pb_fetch_and_verify() {
             [[ -n "${PB_SHA}" ]] || pb_refuse "a --prebuilt URL needs --sha256 <sum>: the sha256 the release's SHA256SUMS gives for the tarball (a download is never trusted on its own)."
             command -v curl >/dev/null 2>&1 || pb_refuse "curl is not on PATH, so ${src} cannot be downloaded."
             if [[ ${DRY} -eq 1 ]]; then
-                say "would download ${src} (https only) and check its sha256 is ${PB_SHA}; a dry run downloads nothing"
-                return 1
+                say "a dry run downloads it too, into ${PB_STAGE} (outside HOME, removed when this run ends), to give the real run's answer"
             fi
             file="${PB_STAGE}/download.tar.gz"
             printf 'install: $ curl --proto =https --proto-redir =https --tlsv1.2 --max-filesize 268435456 -fsSL -o %q %q\n' "${file}" "${src}"
@@ -842,7 +926,7 @@ pb_fetch_and_verify() {
     listing="$(tar -tvzf "${file}" 2>/dev/null)" || pb_refuse "${file} is not a gzip-compressed tar archive."
     names="$(tar -tzf "${file}")"
     PB_TOP="$(sed -n '1{s|/.*$||;p;}' <<<"${names}")"
-    [[ "${PB_TOP}" =~ ^cauldron-[0-9]+\.[0-9]+\.[0-9]+-aarch64-apple-darwin$ ]] \
+    [[ "${PB_TOP}" =~ ^cauldron-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-aarch64-apple-darwin$ ]] \
         || pb_refuse "the tarball's top directory is '${PB_TOP}', not cauldron-<version>-aarch64-apple-darwin: it is not a cauldron release bundle."
     bad="$(awk -v top="${PB_TOP}" '{ n=$0; sub(/\/$/,"",n); if (n ~ /^\// || n ~ /(^|\/)\.\.(\/|$)/ || (n != top && index(n, top "/") != 1)) print }' <<<"${names}")"
     [[ -z "${bad}" ]] || pb_refuse "the tarball has entries outside ${PB_TOP}/ (an absolute path or a .. component), so it could write outside the directory it is unpacked into: $(tr '\n' ' ' <<<"${bad}")"
@@ -898,6 +982,438 @@ pb_fetch_and_verify() {
     say "signatures libexec/cauldron-inference, libexec/cauldron-ripples: arm64, ad-hoc signed, verified (local inference: laid down, not pinned, not started)"
     return 0
 }
+# ── 2c (prebuilt). which cauldron is installed, and which this bundle is ──
+# THE INSTALLED VERSION is read off the binary a run of `cauldron install`
+# placed at <root>/bin/<process name>: its sha256 is looked up as the
+# `bin/cauldron` of each release bundle an earlier prebuilt install kept under
+# <root>/share/cauldron/releases/<version>-<commit>/ (its SHA256SUMS), and
+# that bundle's BUNDLE names the version and commit. Nothing is run and
+# nothing is written. INST_STATE: `none` (no binary there), `release` (a
+# release bundle's binary) or `unknown` (a binary that is no kept bundle's:
+# hand-built, from source, or changed since).
+# NOTHING IN THE ROOT THAT IS NOT A REGULAR FILE IS OPENED: a symbolic link
+# (anywhere between the root and the file), a FIFO, a device or a directory
+# is UNKNOWN and is neither followed nor read. Every read is bounded in size
+# and time: a binary over BIN_MAX bytes is not read, a hash that takes over
+# READ_SECS seconds is stopped, and a BUNDLE or SHA256SUMS over SMALL_MAX
+# bytes is skipped. INST_WHY says, for an UNKNOWN binary, why.
+# A KEPT BUNDLE IS TRUSTED ONLY AS IT WAS SHIPPED: its directory name must be
+# <version>-<commit, 12> of its own BUNDLE, and BUNDLE's sha256 must be the
+# one its SHA256SUMS lists; one that fails either is skipped. And THE BINARY
+# HAS THE LAST WORD: a regular, executable installed cauldron is asked
+# `--version` (stdin closed, at most VERSION_SECS seconds and 4096 bytes of
+# output); if it names a version or commit (`cauldron X.Y.Z (<commit12>)`, or
+# `cauldron <commit>` before 0.1.18) other than the kept bundle's, the build
+# is UNKNOWN. A binary that answers in neither form leaves the kept bundle's
+# word standing.
+# VERSION_KIND, once the bundle is verified: `fresh`, `upgrade`, `reinstall`,
+# `downgrade` or `unknown`; REPIN_WORD is what the re-pin lines call it.
+INSTALLED_BIN="${ROOT}/bin/${PNAME}"
+INST_STATE=none
+INST_VERSION=""
+INST_COMMIT=""
+INST_SHA=""
+INST_WHY=""
+BIN_MAX=536870912
+SMALL_MAX=1048576
+READ_SECS=30
+VERSION_SECS=10
+# bounded <seconds> <max bytes> <out file> <command…>: runs the command with
+# stdin from /dev/null, stdout to <out file> and stderr discarded, and stops
+# it (TERM, then KILL) once it has run <seconds> or written more than <max
+# bytes>. rc: the command's own, or 124 when it was stopped.
+bounded() {
+    local secs="$1" max="$2" out="$3" pid n ticks=0 rc=0
+    shift 3
+    "$@" </dev/null >"${out}" 2>/dev/null &
+    pid=$!
+    while kill -0 "${pid}" 2>/dev/null; do
+        n="$(stat -f %z "${out}" 2>/dev/null || echo 0)"
+        if [[ ${ticks} -ge $((secs * 5)) || "${n}" -gt "${max}" ]]; then
+            kill -TERM "${pid}" 2>/dev/null || :
+            sleep 0.2
+            kill -KILL "${pid}" 2>/dev/null || :
+            wait "${pid}" 2>/dev/null || :
+            return 124
+        fi
+        sleep 0.2
+        ticks=$((ticks + 1))
+    done
+    wait "${pid}" || rc=$?
+    return "${rc}"
+}
+# file_sha <path>: the sha256 of a file safe_file has passed, read within
+# READ_SECS seconds; nothing and rc 1 otherwise.
+file_sha() {
+    local out="${PB_STAGE}/bounded.${RANDOM}${RANDOM}" h=""
+    { bounded "${READ_SECS}" 512 "${out}" shasum -a 256 "$1"; } 2>/dev/null || return 1
+    read -r h _ <"${out}" || :
+    [[ "${h}" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "${h}"
+}
+# bin_says <path>: SAYS_VERSION and SAYS_COMMIT from `<path> --version`, run
+# within the bounds above; both empty if it answers in neither known form.
+SAYS_VERSION=""
+SAYS_COMMIT=""
+bin_says() {
+    local out="${PB_STAGE}/bounded.${RANDOM}${RANDOM}" line=""
+    SAYS_VERSION=""; SAYS_COMMIT=""
+    [[ -x "$1" ]] || return 0
+    { bounded "${VERSION_SECS}" 4096 "${out}" "$1" --version; } 2>/dev/null || return 0
+    IFS= read -r -n 200 line <"${out}" || :
+    if [[ "${line}" =~ ^cauldron\ ([0-9]+\.[0-9]+\.[0-9]+)\ \(([0-9a-f]{12})\)$ ]]; then
+        SAYS_VERSION="${BASH_REMATCH[1]}"; SAYS_COMMIT="${BASH_REMATCH[2]}"
+    elif [[ "${line}" =~ ^cauldron\ ([0-9a-f]{40})$ ]]; then
+        SAYS_COMMIT="${BASH_REMATCH[1]:0:12}"
+    fi
+}
+# says_words: what the binary said, for a message.
+says_words() {
+    if [[ -n "${SAYS_VERSION}" ]]; then printf 'cauldron %s (commit %s)' "${SAYS_VERSION}" "${SAYS_COMMIT}"; else printf 'commit %s' "${SAYS_COMMIT}"; fi
+}
+VERSION_KIND=""
+VERSION_LINE=""
+VERSION_NOTE=""
+REPIN_WORD="upgrade"
+# indices <n>: 0 1 … n-1 (a loop over them may `continue`).
+indices() {
+    local k=0
+    while [[ ${k} -lt "$1" ]]; do printf '%s ' "${k}"; k=$((k + 1)); done
+}
+# KEPT BUNDLES, trusted as shipped (scan_kept): K_VERSION, K_COMMIT, K_DIR
+# and K_BINSHA (its SHA256SUMS line for bin/cauldron), one entry each.
+K_VERSION=()
+K_COMMIT=()
+K_DIR=()
+K_BINSHA=()
+scan_kept() {
+    local d v c want got n=0
+    for d in "${ROOT}/share/cauldron/releases/"*/; do
+        n=$((n + 1)); [[ ${n} -le 256 ]] || break
+        safe_file "${d}SHA256SUMS" "${SMALL_MAX}" && safe_file "${d}BUNDLE" "${SMALL_MAX}" || continue
+        v="$(sed -n 's/^version=//p' "${d}BUNDLE")"
+        c="$(sed -n 's/^commit=//p' "${d}BUNDLE")"
+        [[ "${v}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "${c}" =~ ^[0-9a-f]{40}$ ]] || continue
+        # As shipped: the directory is named for it, and BUNDLE is the file its SHA256SUMS lists.
+        [[ "$(basename "${d}")" == "${v}-${c:0:12}" ]] || continue
+        want="$(awk '$2 == "BUNDLE" || $2 == "*BUNDLE" { print $1; exit }' "${d}SHA256SUMS")"
+        got="$(file_sha "${d}BUNDLE")" || continue
+        [[ -n "${want}" && "${got}" == "${want}" ]] || continue
+        K_VERSION+=("${v}"); K_COMMIT+=("${c}"); K_DIR+=("${d%/}")
+        K_BINSHA+=("$(awk '$2 == "bin/cauldron" || $2 == "*bin/cauldron" { print $1; exit }' "${d}SHA256SUMS")")
+    done
+}
+# identify_bin <path>: ID_STATE (`release` or `unknown`), ID_VERSION,
+# ID_COMMIT, and for an unknown one ID_WHY (words that follow its path).
+identify_bin() {
+    local p="$1" sha i
+    ID_STATE=unknown; ID_VERSION=""; ID_COMMIT=""; ID_WHY=""
+    if ! inside_root "${p}"; then
+        ID_WHY="is a symbolic link, or sits behind one cauldron does not follow: it is not followed"; return 0
+    elif [[ ! -f "${p}" ]]; then
+        ID_WHY="is not a regular file (a FIFO, a device or a directory): it is not opened"; return 0
+    elif ! safe_file "${p}" "${BIN_MAX}"; then
+        ID_WHY="is larger than ${BIN_MAX} bytes: it is not read"; return 0
+    elif ! sha="$(file_sha "${p}")"; then
+        ID_WHY="could not be read (no permission, or not within ${READ_SECS} seconds)"; return 0
+    fi
+    bin_says "${p}"
+    for i in $(indices "${#K_DIR[@]}"); do
+        [[ "${K_BINSHA[${i}]}" == "${sha}" ]] || continue
+        if [[ -n "${SAYS_COMMIT}" ]] && { [[ "${SAYS_COMMIT}" != "${K_COMMIT[${i}]:0:12}" ]] || [[ -n "${SAYS_VERSION}" && "${SAYS_VERSION}" != "${K_VERSION[${i}]}" ]]; }; then
+            ID_WHY="reports itself as $(says_words), but the kept bundle its bytes match (${K_DIR[${i}]}) says ${K_VERSION[${i}]} (commit ${K_COMMIT[${i}]:0:12}): the two disagree"
+            return 0
+        fi
+        ID_STATE=release; ID_VERSION="${K_VERSION[${i}]}"; ID_COMMIT="${K_COMMIT[${i}]}"
+        return 0
+    done
+    if [[ -n "${SAYS_COMMIT}" ]]; then
+        ID_WHY="(sha256 ${sha:0:12}) reports itself as $(says_words), but it is the bin/cauldron of no release bundle kept under ${ROOT}/share/cauldron/releases as shipped (hand-built, from source, or changed since it was installed)"
+    else
+        ID_WHY="(sha256 ${sha:0:12}) is not the cauldron of any release bundle kept under ${ROOT}/share/cauldron/releases: a hand-built or from-source cauldron, or one changed since it was installed"
+    fi
+}
+# identify_pin <label>: the same, for a service pinned at <label>. A
+# prebuilt install pins `<commit, 12>-release+<env>[.N]`, the commit of the
+# bundle it came from; any other label is UNKNOWN.
+identify_pin() {
+    local base="${1%%+*}" i
+    ID_STATE=unknown; ID_VERSION=""; ID_COMMIT=""
+    ID_WHY="is pinned at $1, a build of no release bundle kept under ${ROOT}/share/cauldron/releases"
+    [[ "${base}" =~ ^([0-9a-f]{12})-release$ ]] || return 0
+    for i in $(indices "${#K_DIR[@]}"); do
+        [[ "${K_COMMIT[${i}]:0:12}" == "${BASH_REMATCH[1]}" ]] || continue
+        ID_STATE=release; ID_VERSION="${K_VERSION[${i}]}"; ID_COMMIT="${K_COMMIT[${i}]}"
+        return 0
+    done
+}
+# pin_in <env.toml> <service>: the pinned version there, or nothing.
+pin_in() {
+    awk -v want="[services.$2]" '
+        /^[[:space:]]*\[/ { sec=$0; gsub(/[[:space:]]/,"",sec); next }
+        sec==want && /^[[:space:]]*version[[:space:]]*=/ {
+            s=$0; sub(/^[^=]*=[[:space:]]*"/,"",s); sub(/".*$/,"",s); print s; exit }' "$1"
+}
+# THE COMPONENTS that are installed (collect_installed): C_DESC (how a
+# message names it), C_STATE, C_VERSION, C_COMMIT, C_WHY, C_ENV and C_BIN
+# (1 for a cauldron binary): this environment's cauldron at
+# <root>/bin/<process name> and the threads and mcp pins in its env.toml, and
+# the same for EVERY OTHER ENVIRONMENT in the root. An install for any one
+# environment replaces files they all read (the declarations under
+# <root>/share/cauldron/{services,mcp} and the account helpers under
+# <root>/share/cauldron/scripts/threads), so an older bundle installed for a
+# new environment beside a newer one is a downgrade of those shared files.
+# An install that stopped part-way (the services pinned in 4b/4c, the binary
+# not yet placed in step 5) leaves them at different releases; every one
+# counts, and the newest decides.
+C_DESC=()
+C_STATE=()
+C_VERSION=()
+C_COMMIT=()
+C_WHY=()
+C_ENV=()
+C_BIN=()
+add_component() {  # <env> <desc> <is bin>
+    C_ENV+=("$1"); C_DESC+=("$2"); C_BIN+=("$3")
+    C_STATE+=("${ID_STATE}"); C_VERSION+=("${ID_VERSION}"); C_COMMIT+=("${ID_COMMIT}"); C_WHY+=("${ID_WHY:-}")
+}
+collect_env() {  # <env> <its binary> <its env.toml>
+    local e="$1" b="$2" m="$3" svc label
+    if [[ -e "${b}" || -L "${b}" ]]; then
+        identify_bin "${b}"
+        if [[ "${ID_STATE}" == release ]]; then add_component "${e}" "the cauldron of environment '${e}' (${b})" 1
+        else add_component "${e}" "${b}" 1; fi
+    fi
+    [[ -e "${m}" || -L "${m}" ]] || return 0
+    if ! safe_file "${m}" "${SMALL_MAX}"; then
+        ID_STATE=unknown; ID_VERSION=""; ID_COMMIT=""
+        ID_WHY="is not a regular file of at most ${SMALL_MAX} bytes inside the root (a link, a FIFO, a device or a directory, or larger): it is not opened, so its pins cannot be read"
+        add_component "${e}" "the env.toml of environment '${e}' (${m})" 0
+        return 0
+    fi
+    for svc in threads mcp; do
+        label="$(pin_in "${m}" "${svc}")"
+        [[ -n "${label}" ]] || continue
+        identify_pin "${label}"
+        if [[ "${ID_STATE}" == release ]]; then add_component "${e}" "${svc} of environment '${e}' (pinned at ${label})" 0
+        else add_component "${e}" "${svc} of environment '${e}'" 0; fi
+    done
+}
+collect_installed() {
+    local f e m n=0 seen=" ${ENV_NAME} shared "
+    scan_kept
+    collect_env "${ENV_NAME}" "${INSTALLED_BIN}" "${MANIFEST}"
+    # Every other environment's binary (<root>/bin/cauldron is prod's,
+    # cauldron-<env> another's), with its env.toml...
+    for f in "${ROOT}/bin/cauldron" "${ROOT}/bin/cauldron-"*; do
+        n=$((n + 1)); [[ ${n} -le 64 ]] || break
+        [[ -e "${f}" || -L "${f}" ]] || continue
+        e="${f##*/}"
+        if [[ "${e}" == cauldron ]]; then e=prod; else e="${e#cauldron-}"; fi
+        [[ "${e}" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        case "${seen}" in *" ${e} "*) continue ;; esac
+        seen="${seen}${e} "
+        collect_env "${e}" "${f}" "${ROOT}/data/${e}/env.toml"
+    done
+    # ...and every environment with an env.toml but no binary.
+    for m in "${ROOT}/data/"*/env.toml; do
+        n=$((n + 1)); [[ ${n} -le 192 ]] || break
+        [[ -e "${m}" || -L "${m}" ]] || continue
+        e="${m%/env.toml}"; e="${e##*/}"
+        [[ "${e}" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        case "${seen}" in *" ${e} "*) continue ;; esac
+        seen="${seen}${e} "
+        collect_env "${e}" "${ROOT}/bin/.no-binary-for-${e}" "${m}"
+    done
+}
+# read_installed: INST_* for this environment's binary alone (the dry run of
+# a URL names it).
+read_installed() {
+    [[ -e "${INSTALLED_BIN}" || -L "${INSTALLED_BIN}" ]] || return 0
+    identify_bin "${INSTALLED_BIN}"
+    INST_STATE="${ID_STATE}"; INST_VERSION="${ID_VERSION}"; INST_COMMIT="${ID_COMMIT}"; INST_WHY="${ID_WHY}"
+}
+# version_cmp <a> <b>: -1, 0 or 1, comparing X.Y.Z part by part as whole
+# numbers of any size (0.1.100 > 0.1.99): the versions compared have no
+# leading zeros, so a longer part is larger, and parts of one length
+# compare as text. No floating point, so nothing past 2^53 reads as equal.
+version_cmp() {
+    local a b k x y
+    IFS=. read -r -a a <<<"$1"
+    IFS=. read -r -a b <<<"$2"
+    for k in 0 1 2; do
+        x="${a[${k}]:-0}"; y="${b[${k}]:-0}"
+        if [[ ${#x} -ne ${#y} ]]; then
+            if [[ ${#x} -gt ${#y} ]]; then echo 1; else echo -1; fi
+            return 0
+        fi
+        if [[ "${x}" != "${y}" ]]; then
+            if [[ "${x}" > "${y}" ]]; then echo 1; else echo -1; fi
+            return 0
+        fi
+    done
+    echo 0
+}
+# describe_installed: the installed cauldron, in words (INST_*).
+describe_installed() {
+    case "${INST_STATE}" in
+        none) printf 'no cauldron is installed at %s' "${INSTALLED_BIN}" ;;
+        release) printf '%s is %s (commit %s)' "${INSTALLED_BIN}" "${INST_VERSION}" "${INST_COMMIT:0:12}" ;;
+        *) printf '%s %s' "${INSTALLED_BIN}" "${INST_WHY}" ;;
+    esac
+}
+# compare_versions: VERSION_KIND, VERSION_LINE and REPIN_WORD, from
+# INST_* and the verified bundle's PB_VERSION / PB_COMMIT.
+compare_versions() {
+    local own="${PB_VERSION} (commit ${PB_COMMIT:0:12})" n="${#C_DESC[@]}" i j unk="" listing="" nv="" nc="" uniform=1 older=0 cmp mine=0 newest_mine=0 other="" skip=" " keep="" first=""
+    DOWNGRADE_SHARED=0
+    VERSION_NOTE=""
+    if [[ ${n} -eq 0 ]]; then
+        VERSION_KIND=fresh; REPIN_WORD="re-pin"
+        VERSION_LINE="fresh install: no cauldron is installed at ${INSTALLED_BIN}; this bundle is ${own}"
+        return 0
+    fi
+    # Unknown pieces, and two builds under one version number (among the
+    # pieces, or a piece and this bundle): which is older cannot be told.
+    for i in $(indices "${n}"); do
+        if [[ "${C_STATE[${i}]}" != release && "${C_ENV[${i}]}" != "${ENV_NAME}" ]]; then
+            # ANOTHER environment's piece this install cannot name (a
+            # hand-built or from-source binary, a pin at a build no kept
+            # bundle names, an env.toml that is not opened). This install
+            # leaves it as it is; it replaces only the shared files, whose
+            # previous copies it keeps as .prev. Named, not refused.
+            other="${other}; ${C_DESC[${i}]} ${C_WHY[${i}]}"; skip="${skip}${i} "; continue
+        fi
+        if [[ "${C_STATE[${i}]}" != release ]]; then
+            unk="${unk}; ${C_DESC[${i}]} ${C_WHY[${i}]}"; continue
+        fi
+        if [[ "${C_VERSION[${i}]}" == "${PB_VERSION}" && "${C_COMMIT[${i}]}" != "${PB_COMMIT}" ]]; then
+            unk="${unk}; ${C_DESC[${i}]} is ${C_VERSION[${i}]} (commit ${C_COMMIT[${i}]:0:12}), and this bundle is ${own}: two builds carry the one version number ${PB_VERSION}, so at most one of them is the published ${PB_VERSION}, and which is older cannot be told"
+            continue
+        fi
+        for j in $(indices "${i}"); do
+            if [[ "${C_STATE[${j}]}" == release && "${C_VERSION[${j}]}" == "${C_VERSION[${i}]}" && "${C_COMMIT[${j}]}" != "${C_COMMIT[${i}]}" ]]; then
+                unk="${unk}; ${C_DESC[${i}]} is ${C_VERSION[${i}]} (commit ${C_COMMIT[${i}]:0:12}), and ${C_DESC[${j}]} is ${C_VERSION[${j}]} (commit ${C_COMMIT[${j}]:0:12}): two builds carry the one version number ${C_VERSION[${i}]}"
+                break
+            fi
+        done
+    done
+    if [[ -n "${other}" ]]; then
+        VERSION_NOTE="not compared: ${other#; }. These are other environments' pieces that this install cannot name; it leaves them as they are, but it replaces the shared files they read (the declarations and account helpers under ${ROOT}/share/cauldron), keeping the previous copies as .prev"
+    fi
+    if [[ -n "${unk}" ]]; then
+        VERSION_KIND=unknown; REPIN_WORD="replacing an unknown build"
+        VERSION_LINE="UNKNOWN installed build: ${unk#; }. Whether this bundle, ${own}, is older or newer than what is installed cannot be told"
+        return 0
+    fi
+    for i in $(indices "${n}"); do
+        case "${skip}" in *" ${i} "*) ;; *) keep="${keep} ${i}"; [[ -n "${first}" ]] || first="${i}" ;; esac
+    done
+    if [[ -z "${keep}" ]]; then
+        VERSION_KIND=fresh; REPIN_WORD="re-pin"
+        VERSION_LINE="fresh install: no cauldron this install can name is installed in ${ROOT}; this bundle is ${own}"
+        return 0
+    fi
+    for i in ${keep}; do
+        if [[ -z "${nv}" ]] || [[ "$(version_cmp "${C_VERSION[${i}]}" "${nv}")" == 1 ]]; then nv="${C_VERSION[${i}]}"; nc="${C_COMMIT[${i}]}"; fi
+        listing="${listing}; ${C_DESC[${i}]}: ${C_VERSION[${i}]} (commit ${C_COMMIT[${i}]:0:12})"
+    done
+    listing="${listing#; }"
+    for i in ${keep}; do
+        [[ "${C_VERSION[${i}]}" == "${nv}" ]] || { uniform=0; older=1; }
+        if [[ "${C_ENV[${i}]}" == "${ENV_NAME}" ]]; then
+            mine=1
+            [[ "${C_VERSION[${i}]}" != "${nv}" ]] || newest_mine=1
+        fi
+    done
+    # Uniform, with this environment's binary among them: the short words.
+    local at=""
+    if [[ ${uniform} -eq 1 && "${C_BIN[${first}]}" == 1 && "${C_ENV[${first}]}" == "${ENV_NAME}" ]]; then at="${INSTALLED_BIN}"; fi
+    INST_VERSION="${nv}"; INST_COMMIT="${nc}"
+    cmp="$(version_cmp "${PB_VERSION}" "${nv}")"
+    case "${cmp}" in
+        1)  VERSION_KIND=upgrade; REPIN_WORD="upgrade"
+            if [[ -n "${at}" ]]; then
+                VERSION_LINE="upgrade ${nv} -> ${PB_VERSION}: ${nv} (commit ${nc:0:12}) is installed at ${at}, and this bundle is the newer ${own}"
+            else
+                VERSION_LINE="upgrade ${nv} -> ${PB_VERSION}: installed: ${listing}; this bundle is the newer ${own}"
+            fi ;;
+        -1) VERSION_KIND=downgrade; REPIN_WORD="DOWNGRADE"
+            if [[ ${newest_mine} -eq 0 ]]; then
+                # The newest piece is another environment's: this install
+                # would replace the files it reads with older ones.
+                DOWNGRADE_SHARED=1
+                VERSION_LINE="DOWNGRADE ${nv} -> ${PB_VERSION}, of the files every environment shares: installed: ${listing}; this bundle is the OLDER ${own}. This install is for environment '${ENV_NAME}', but it replaces the declarations and account helpers under ${ROOT}/share/cauldron that every environment above reads"
+            elif [[ -n "${at}" ]]; then
+                VERSION_LINE="DOWNGRADE ${nv} -> ${PB_VERSION}: ${nv} (commit ${nc:0:12}) is installed at ${at}, and this bundle is the OLDER ${own}"
+            elif [[ ${uniform} -eq 1 ]]; then
+                VERSION_LINE="DOWNGRADE ${nv} -> ${PB_VERSION}: installed: ${listing}; this bundle is the OLDER ${own}"
+            else
+                VERSION_LINE="DOWNGRADE ${nv} -> ${PB_VERSION} (a mixed install, the newest piece decides): installed: ${listing}; this bundle is the OLDER ${own}"
+            fi ;;
+        *)  if [[ ${older} -eq 1 ]]; then
+                VERSION_KIND=upgrade; REPIN_WORD="upgrade"
+                VERSION_LINE="completes a half-finished upgrade to ${PB_VERSION}: installed: ${listing}; this bundle is ${own}"
+            elif [[ ${mine} -eq 0 ]]; then
+                VERSION_KIND=reinstall; REPIN_WORD="reinstall"
+                VERSION_LINE="new environment '${ENV_NAME}' beside the same release: installed: ${listing}; this bundle is that same release, so the files every environment shares stay as they are"
+            else
+                VERSION_KIND=reinstall; REPIN_WORD="reinstall"
+                if [[ -n "${at}" ]]; then
+                    VERSION_LINE="same version (reinstall): ${own} is installed at ${at}, and this bundle is that same release"
+                else
+                    VERSION_LINE="same version (reinstall): installed: ${listing}; this bundle is that same release"
+                fi
+            fi ;;
+    esac
+}
+# going_back_or_refuse: a DOWNGRADE goes ahead only with --allow-downgrade.
+# Without it: REFUSED (rc 2) before anything is installed, saying what going
+# back means for what the newer release wrote, and the exact command that
+# goes back anyway. The same in a dry run.
+going_back_or_refuse() {
+    local first="$1" what="${2:-downgrade}" proceed x
+    local args=()
+    if [[ ${ALLOW_DOWNGRADE} -eq 1 ]]; then
+        if [[ "${what}" == unknown ]]; then
+            say "  --allow-downgrade: going ahead. What is installed is replaced with ${PB_VERSION}'s build, which may be"
+            say "  older than it; see the CHANGELOG for what each release changed"
+        else
+            say "  --allow-downgrade: going ahead. The services are re-pinned to ${PB_VERSION}'s build; see the CHANGELOG"
+            say "  for what each later release changed, and what an older build does with what it wrote"
+        fi
+        return 0
+    fi
+    # The command that goes ahead: this run's own arguments with
+    # --allow-downgrade, and without --dry-run (a dry run's refusal names
+    # the command that installs).
+    for x in "${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}"; do [[ "${x}" == --dry-run ]] || args+=("${x}"); done
+    proceed="$(printf '%q' "${SELF}"; printf ' %q' --allow-downgrade "${args[@]+"${args[@]}"}")"
+    {
+        printf 'install: REFUSED: %s\n' "${first}"
+        if [[ "${what}" == unknown ]]; then
+            printf 'install: Going ahead replaces it with the build of %s, and re-pins the threads and mcp\n' "${PB_VERSION}"
+            printf 'install: services to that build, which may be OLDER than what is installed. If it is, this install\n'
+            printf 'install: deletes nothing the newer build wrote, but %s may not read all of it, and a store the\n' "${PB_VERSION}"
+            printf 'install: newer build created or changed may be one it cannot write. What each release changed is\n'
+            printf 'install: in the CHANGELOG:\n'
+        else
+            printf 'install: Going back re-pins the threads and mcp services (and the cauldron binary) to the older\n'
+            printf 'install: build. This install deletes nothing the newer release wrote, but the older build may not\n'
+            printf 'install: read all of it, and a store the newer release created or changed may be one the older\n'
+            printf 'install: build cannot write. What each release changed, and what an older one does with it, is in\n'
+            printf 'install: the CHANGELOG, under every version after %s:\n' "${PB_VERSION}"
+        fi
+        printf 'install:   https://github.com/broomstick-ai/cauldron/blob/main/CHANGELOG.md\n'
+        printf 'install: Read it before going ahead. Nothing was installed, written or loaded.\n'
+        if [[ "${what}" == unknown ]]; then printf 'install: To go ahead anyway, run exactly:\n'; else printf 'install: To go back anyway, run exactly:\n'; fi
+        printf 'install:   %s\n' "${proceed}"
+        if [[ ${DRY} -eq 1 ]]; then
+            printf 'install: (This was a dry run: that command installs. Add --dry-run to it to see its plan first.)\n'
+        fi
+    } >&2
+    exit 2
+}
 if [[ -n "${PREBUILT}" ]]; then
     step "2c. the prebuilt bundle: checksum, entries, contents, signatures (no build, no cargo, no git)"
     command -v codesign >/dev/null 2>&1 || die "codesign is not on PATH (it ships with macOS, at /usr/bin/codesign), so the bundle's signatures cannot be verified."
@@ -908,6 +1424,26 @@ if [[ -n "${PREBUILT}" ]]; then
         mkdir "${PB_STAGE}"
     fi
     pb_fetch_and_verify || :
+    collect_installed
+    read_installed
+    if [[ -n "${PB_VERSION}" ]]; then
+        compare_versions
+        say "version    ${VERSION_LINE}"
+        if [[ -n "${VERSION_NOTE}" ]]; then say "note       ${VERSION_NOTE}"; fi
+        if [[ "${VERSION_KIND}" == downgrade && ${DOWNGRADE_SHARED} -eq 1 ]]; then
+            going_back_or_refuse "this is a DOWNGRADE of the files every environment in ${ROOT} shares: ${INST_VERSION} is installed there (the line above), and this bundle, for environment '${ENV_NAME}', is the older ${PB_VERSION}."
+        elif [[ "${VERSION_KIND}" == downgrade ]]; then
+            going_back_or_refuse "this is a DOWNGRADE, from ${INST_VERSION} (installed) back to the older ${PB_VERSION} (this bundle)."
+        elif [[ "${VERSION_KIND}" == unknown ]]; then
+            # A hand-built or unknown installed cauldron may be NEWER than
+            # this bundle: treated as a downgrade, with the same flag.
+            going_back_or_refuse "the installed cauldron is not a release this install can name (the line above), so whether ${PB_VERSION} goes back from it cannot be told, and it is treated as a DOWNGRADE." unknown
+        fi
+    else
+        # Every path through 2c verifies the bundle or refuses; a run with no
+        # version here is a bug, and goes no further.
+        die "the bundle's version could not be read, so it cannot be compared with what is installed. Nothing was installed, written or loaded."
+    fi
     if [[ -n "${MCP_PIN}" ]]; then
         if [[ -n "${PB_COMMIT}" ]]; then
             MCP_HEAD="${PB_COMMIT:0:12}"
@@ -925,7 +1461,7 @@ if [[ -n "${PREBUILT}" ]]; then
                     say "mcp is pinned at ${MCP_PIN}, and whether that is this bundle's build cannot be told before it is downloaded"
                 fi
                 if [[ ${REPLACE_RUNNING} -eq 1 ]]; then
-                    say "  --replace-running: step 4c installs mcp from this bundle and re-pins it (upgrade)"
+                    say "  --replace-running: step 4c installs mcp from this bundle and re-pins it (${REPIN_WORD})"
                     NEED_MCP=1
                     MCP_REPIN=1
                 else
@@ -940,7 +1476,7 @@ if [[ -n "${PREBUILT}" ]]; then
         else
             THREADS_STATE=unknown
         fi
-        if plan_repin threads "${THREADS_STATE}" "${THREADS_PIN}" "${THREADS_HEAD:-?}" "this bundle"; then
+        if plan_repin threads "${THREADS_STATE}" "${THREADS_PIN}" "${THREADS_HEAD:-?}" "this bundle" "${VERSION_KIND:+${REPIN_WORD}}"; then
             THREADS_REPIN=1
         fi
     fi
@@ -1140,7 +1676,7 @@ else
         # holder moves the running daemon to the new build, and step 5
         # restarts the holder; the script stops and kills nothing itself.
         say "threads is pinned in ${MANIFEST} at ${THREADS_PIN}, not this install's build: re-pinning it"
-        say "  (upgrade, --replace-running). Its address and every other pin and setting in env.toml are"
+        say "  (${REPIN_WORD}, --replace-running). Its address and every other pin and setting in env.toml are"
         say "  left exactly as they are"
     fi
     if [[ -z "${PREBUILT}" ]]; then
@@ -1291,7 +1827,7 @@ else
         # re-pins it at a quiet moment, and step 5 restarts the holder).
         # The script stops and kills nothing itself.
         MCP_ADDED=1
-        say "mcp is pinned in ${MANIFEST} at ${MCP_PIN}, not this checkout's build: re-pinning it (upgrade,"
+        say "mcp is pinned in ${MANIFEST} at ${MCP_PIN}, not this checkout's build: re-pinning it (${REPIN_WORD},"
         say "  --replace-running). \`cauldron pin\` writes the new pin, and the supervisor moves the running"
         say "  mcp service to it; every other pin and setting in env.toml is left exactly as it is"
     elif [[ ${CREATED_ENV} -eq 0 && ${RESUME_THREADS} -eq 0 ]]; then
@@ -1456,6 +1992,7 @@ if [[ ${DRY} -eq 1 ]]; then
     old_mcp_note
     local_inference_note
     bridge_note
+    if [[ -n "${VERSION_LINE}" ]]; then say ""; say "version:  ${VERSION_LINE}"; fi
     say "DRY RUN complete: nothing was built, written or loaded."
     FINISHED=1
     exit 0
@@ -1465,6 +2002,7 @@ step "done"
 say "installed cauldron for $(id -un): ${ROOT}/bin/$( [[ "${ENV_NAME}" == prod ]] && echo cauldron || echo "cauldron-${ENV_NAME}" )"
 INSTALLED_BIN="${ROOT}/bin/$( [[ "${ENV_NAME}" == prod ]] && echo cauldron || echo "cauldron-${ENV_NAME}" )"
 say "status:   ${INSTALLED_BIN} --env ${ENV_NAME} status"
+if [[ -n "${VERSION_LINE}" ]]; then say "version:  ${VERSION_LINE}"; fi
 if [[ -n "${THREADS_PINNED}" && ${THREADS_REPIN} -eq 1 ]]; then
     say "services: threads re-pinned at ${THREADS_PINNED} (it was ${THREADS_PIN}); the supervisor restarts the daemon on that build, at the same address."
     say "            to go back: ${INSTALLED_BIN} --env ${ENV_NAME} rollback threads"

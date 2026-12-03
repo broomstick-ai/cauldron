@@ -241,7 +241,7 @@ real_of() { local d; for d in /usr/bin /bin /usr/sbin /sbin; do if [[ -x "${d}/$
 # Logging shims for the plain utilities. Mutating ones refuse (98) any
 # absolute path argument outside ${T} (cp: its destination only, since it may
 # read a source elsewhere).
-for c in dirname basename sed uname sw_vers id stat awk grep wc tr cat mkdir cp mv rm chmod bash shasum tar od cmp ls; do
+for c in dirname basename sed uname sw_vers id stat awk grep wc tr cat mkdir cp mv rm chmod bash shasum tar od cmp ls sleep; do
     r="$(real_of "${c}")"
     cat >"${SEAL}/${c}" <<SHIM
 #!/bin/bash
@@ -1302,6 +1302,9 @@ mkdir -p "${T}/pb"
 cat >"${T}/pb/cauldron.head" <<STUBPB
 #!/bin/bash
 # FAKEMACHO:arm64
+# --version answers as the real one does (make_bundle fills in its version
+# and commit), and is not a logged call.
+[[ "\$*" == --version ]] && { printf 'cauldron %s (%s)\n' "@@VERSION@@" "@@COMMIT12@@"; exit 0; }
 case "\$*" in
     *" build threads --json --env-copy --artifact "*|*" build mcp --json --env-copy --artifact "*)
         printf '%s\n' "\$*" >>"\${CLOG:?}"
@@ -1316,6 +1319,11 @@ case "\$*" in
         printf 'name = "%s"\n' "\${svc}" >"\${b}/\${l}/declaration.toml"
         printf '[\n  {\n    "service": "%s",\n    "label": "%s",\n    "bin": "%s"\n  }\n]\n' "\${svc}" "\${l}" "\${bin}"
         exit 0 ;;
+    "--env "*" install"|"--env "*" install --replace-running"|"--env "*" install --owner-acts "*|"--env "*" install --replace-running --owner-acts "*)
+        # As the real \`cauldron install\` (place_image): a byte copy of THIS
+        # binary at <root>/bin/<process name>, by a dot-file and a rename.
+        root="\${HOME}/.cauldron"; e="\$2"; [[ "\${e}" == prod ]] && n=cauldron || n="cauldron-\${e}"
+        /bin/mkdir -p "\${root}/bin" && /bin/cp "\$0" "\${root}/bin/.\${n}.installing" && /bin/mv -f "\${root}/bin/.\${n}.installing" "\${root}/bin/\${n}" || exit 1 ;;
 esac
 exec "${T}/bin14/cauldron" "\$@"
 STUBPB
@@ -1324,10 +1332,11 @@ STUBPB
 # libexec/threads changed after signing, every sum made again), tamper (the
 # same, sums left), escape (an entry <top>/../evil), link (a symlink entry).
 make_bundle() {
-    local out="$1" c="$2" mut="${3:-}" st b f
+    local out="$1" c="$2" mut="${3:-}" st b f v="${MB_V:-${PBV}}"
+    local PBN="cauldron-${v}-aarch64-apple-darwin"
     st="$(mktemp -d "${T}/pbstage.XXXXXX")"; b="${st}/${PBN}"
     mkdir -p "${out}" "${b}/bin" "${b}/libexec" "${b}/share/cauldron/services" "${b}/share/cauldron/mcp"
-    cp "${T}/pb/cauldron.head" "${b}/bin/cauldron"
+    /usr/bin/sed -e "s/@@VERSION@@/${v}/" -e "s/@@COMMIT12@@/${c:0:12}/" "${T}/pb/cauldron.head" >"${b}/bin/cauldron"
     printf '#!/bin/bash\n# FAKEMACHO:arm64\nexit 0\n' >"${b}/bin/tui"
     printf '#!/bin/bash\n# FAKEMACHO:arm64\nexit 0\nSTAMP:%s\n' "${c}" >"${b}/libexec/threads"
     printf '#!/bin/bash\n# FAKEMACHO:arm64\nexit 0\nSTAMP:%s\n' "${c}" >"${b}/libexec/cauldron-mcp"
@@ -1355,7 +1364,7 @@ make_bundle() {
         done
     fi
     printf '#!/bin/bash\nexit 0\n' >"${b}/install"; printf 'license\n' >"${b}/LICENSE"
-    printf 'name=cauldron\nversion=%s\ncommit=%s\ntarget=aarch64-apple-darwin\nsigned=adhoc\n' "${PBV}" "${c}" >"${b}/BUNDLE"
+    printf 'name=cauldron\nversion=%s\ncommit=%s\ntarget=aarch64-apple-darwin\nsigned=adhoc\n' "${v}" "${c}" >"${b}/BUNDLE"
     case "${mut}" in tamper|tamper-resummed) /usr/bin/sed -i '' 's/exit 0/exit 7/' "${b}/libexec/threads" ;; esac
     pb_sums() { (cd "${b}" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "${f}"; done) >"${st}/sums" && mv "${st}/sums" "${b}/SHA256SUMS"; }
     if [[ "${mut}" == tamper ]]; then
@@ -1374,10 +1383,15 @@ make_bundle() {
     (cd "${out}" && shasum -a 256 "${PBN}.tar.gz") >"${out}/SHA256SUMS"
     rm -rf "${st}"
 }
-PBSHA() { shasum -a 256 "$1/${PBN}.tar.gz" | awk '{print $1}'; }
+# Bundle "two" is a LATER release than "one" (0.1.100 > 0.1.99: compared as
+# numbers, not as text), so installing two over one is an upgrade.
+PBV2=0.1.100
+PBN2="cauldron-${PBV2}-aarch64-apple-darwin"
+PBSHA() { local f; for f in "$1"/cauldron-*-aarch64-apple-darwin.tar.gz; do shasum -a 256 "${f}" | awk '{print $1}'; done; }
 REL() { echo "$1/.cauldron/share/cauldron/releases/${PBV}-$2"; }
+REL2() { echo "$1/.cauldron/share/cauldron/releases/${PBV2}-$2"; }
 make_bundle "${T}/pb/one" "${PBC1}"
-make_bundle "${T}/pb/two" "${PBC2}"
+MB_V="${PBV2}" make_bundle "${T}/pb/two" "${PBC2}"
 L1="${PBC1:0:12}-release"; L2="${PBC2:0:12}-release"
 no_stage() { [[ -z "$(find "$1" -maxdepth 1 -name '.cauldron.prebuilt.*' -print -quit 2>/dev/null)" ]]; }
 
@@ -1415,15 +1429,18 @@ if helpers_at "${T}/home34" "of bundle ${PBC1:0:4}"; then ok "34: the bundle's a
 M34="${T}/home34/Library/Application Support/cauldron/cauldron-bin"
 if [[ "$(cat "${M34}" 2>/dev/null)" == "${T}/home34/.cauldron/bin/cauldron" ]]; then ok "34: the install marker the plugin's launcher reads names <root>/bin/cauldron"; else bad "34: no install marker" "$(cat "${M34}" 2>&1)"; fi
 sealed_ok "case 34"
+# The installer says which install this is. Nothing at <root>/bin/cauldron: fresh.
+if has "version    fresh install: no cauldron is installed at ${T}/home34/.cauldron/bin/cauldron; this bundle is ${PBV} (commit ${PBC1:0:12})" \
+   && cmp -s "${T}/home34/.cauldron/bin/cauldron" "${R1}/bin/cauldron"; then ok "34: says fresh install, naming this bundle's version; the bundle's cauldron is then at <root>/bin/cauldron"; else bad "34: no fresh-install line, or no installed binary" "${OUT}"; fi
 
 printf '\n== 35. --prebuilt UPGRADE over a running job: refused without --replace-running; with it threads and mcp move, once (SEALED)\n'
 cp "$(ENVT "${T}/home34")" "${T}/env35.before"; : >"${CLOG}"; : >"${EXEC_LOG}"
-RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN}.tar.gz"
+RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
 if [[ ${RC} -eq 2 ]] && has "REFUSED: a cauldron job for environment 'prod' is already loaded" && [[ ! -s "${CLOG}" ]] && cmp -s "${T}/env35.before" "$(ENVT "${T}/home34")" && no_stage "${T}/home34"; then ok "35a: refused at 2b; no cauldron call, env.toml byte-identical, nothing staged"; else bad "35a: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
 # F7: a staging copy a killed earlier run left behind.
 mkdir -p "${T}/home34/.cauldron/share/cauldron/scripts/.threads.new.99999" "${T}/home34/.cauldron/share/cauldron/scripts/.threads.ready.99998"
-RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN}.tar.gz" --replace-running
-R2="$(REL "${T}/home34" "${PBC2:0:12}")"
+RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+R2="$(REL2 "${T}/home34" "${PBC2:0:12}")"
 # F7: the swap. The finished staging copy is first renamed to
 # .threads.ready.<pid> (one rename, so a ready copy is always complete), then
 # threads/ goes to threads.prev and the ready copy takes its place. A kill
@@ -1438,16 +1455,21 @@ if [[ "$(grep -c "^version = \"${L2}+prod\"\$" "$(ENVT "${T}/home34")")" == 2 ]]
 if helpers_at "${T}/home34" "of bundle ${PBC2:0:4}" && /usr/bin/grep -q "of bundle ${PBC1:0:4}" "${T}/home34/.cauldron/share/cauldron/scripts/threads.prev/add-account"; then ok "35b: the upgrade replaced the helpers with the new bundle's, the old ones kept as threads.prev"; else bad "35b: helpers not upgraded" "$(ls -laR "${T}/home34/.cauldron/share/cauldron/scripts" 2>&1)"; fi
 if has "services: threads re-pinned at ${L2}+prod (it was ${L1}+prod)" && has "services: mcp re-pinned at ${L2}+prod" && ! has "STILL THE OLD BUILD" && ! has "still the old build"; then ok "35b: done names both re-pins; no old-build warning"; else bad "35b: done lines" "${OUT}"; fi
 sealed_ok "case 35b"
+if has "version    upgrade ${PBV} -> ${PBV2}: ${PBV} (commit ${PBC1:0:12}) is installed at ${T}/home34/.cauldron/bin/cauldron, and this bundle is the newer ${PBV2} (commit ${PBC2:0:12})" \
+   && has "re-pins it (upgrade)" && has "threads is installed from this bundle and re-pinned (upgrade)" && ! has "whatever it is" && ! has "DOWNGRADE"; then ok "35b: says upgrade ${PBV} -> ${PBV2} (compared as numbers), and the re-pins say upgrade"; else bad "35b: no upgrade line" "${OUT}"; fi
 cp "$(ENVT "${T}/home34")" "${T}/env35.after"; : >"${CLOG}"
-RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN}.tar.gz" --replace-running
+RUN_HOME="${T}/home34" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
 if [[ ${RC} -eq 0 && "$(cat "${CLOG}")" == "$(printf '%s\n' '--env prod install --replace-running' '--env prod mcp grants')" ]] && cmp -s "${T}/env35.after" "$(ENVT "${T}/home34")" && has "the bundle is already in place at ${R2} (same contents); kept"; then ok "35c: a re-run changes nothing (no build, no pin; the bundle kept)"; else bad "35c: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
 sealed_ok "case 35c"
+if has "version    same version (reinstall): ${PBV2} (commit ${PBC2:0:12}) is installed at ${T}/home34/.cauldron/bin/cauldron, and this bundle is that same release" && ! has "upgrade ${PBV}" && ! has "DOWNGRADE"; then ok "35c: says same version (reinstall)"; else bad "35c: no reinstall line" "${OUT}"; fi
 # 35d (#31): without --replace-running, a threads pin at another bundle's
 # build is left as it is, and the run says so with the two commands.
-H35d="${T}/home35d"; mkdir -p "${H35d}/.cauldron/data/prod"; cp "${T}/env35.before" "$(ENVT "${H35d}")"
+H35d="${T}/home35d"; mkdir -p "${H35d}/.cauldron/data/prod" "${H35d}/.cauldron/share/cauldron/releases"; cp "${T}/env35.before" "$(ENVT "${H35d}")"
+# The release its pins name is kept, as the install that made them keeps it.
+/bin/cp -Rp "$(REL "${T}/home34" "${PBC1:0:12}")" "${H35d}/.cauldron/share/cauldron/releases/"
 : >"${CLOG}"; : >"${EXEC_LOG}"
-RUN_HOME="${H35d}" srun "" --prebuilt "${T}/pb/two/${PBN}.tar.gz"
-R2d="$(REL "${H35d}" "${PBC2:0:12}")"
+RUN_HOME="${H35d}" srun "" --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+R2d="$(REL2 "${H35d}" "${PBC2:0:12}")"
 if [[ ${RC} -eq 0 ]] && ! grep -qE 'build threads|pin threads' "${CLOG}" && has "THE threads DAEMON IS STILL THE OLD BUILD: it is pinned at ${L1}+prod" && has "build threads --env-copy --artifact ${R2d}/libexec/threads" && has "pin threads <the label that build printed>" && has "threads:  the threads daemon is still the old build (${L1}+prod)"; then ok "35d: no flag: threads left at the old bundle's build, and said, with the two commands"; else bad "35d: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
 sealed_ok "case 35d"
 
@@ -1462,7 +1484,7 @@ WRONG="$(PBSHA "${T}/pb/two")"
 RUN_HOME="${T}/home36" srun "" --prebuilt "${T}/pb/one/${PBN}.tar.gz" --sha256 "${WRONG}"
 pb_refused "36a (--sha256 of another file)" "${T}/home36" "it is not the file the checksum is for"
 sealed_ok "case 36a"
-make_bundle "${T}/pb/badsum" "${PBC1}"; (cd "${T}/pb/two" && shasum -a 256 "${PBN}.tar.gz") >"${T}/pb/badsum/SHA256SUMS"
+make_bundle "${T}/pb/badsum" "${PBC1}"; (cd "${T}/pb/two" && shasum -a 256 "${PBN2}.tar.gz") | /usr/bin/sed "s/${PBN2}/${PBN}/" >"${T}/pb/badsum/SHA256SUMS"
 RUN_HOME="${T}/home36" srun "" --prebuilt "${T}/pb/badsum/${PBN}.tar.gz"
 pb_refused "36b (SHA256SUMS beside it names other bytes)" "${T}/home36" "it is not the file the checksum is for"
 mkdir -p "${T}/pb/nosum"; cp "${T}/pb/one/${PBN}.tar.gz" "${T}/pb/nosum/"
@@ -1521,6 +1543,339 @@ make_bundle "${T}/pb/nohelpers" "${PBC1}" no-helpers
 mkdir -p "${T}/home40"; : >"${CLOG}"
 RUN_HOME="${T}/home40" srun "" --prebuilt "${T}/pb/nohelpers/${PBN}.tar.gz"
 pb_refused "40" "${T}/home40" "the bundle lacks: share/cauldron/scripts/threads/add-account share/cauldron/scripts/threads/claude-accounts share/cauldron/scripts/threads/claude-login-browser."
+
+printf '\n== 41. an OLDER bundle over a newer install is called a DOWNGRADE, never an upgrade (SEALED)\n'
+# home34 now has ${PBV2} installed (case 35); bundle one is ${PBV}.
+H41="${T}/home41"; /bin/cp -Rp "${T}/home34" "${H41}"; : >"${CLOG}"; : >"${EXEC_LOG}"
+RUN_HOME="${H41}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/one/${PBN}.tar.gz" --replace-running
+if has "version    DOWNGRADE ${PBV2} -> ${PBV}: ${PBV2} (commit ${PBC2:0:12}) is installed at ${H41}/.cauldron/bin/cauldron, and this bundle is the OLDER ${PBV} (commit ${PBC1:0:12})" \
+   && ! has "(upgrade)" && ! has "whatever it is"; then ok "41a: the plan says DOWNGRADE ${PBV2} -> ${PBV}, and nowhere upgrade"; else bad "41a: rc ${RC}, no DOWNGRADE line or an upgrade word" "${OUT}"; fi
+# Refused without --allow-downgrade, before any cauldron call; the
+# refusal says what going back means and names the flag in the exact command.
+if [[ ${RC} -eq 2 ]] && has "REFUSED: this is a DOWNGRADE, from ${PBV2} (installed) back to the older ${PBV} (this bundle)." \
+   && has "a store the newer release created or changed may be one the older" && has "build cannot write." \
+   && has "the CHANGELOG, under every version after ${PBV}:" && has "https://github.com/broomstick-ai/cauldron/blob/main/CHANGELOG.md" \
+   && has "install:   ${T}/repo/scripts/install --allow-downgrade --prebuilt ${T}/pb/one/${PBN}.tar.gz --replace-running" \
+   && has "Nothing was installed, written or loaded." \
+   && [[ ! -s "${CLOG}" ]] && cmp -s "$(ENVT "${T}/home34")" "$(ENVT "${H41}")" && cmp -s "${H41}/.cauldron/bin/cauldron" "$(REL2 "${H41}" "${PBC2:0:12}")/bin/cauldron" && no_stage "${H41}"; then
+    ok "41b: refused (rc 2) with no cauldron call: env.toml and the installed binary unchanged, nothing staged; says what going back means, points to the CHANGELOG, names --allow-downgrade"
+else bad "41b: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 41b"
+: >"${CLOG}"
+RUN_HOME="${H41}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/one/${PBN}.tar.gz" --replace-running --allow-downgrade
+R1d="$(REL "${H41}" "${PBC1:0:12}")"
+if [[ ${RC} -eq 0 ]] && has "version    DOWNGRADE ${PBV2} -> ${PBV}:" && has "--allow-downgrade: going ahead." \
+   && has "re-pins it (DOWNGRADE)" && has "threads is installed from this bundle and re-pinned (DOWNGRADE)" && ! has "(upgrade)" \
+   && [[ "$(grep -c "^version = \"${L1}+prod" "$(ENVT "${H41}")")" == 2 ]] && cmp -s "${H41}/.cauldron/bin/cauldron" "${R1d}/bin/cauldron" \
+   && has "version:  DOWNGRADE ${PBV2} -> ${PBV}:"; then
+    ok "41c: with --allow-downgrade it goes back: threads and mcp re-pinned to ${PBV}'s build, every line says DOWNGRADE, and the closing lines too"
+else bad "41c: rc ${RC}" "$(cat "${CLOG}")${OUT}$(cat "$(ENVT "${H41}")")"; fi
+sealed_ok "case 41c"
+run "" 0 --dry-run --allow-downgrade
+if [[ ${RC} -eq 2 ]] && has "REFUSED: --allow-downgrade lets a --prebuilt bundle go back"; then ok "41d: --allow-downgrade without --prebuilt is refused"; else bad "41d: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 42. the dry run gives the same answer, and writes nothing\n'
+# H42 has ${PBV2} installed (a copy of home34 after case 35).
+H42="${T}/home42"; /bin/cp -Rp "${T}/home34" "${H42}"
+tree42() { (cd "${H42}" && /usr/bin/find . -print0 | /usr/bin/sort -z | /usr/bin/xargs -0 /bin/ls -ld -T; /usr/bin/find . -type f -print0 | /usr/bin/sort -z | /usr/bin/xargs -0 /usr/bin/shasum -a 256); }
+refusal42() { /usr/bin/sed -n '/^install: REFUSED:/,/^install: To go back anyway/p' <<<"${ERR}"; }
+: >"${CLOG}"
+RUN_HOME="${H42}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/one/${PBN}.tar.gz" --replace-running
+real42="$(refusal42)"; rc42=${RC}
+tree42 >"${T}/tree42.before"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H42}" run "ai.broomstick.cauldron:4242" 0 --dry-run --prebuilt "${T}/pb/one/${PBN}.tar.gz" --replace-running
+tree42 >"${T}/tree42.after"
+if [[ ${rc42} -eq 2 && ${RC} -eq 2 && -n "${real42}" && "$(refusal42)" == "${real42}" ]] && has "version    DOWNGRADE ${PBV2} -> ${PBV}:" \
+   && grep -qE "^install:   [^ ]*/scripts/install --allow-downgrade --prebuilt ${T}/pb/one/${PBN}\\.tar\\.gz --replace-running\$" <<<"${ERR}" \
+   && has "(This was a dry run: that command installs. Add --dry-run to it to see its plan first.)" \
+   && cmp -s "${T}/tree42.before" "${T}/tree42.after" && [[ ! -s "${CLOG}" ]]; then
+    ok "42a: the dry run refuses the downgrade (rc 2) with the real run's very words, names --allow-downgrade in its own command, and writes nothing under HOME"
+else bad "42a: real rc ${rc42}, dry rc ${RC}" "real:${real42}"$'\n'"dry:$(refusal42)"$'\n'"$(diff "${T}/tree42.before" "${T}/tree42.after")"; fi
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H42}" run "ai.broomstick.cauldron:4242" 0 --dry-run --prebuilt "${T}/pb/one/${PBN}.tar.gz" --replace-running --allow-downgrade
+tree42 >"${T}/tree42.after2"
+if [[ ${RC} -eq 0 ]] && has "--allow-downgrade: going ahead." && has "re-pins it (DOWNGRADE)" && has "version:  DOWNGRADE ${PBV2} -> ${PBV}:" && has "DRY RUN complete" && ! has "(upgrade)" \
+   && cmp -s "${T}/tree42.before" "${T}/tree42.after2"; then
+    ok "42b: with --allow-downgrade the dry run plans the downgrade, says DOWNGRADE in its plan and closing lines, and writes nothing"
+else bad "42b: rc ${RC}" "${OUT}"$'\n'"$(diff "${T}/tree42.before" "${T}/tree42.after2")"; fi
+# 42c: a dry run of a URL gives the real run's answer and exit code: it
+# downloads (a curl stub copies STUB_CURL_FILE to its -o) into its own
+# temporary directory, verifies, compares, and refuses the downgrade.
+mkdir -p "${T}/curlstub"
+cat >"${T}/curlstub/curl" <<'CURLSTUB'
+#!/bin/bash
+out=""; while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && { out="$2"; shift; }; shift; done
+[[ -n "${out}" && -f "${STUB_CURL_FILE:-}" ]] || exit 22
+/bin/cp "${STUB_CURL_FILE}" "${out}"
+CURLSTUB
+/bin/chmod +x "${T}/curlstub/curl"
+STUB_CURL_FILE="${T}/pb/one/${PBN}.tar.gz" PATH="${T}/curlstub:${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H42}" run "ai.broomstick.cauldron:4242" 0 --dry-run --prebuilt "https://example.invalid/${PBN}.tar.gz" --sha256 "$(PBSHA "${T}/pb/one")" --replace-running
+tree42 >"${T}/tree42.after3"; dry42c="$(refusal42)"; rc42c=${RC}
+# The temporary directory it named for the download is gone.
+stage42="$(sed -n 's/^install: a dry run downloads it too, into \(.*\) (outside HOME, removed when this run ends).*$/\1/p' <<<"${OUT}")"
+: >"${CLOG}"
+STUB_CURL_FILE="${T}/pb/one/${PBN}.tar.gz" RUN_HOME="${H42}" srun "ai.broomstick.cauldron:4242" --prebuilt "https://example.invalid/${PBN}.tar.gz" --sha256 "$(PBSHA "${T}/pb/one")" --replace-running
+real42c="$(refusal42)"
+if [[ ${rc42c} -eq 2 && ${RC} -eq 2 && -n "${real42c}" && "${dry42c}" == "${real42c}" ]] && grep -q "REFUSED: this is a DOWNGRADE, from ${PBV2} (installed) back to the older ${PBV} (this bundle)." <<<"${real42c}" \
+   && cmp -s "${T}/tree42.before" "${T}/tree42.after3" && [[ -n "${stage42}" && ! -e "${stage42}" ]] && [[ ! -s "${CLOG}" ]]; then
+    ok "42c: a dry run of a URL downloads into its own temporary directory and gives the real run's answer: the same refusal, rc 2 both; HOME unchanged, the temporary directory removed"
+else bad "42c: dry rc ${rc42c}, real rc ${RC}" "dry:${dry42c}"$'\n'"real:${real42c}"$'\n'"${OUT}"; fi
+sealed_ok "case 42c"
+STUB_CURL_FILE="${T}/pb/two/${PBN2}.tar.gz" PATH="${T}/curlstub:${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H42}" run "" 0 --dry-run --prebuilt "https://example.invalid/${PBN2}.tar.gz" --sha256 "$(PBSHA "${T}/pb/two")"
+if [[ ${RC} -eq 0 ]] && has "a dry run downloads it too, into" && has "version    same version (reinstall): ${PBV2}" && has "DRY RUN complete"; then ok "42d: a dry run of a URL that is no downgrade plans it (rc 0), as the real run would go ahead"; else bad "42d: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 43. a hand-built or unknown installed cauldron is named as such and treated like a downgrade (SEALED)\n'
+# H43: as home34 (${PBV2} kept and pinned), but <root>/bin/cauldron is a
+# cauldron no kept bundle names (a from-source or hand-built one).
+H43="${T}/home43"; /bin/cp -Rp "${T}/home34" "${H43}"
+printf '#!/bin/bash\n# FAKEMACHO:arm64\n# a hand-built cauldron\nexit 0\n' >"${H43}/.cauldron/bin/cauldron"
+cp "$(ENVT "${H43}")" "${T}/env43.before"; cp "${H43}/.cauldron/bin/cauldron" "${T}/bin43.before"; : >"${CLOG}"
+RUN_HOME="${H43}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+if [[ ${RC} -eq 2 ]] && has "version    UNKNOWN installed build: ${H43}/.cauldron/bin/cauldron (sha256 " && has "is not the cauldron of any release bundle kept under ${H43}/.cauldron/share/cauldron/releases: a hand-built or from-source cauldron" \
+   && has "REFUSED: the installed cauldron is not a release this install can name (the line above), so whether ${PBV2} goes back from it cannot be told, and it is treated as a DOWNGRADE." \
+   && has "install:   ${T}/repo/scripts/install --allow-downgrade --prebuilt ${T}/pb/two/${PBN2}.tar.gz --replace-running" && has "https://github.com/broomstick-ai/cauldron/blob/main/CHANGELOG.md" \
+   && [[ ! -s "${CLOG}" ]] && cmp -s "${T}/env43.before" "$(ENVT "${H43}")" && cmp -s "${T}/bin43.before" "${H43}/.cauldron/bin/cauldron" && no_stage "${H43}"; then
+    ok "43a: a hand-built installed cauldron is named UNKNOWN (path, sha256) and refused like a downgrade, naming --allow-downgrade; nothing called or changed"
+else bad "43a: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 43a"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H43}" run "ai.broomstick.cauldron:4242" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+if [[ ${RC} -eq 2 ]] && has "REFUSED: the installed cauldron is not a release this install can name" && cmp -s "${T}/bin43.before" "${H43}/.cauldron/bin/cauldron"; then ok "43b: its dry run refuses the same way"; else bad "43b: rc ${RC}" "${OUT}"; fi
+: >"${CLOG}"
+RUN_HOME="${H43}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running --allow-downgrade
+if [[ ${RC} -eq 0 ]] && has "--allow-downgrade: going ahead." && cmp -s "${H43}/.cauldron/bin/cauldron" "$(REL2 "${H43}" "${PBC2:0:12}")/bin/cauldron" && grep -qx -- '--env prod install --replace-running' "${CLOG}"; then
+    ok "43c: with --allow-downgrade the bundle replaces it"
+else bad "43c: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 43c"
+# 43d: another build under the installed release's own version number (a
+# bundle built from an unpublished commit and stamped ${PBV2}).
+PBC3="$(printf 'e5f6%.0s' 1 2 3 4 5 6 7 8 9 10)"
+MB_V="${PBV2}" make_bundle "${T}/pb/three" "${PBC3}"
+H43d="${T}/home43d"; /bin/cp -Rp "${T}/home34" "${H43d}"; : >"${CLOG}"
+RUN_HOME="${H43d}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/three/${PBN2}.tar.gz" --replace-running
+if [[ ${RC} -eq 2 ]] && has "version    UNKNOWN installed build: the cauldron of environment 'prod' (${H43d}/.cauldron/bin/cauldron) is ${PBV2} (commit ${PBC2:0:12}), and this bundle is ${PBV2} (commit ${PBC3:0:12}): two builds carry the one version number ${PBV2}" \
+   && has "REFUSED: the installed cauldron is not a release this install can name" && ! has "reinstall" && [[ ! -s "${CLOG}" ]]; then
+    ok "43d: the same version number at another commit is not called a reinstall: named UNKNOWN and refused like a downgrade"
+else bad "43d: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 43d"
+
+printf '\n== 44. an installed bin/cauldron that is not a regular file is never opened or followed, and no read waits without end\n'
+# Each run is a dry run of bundle two under a 90 s watchdog: a run still
+# going then is killed with everything under it and counts as a hang.
+killtree() { local c; for c in $(/usr/bin/pgrep -P "$1" 2>/dev/null); do killtree "${c}"; done; kill -KILL "$1" 2>/dev/null || :; }
+run44() {  # <home> [extra args]: sets RC (or "hang") and OUT
+    local h="$1" o="${T}/out44" e="${T}/err44" pid k=0; shift
+    ( cd "${T}" && exec /usr/bin/env -u CAULDRON_HOME HOME="${h}" PATH="${T}/pbstub:${T}/stub:${PATH}" \
+        STUB_LOG="${STUB_LOG}" STUB_LOADED="" STUB_LIST_HIDE=0 STUB_LIST_FAIL=0 CLOG=/dev/null EXEC_LOG=/dev/null \
+        bash "${INSTALL}" --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz" "$@" >"${o}" 2>"${e}" ) &
+    pid=$!
+    while kill -0 "${pid}" 2>/dev/null && [[ ${k} -lt 90 ]]; do sleep 1; k=$((k+1)); done
+    if kill -0 "${pid}" 2>/dev/null; then killtree "${pid}"; wait "${pid}" 2>/dev/null || :; RC=hang; else RC=0; wait "${pid}" || RC=$?; fi
+    OUT="$(cat "${o}" "${e}")"
+}
+mk44() {  # <tag>: a copy of home34 (bundle two kept, installed and pinned), its bin/cauldron removed
+    local h="${T}/home44$1"; /bin/cp -Rp "${T}/home34" "${h}"; /bin/rm -f "${h}/.cauldron/bin/cauldron"; echo "${h}"
+}
+check44() {  # <tag> <home> <expected words>
+    if [[ "${RC}" == 2 ]] && has "version    UNKNOWN installed build: $2/.cauldron/bin/cauldron $3" && has "REFUSED: the installed cauldron is not a release this install can name" && ! has "(sha256 )"; then
+        ok "44$1: refused (rc 2) within the watchdog: \"$3\""
+    else bad "44$1: rc ${RC}" "${OUT}"; fi
+}
+H="$(mk44 a)"; /usr/bin/mkfifo "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+check44 a "${H}" "is not a regular file (a FIFO, a device or a directory): it is not opened"
+H="$(mk44 b)"; /bin/ln -s /dev/zero "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+check44 b "${H}" "is a symbolic link, or sits behind one cauldron does not follow: it is not followed"
+H="$(mk44 c)"; /bin/ln -s "$(REL2 "${H}" "${PBC2:0:12}")/bin/cauldron" "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+check44 c "${H}" "is a symbolic link, or sits behind one cauldron does not follow: it is not followed"
+H="$(mk44 d)"; /bin/mkdir "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+check44 d "${H}" "is not a regular file (a FIFO, a device or a directory): it is not opened"
+H="$(mk44 e)"; /bin/ln -s "${T}/nowhere44" "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+check44 e "${H}" "is a symbolic link, or sits behind one cauldron does not follow: it is not followed"
+H="$(mk44 f)"; /bin/cp "$(REL2 "${H}" "${PBC2:0:12}")/bin/cauldron" "${H}/.cauldron/bin/cauldron"; /bin/chmod 000 "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+check44 f "${H}" "could not be read (no permission, or not within 30 seconds)"
+/bin/chmod 600 "${H}/.cauldron/bin/cauldron"
+# The bin directory itself a link to a directory holding the right binary.
+H="$(mk44 g)"; /bin/mv "${H}/.cauldron/bin" "${H}/bin.real"; /bin/cp "$(REL2 "${H}" "${PBC2:0:12}")/bin/cauldron" "${H}/bin.real/cauldron"; /bin/ln -s "${H}/bin.real" "${H}/.cauldron/bin"; run44 "${H}"
+# (Round 3: a linked bin directory is one of the layout's own, followed as cauldron follows it.)
+if [[ "${RC}" == 0 ]] && has "version    same version (reinstall): ${PBV2} (commit ${PBC2:0:12})"; then ok "44g: bin a link to a directory holding the right binary: followed, a reinstall, rc 0"; else bad "44g: rc ${RC}" "${OUT}"; fi
+# Kept bundles whose BUNDLE is a FIFO are skipped, never opened: the binary is then no kept bundle's.
+H="$(mk44 h)"; /bin/cp "$(REL2 "${H}" "${PBC2:0:12}")/bin/cauldron" "${H}/.cauldron/bin/cauldron"
+for R44h in "${H}/.cauldron/share/cauldron/releases/"*/; do /bin/rm -f "${R44h}BUNDLE"; /usr/bin/mkfifo "${R44h}BUNDLE"; done; run44 "${H}"
+if [[ "${RC}" == 2 ]] && has "of no release bundle kept under ${H}/.cauldron/share/cauldron/releases"; then ok "44h: a kept bundle whose BUNDLE is a FIFO is skipped, not opened: refused (rc 2) within the watchdog"; else bad "44h: rc ${RC}" "${OUT}"; fi
+# And the plain case still names the release: a regular, readable binary.
+H="$(mk44 i)"; /bin/cp "$(REL2 "${H}" "${PBC2:0:12}")/bin/cauldron" "${H}/.cauldron/bin/cauldron"; run44 "${H}"
+if [[ "${RC}" == 0 ]] && has "version    same version (reinstall): ${PBV2} (commit ${PBC2:0:12})"; then ok "44i: a regular binary is still read and named (reinstall), rc 0"; else bad "44i: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 45. a kept bundle is trusted only as shipped, and the installed binary has the last word on its version\n'
+# Bundle two (0.1.100) is installed and kept. Its kept BUNDLE is edited to
+# say 0.1.5, so that bundle one (0.1.99) would read as an upgrade.
+H45a="${T}/home45a"; /bin/cp -Rp "${T}/home34" "${H45a}"; R45a="$(REL2 "${H45a}" "${PBC2:0:12}")"
+/usr/bin/sed -i '' "s/^version=${PBV2}\$/version=0.1.5/" "${R45a}/BUNDLE"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H45a}" run "" 0 --dry-run --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "version    UNKNOWN installed build: ${H45a}/.cauldron/bin/cauldron (sha256 " && has "reports itself as cauldron ${PBV2} (commit ${PBC2:0:12}), but it is the bin/cauldron of no release bundle kept under ${H45a}/.cauldron/share/cauldron/releases as shipped" && ! has "upgrade 0.1.5"; then
+    ok "45a: a kept BUNDLE edited to an older version no longer matches its SHA256SUMS: not trusted; the binary says ${PBV2}: UNKNOWN, refused (rc 2)"
+else bad "45a: rc ${RC}" "${OUT}"; fi
+# The same edit with SHA256SUMS made to match: only the binary itself can tell.
+H45b="${T}/home45b"; /bin/cp -Rp "${H45a}" "${H45b}"; R45b="$(REL2 "${H45b}" "${PBC2:0:12}")"
+nb="$(shasum -a 256 "${R45b}/BUNDLE" | awk '{print $1}')"
+/usr/bin/awk -v h="${nb}" '$2 == "BUNDLE" { print h "  BUNDLE"; next } { print }' "${R45b}/SHA256SUMS" >"${T}/sums45b" && /bin/mv "${T}/sums45b" "${R45b}/SHA256SUMS"
+# ...and its directory renamed to match: a consistent forgery only the binary itself can expose.
+/bin/mv "${R45b}" "${H45b}/.cauldron/share/cauldron/releases/0.1.5-${PBC2:0:12}"; R45b="${H45b}/.cauldron/share/cauldron/releases/0.1.5-${PBC2:0:12}"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H45b}" run "" 0 --dry-run --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "version    UNKNOWN installed build: ${H45b}/.cauldron/bin/cauldron reports itself as cauldron ${PBV2} (commit ${PBC2:0:12}), but the kept bundle its bytes match (${R45b}) says 0.1.5 (commit ${PBC2:0:12}): the two disagree" && ! has "upgrade 0.1.5"; then
+    ok "45b: BUNDLE and SHA256SUMS both edited: the binary reports ${PBV2}, the bundle 0.1.5: UNKNOWN, refused (rc 2)"
+else bad "45b: rc ${RC}" "${OUT}"; fi
+# A binary that answers --version in neither known form leaves the kept bundle's word: still named.
+H45c="${T}/home45c"; /bin/cp -Rp "${T}/home34" "${H45c}"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H45c}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    same version (reinstall): ${PBV2} (commit ${PBC2:0:12})"; then ok "45c: an untouched kept bundle and a binary that agrees with it: named, rc 0"; else bad "45c: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 46. the service pins count: the newest installed piece decides, and a half-finished upgrade can be finished\n'
+# home34: bundles one (0.1.99) and two (0.1.100) kept, threads and mcp pinned
+# at two's build. An upgrade that stopped before step 5 placed the binary
+# leaves the binary at one while the pins are at two.
+H46a="${T}/home46a"; /bin/cp -Rp "${T}/home34" "${H46a}"; /bin/cp "$(REL "${H46a}" "${PBC1:0:12}")/bin/cauldron" "${H46a}/.cauldron/bin/cauldron"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H46a}" run "" 0 --dry-run --replace-running --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "version    DOWNGRADE ${PBV2} -> ${PBV} (a mixed install, the newest piece decides): installed: the cauldron of environment 'prod' (${H46a}/.cauldron/bin/cauldron): ${PBV} (commit ${PBC1:0:12}); threads of environment 'prod' (pinned at ${L2}+prod): ${PBV2} (commit ${PBC2:0:12}); mcp of environment 'prod' (pinned at ${L2}+prod): ${PBV2}" \
+   && has "REFUSED: this is a DOWNGRADE, from ${PBV2} (installed) back to the older ${PBV} (this bundle)." && ! has "reinstall"; then
+    ok "46a: binary at ${PBV}, services pinned at ${PBV2}: bundle ${PBV} is a DOWNGRADE (the mixed state named), refused, never a reinstall"
+else bad "46a: rc ${RC}" "${OUT}"; fi
+H46b="${T}/home46b"; /bin/cp -Rp "${T}/home34" "${H46b}"; /bin/rm -f "${H46b}/.cauldron/bin/cauldron"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H46b}" run "" 0 --dry-run --replace-running --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "version    DOWNGRADE ${PBV2} -> ${PBV}: installed: threads of environment 'prod' (pinned at ${L2}+prod): ${PBV2}" && ! has "fresh install"; then
+    ok "46b: no binary, services pinned at ${PBV2}: bundle ${PBV} is a DOWNGRADE, refused, never a fresh install"
+else bad "46b: rc ${RC}" "${OUT}"; fi
+# Finishing the half-finished upgrade (binary at one, pins at two) with bundle two goes ahead, for real.
+H46c="${T}/home46c"; /bin/cp -Rp "${H46a}" "${H46c}"; : >"${CLOG}"
+RUN_HOME="${H46c}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+if [[ ${RC} -eq 0 ]] && has "version    completes a half-finished upgrade to ${PBV2}: installed: the cauldron of environment 'prod' (${H46c}/.cauldron/bin/cauldron): ${PBV} (commit ${PBC1:0:12}); threads of environment 'prod' (pinned at ${L2}+prod): ${PBV2}" \
+   && cmp -s "${H46c}/.cauldron/bin/cauldron" "$(REL2 "${H46c}" "${PBC2:0:12}")/bin/cauldron" && grep -qx -- '--env prod install --replace-running' "${CLOG}" && ! grep -qE 'pin (threads|mcp)' "${CLOG}"; then
+    ok "46c: finishing it with bundle ${PBV2} goes ahead (rc 0): the binary is placed, the pins already at ${PBV2} are left"
+else bad "46c: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 46c"
+# A pin at a build no kept bundle names is UNKNOWN, refused.
+H46d="${T}/home46d"; /bin/cp -Rp "${T}/home34" "${H46d}"
+# A commit no kept bundle has, spelt in pieces (a long hex run reads as a hash).
+PC46="$(printf '9f8e%.0s' 1 2 3)"
+/usr/bin/sed -i '' "s/^version = \"${L2}+prod\"\$/version = \"${PC46}-release+prod\"/" "$(ENVT "${H46d}")"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H46d}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "threads of environment 'prod' is pinned at ${PC46}-release+prod, a build of no release bundle kept under ${H46d}/.cauldron/share/cauldron/releases"; then
+    ok "46d: a pin at a build no kept bundle names is UNKNOWN, refused (rc 2)"
+else bad "46d: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 47. every environment in the root counts: an older bundle for a NEW environment is a downgrade of the files they share\n'
+# home34: prod has bundle two (0.1.100) installed and pinned. Bundle one
+# (0.1.99) for a new environment `side` would replace the declarations and
+# account helpers under <root>/share/cauldron that prod reads.
+H47="${T}/home47"; /bin/cp -Rp "${T}/home34" "${H47}"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H47}" run "" 0 --dry-run --env side --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "version    DOWNGRADE ${PBV2} -> ${PBV}, of the files every environment shares: installed: the cauldron of environment 'prod' (${H47}/.cauldron/bin/cauldron): ${PBV2}" \
+   && has "This install is for environment 'side', but it replaces the declarations and account helpers under ${H47}/.cauldron/share/cauldron that every environment above reads" \
+   && has "REFUSED: this is a DOWNGRADE of the files every environment in ${H47}/.cauldron shares: ${PBV2} is installed there (the line above), and this bundle, for environment 'side', is the older ${PBV}." \
+   && ! has "fresh install"; then
+    ok "47a: --env side with an older bundle beside prod's ${PBV2}: a DOWNGRADE of the shared files, refused in the dry run (rc 2), never a fresh install"
+else bad "47a: rc ${RC}" "${OUT}"; fi
+(cd "${H47}/.cauldron/share/cauldron" && /usr/bin/find . -type f -print0 | /usr/bin/sort -z | /usr/bin/xargs -0 /usr/bin/shasum -a 256) >"${T}/share47.before"; : >"${CLOG}"
+RUN_HOME="${H47}" srun "" --env side --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+(cd "${H47}/.cauldron/share/cauldron" && /usr/bin/find . -type f -print0 | /usr/bin/sort -z | /usr/bin/xargs -0 /usr/bin/shasum -a 256) >"${T}/share47.after"
+if [[ ${RC} -eq 2 ]] && has "REFUSED: this is a DOWNGRADE of the files every environment in ${H47}/.cauldron shares" && [[ ! -s "${CLOG}" ]] \
+   && cmp -s "${T}/share47.before" "${T}/share47.after" && [[ ! -e "${H47}/.cauldron/data/side" && ! -e "${H47}/.cauldron/bin/cauldron-side" ]] && no_stage "${H47}"; then
+    ok "47b: the real run refuses the same way: no cauldron call, no environment side, every shared file byte-identical, nothing staged"
+else bad "47b: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 47b"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H47}" run "" 0 --dry-run --env side --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    new environment 'side' beside the same release: installed: the cauldron of environment 'prod' (${H47}/.cauldron/bin/cauldron): ${PBV2}"; then
+    ok "47c: --env side with prod's own release: a new environment beside the same release, rc 0"
+else bad "47c: rc ${RC}" "${OUT}"; fi
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H47}" run "" 0 --dry-run --env side --allow-downgrade --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "--allow-downgrade: going ahead."; then ok "47d: with --allow-downgrade it goes ahead (dry run, rc 0)"; else bad "47d: rc ${RC}" "${OUT}"; fi
+# Another environment's env.toml that is a FIFO is never opened: UNKNOWN, refused, within the watchdog.
+H47e="${T}/home47e"; /bin/cp -Rp "${T}/home34" "${H47e}"; /bin/mkdir -p "${H47e}/.cauldron/data/other"; /usr/bin/mkfifo "${H47e}/.cauldron/data/other/env.toml"
+run44 "${H47e}" --env side
+if [[ "${RC}" == 0 ]] && has "note       not compared: the env.toml of environment 'other' (${H47e}/.cauldron/data/other/env.toml) is not a regular file of at most 1048576 bytes inside the root"; then
+    ok "47e: another environment's env.toml that is a FIFO is not opened: named as not compared, and the run goes on (rc 0) within the watchdog"
+else bad "47e: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 48. the words of an UNKNOWN refusal, versions with leading zeros, and versions past 2^53\n'
+H48="${T}/home48"; /bin/cp -Rp "${T}/home34" "${H48}"; printf '#!/bin/bash\nexit 0\n' >"${H48}/.cauldron/bin/cauldron"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H48}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "Going ahead replaces it with the build of ${PBV2}" && has "which may be OLDER than what is installed" && has "To go ahead anyway, run exactly:" \
+   && ! has "under every version after" && ! has "Going back re-pins"; then
+    ok "48a: an UNKNOWN refusal says the direction cannot be told, and does not speak of going back or of versions after this one"
+else bad "48a: rc ${RC}" "${OUT}"; fi
+MB_V=0.1.021 make_bundle "${T}/pb/lz" "${PBC1}"; mkdir -p "${T}/home48b"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${T}/home48b" run "" 0 --dry-run --prebuilt "${T}/pb/lz/cauldron-0.1.021-aarch64-apple-darwin.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "the tarball's top directory is 'cauldron-0.1.021-aarch64-apple-darwin', not cauldron-<version>-aarch64-apple-darwin"; then ok "48b: a version with a leading zero (0.1.021) is not a release version: refused (rc 2)"; else bad "48b: rc ${RC}" "${OUT}"; fi
+# 9007199254740993 is 2^53 + 1: a double reads it as 2^53, equal to 9007199254740992.
+MB_V=0.1.9007199254740992 make_bundle "${T}/pb/big2" "${PBC1}"
+MB_V=0.1.9007199254740993 make_bundle "${T}/pb/big3" "${PBC2}"
+H48c="${T}/home48c"; mkdir -p "${H48c}"; : >"${CLOG}"
+RUN_HOME="${H48c}" srun "" --prebuilt "${T}/pb/big3/cauldron-0.1.9007199254740993-aarch64-apple-darwin.tar.gz"
+rc48=${RC}
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H48c}" run "" 0 --dry-run --prebuilt "${T}/pb/big2/cauldron-0.1.9007199254740992-aarch64-apple-darwin.tar.gz"
+if [[ ${rc48} -eq 0 && ${RC} -eq 2 ]] && has "version    DOWNGRADE 0.1.9007199254740993 -> 0.1.9007199254740992:"; then
+    ok "48c: 0.1.9007199254740993 installed, 0.1.9007199254740992 is a DOWNGRADE (compared exactly, not as floating point)"
+else bad "48c: install rc ${rc48}, dry rc ${RC}" "${OUT}"; fi
+
+printf '\n== 49. a linked data directory (or root) is followed, as cauldron follows it\n'
+# up49 <home>: a copy of home34 put back to bundle one (0.1.99) installed and
+# pinned, both bundles kept: bundle two is then an upgrade.
+up49() {
+    /bin/cp -Rp "${T}/home34" "$1"
+    /bin/cp "$(REL "$1" "${PBC1:0:12}")/bin/cauldron" "$1/.cauldron/bin/cauldron"
+    /usr/bin/sed -i '' "s/^version = \"${L2}+prod\"\$/version = \"${L1}+prod\"/" "$(ENVT "$1")"
+}
+# linkdata <home>: <root>/data moved to another directory and linked back.
+linkdata() { /bin/mv "$1/.cauldron/data" "$1/data-elsewhere"; /bin/ln -s "$1/data-elsewhere" "$1/.cauldron/data"; }
+H49a="${T}/home49a"; /bin/cp -Rp "${T}/home34" "${H49a}"; linkdata "${H49a}"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H49a}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    same version (reinstall): ${PBV2} (commit ${PBC2:0:12})"; then ok "49a: data a link to a directory: a reinstall is a reinstall, rc 0"; else bad "49a: rc ${RC}" "${OUT}"; fi
+H49b="${T}/home49b"; up49 "${H49b}"; linkdata "${H49b}"; : >"${CLOG}"
+RUN_HOME="${H49b}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+if [[ ${RC} -eq 0 ]] && has "version    upgrade ${PBV} -> ${PBV2}:" && [[ -L "${H49b}/.cauldron/data" ]] \
+   && [[ "$(grep -c "^version = \"${L2}+prod" "${H49b}/data-elsewhere/prod/env.toml")" == 2 ]] && cmp -s "${H49b}/.cauldron/bin/cauldron" "$(REL2 "${H49b}" "${PBC2:0:12}")/bin/cauldron"; then
+    ok "49b: data a link to a directory: the upgrade goes ahead for real (rc 0); the pins are re-pinned through the link, the link kept"
+else bad "49b: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 49b"
+H49c="${T}/home49c"; /bin/cp -Rp "${T}/home34" "${H49c}"; /bin/mv "${H49c}/.cauldron/data/prod" "${H49c}/prod-elsewhere"; /bin/ln -s "${H49c}/prod-elsewhere" "${H49c}/.cauldron/data/prod"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H49c}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "sits behind a link cauldron does not follow, such as one at data/prod"; then ok "49c: a link AT data/prod is refused, as cauldron itself refuses it (rc 2)"; else bad "49c: rc ${RC}" "${OUT}"; fi
+H49d="${T}/home49d"; /bin/cp -Rp "${T}/home34" "${H49d}"; /bin/rm -rf "${H49d}/.cauldron/data"; /bin/ln -s "${T}/nowhere49" "${H49d}/.cauldron/data"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H49d}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "${H49d}/.cauldron/data is a link to nothing (a dangling link)."; then ok "49d: data a dangling link: refused before anything is written (rc 2)"; else bad "49d: rc ${RC}" "${OUT}"; fi
+H49e="${T}/home49e"; /bin/cp -Rp "${T}/home34" "${H49e}"; /bin/rm -rf "${H49e}/.cauldron/data"; : >"${T}/file49"; /bin/ln -s "${T}/file49" "${H49e}/.cauldron/data"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H49e}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "${H49e}/.cauldron/data is a link to something that is not a directory."; then ok "49e: data a link to a file: refused (rc 2)"; else bad "49e: rc ${RC}" "${OUT}"; fi
+H49f="${T}/home49f"; up49 "${H49f}"; /bin/mv "${H49f}/.cauldron" "${H49f}/root-elsewhere"; /bin/ln -s "${H49f}/root-elsewhere" "${H49f}/.cauldron"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H49f}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    upgrade ${PBV} -> ${PBV2}:"; then ok "49f: the root itself a link to a directory: an upgrade, rc 0"; else bad "49f: rc ${RC}" "${OUT}"; fi
+H49g="${T}/home49g"; mkdir -p "${H49g}"; /bin/ln -s "${T}/nowhere49g" "${H49g}/.cauldron"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H49g}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 2 ]] && has "${H49g}/.cauldron is a link to nothing (a dangling link)."; then ok "49g: the root a dangling link: refused (rc 2)"; else bad "49g: rc ${RC}" "${OUT}"; fi
+
+printf '\n== 50. a linked bin or releases directory is followed; another environment cauldron cannot name does not block an install\n'
+H50a="${T}/home50a"; up49 "${H50a}"; /bin/mv "${H50a}/.cauldron/bin" "${H50a}/bin-elsewhere"; /bin/ln -s "${H50a}/bin-elsewhere" "${H50a}/.cauldron/bin"; : >"${CLOG}"
+RUN_HOME="${H50a}" srun "ai.broomstick.cauldron:4242" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+if [[ ${RC} -eq 0 ]] && has "version    upgrade ${PBV} -> ${PBV2}:" && [[ -L "${H50a}/.cauldron/bin" ]] && cmp -s "${H50a}/bin-elsewhere/cauldron" "$(REL2 "${H50a}" "${PBC2:0:12}")/bin/cauldron"; then
+    ok "50a: bin a link to a directory: the upgrade goes ahead for real (rc 0), the binary placed through the link"
+else bad "50a: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 50a"
+H50b="${T}/home50b"; up49 "${H50b}"; /bin/mv "${H50b}/.cauldron/share/cauldron/releases" "${H50b}/rel-elsewhere"; /bin/ln -s "${H50b}/rel-elsewhere" "${H50b}/.cauldron/share/cauldron/releases"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H50b}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    upgrade ${PBV} -> ${PBV2}:"; then ok "50b: the kept releases a link to a directory: followed, an upgrade, rc 0"; else bad "50b: rc ${RC}" "${OUT}"; fi
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H50b}" run "" 0 --dry-run --prebuilt "${T}/pb/one/${PBN}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    same version (reinstall): ${PBV} (commit ${PBC1:0:12})"; then ok "50b: ... and named through it (a reinstall of ${PBV}, rc 0)"; else bad "50b reinstall: rc ${RC}" "${OUT}"; fi
+# A hand-built cauldron-dev beside prod: an upgrade of prod goes ahead, the dev piece named.
+H50c="${T}/home50c"; up49 "${H50c}"; printf '#!/bin/bash\n# a hand-built dev cauldron\nexit 0\n' >"${H50c}/.cauldron/bin/cauldron-dev"; /bin/chmod +x "${H50c}/.cauldron/bin/cauldron-dev"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H50c}" run "" 0 --dry-run --replace-running --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    upgrade ${PBV} -> ${PBV2}:" && has "note       not compared: ${H50c}/.cauldron/bin/cauldron-dev (sha256 " && has "keeping the previous copies as .prev"; then
+    ok "50c: prod upgraded beside a hand-built cauldron-dev: rc 0, the dev binary named as not compared"
+else bad "50c: rc ${RC}" "${OUT}"; fi
+# A fresh prod beside a dev environment pinned at a from-source build.
+H50d="${T}/home50d"; PC50="$(printf 'ab12%.0s' 1 2 3)"; mkdir -p "${H50d}/.cauldron/data/dev"; printf '[services.threads]\nversion = "%s-release+dev"\n' "${PC50}" >"${H50d}/.cauldron/data/dev/env.toml"
+PATH="${T}/pbstub:${PATH}" EXEC_LOG=/dev/null RUN_HOME="${H50d}" run "" 0 --dry-run --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+if [[ ${RC} -eq 0 ]] && has "version    fresh install: no cauldron this install can name is installed in ${H50d}/.cauldron" && has "note       not compared: threads of environment 'dev' is pinned at ${PC50}-release+dev"; then
+    ok "50d: a fresh prod beside a dev environment on a from-source build: rc 0, the dev pin named as not compared"
+else bad "50d: rc ${RC}" "${OUT}"; fi
+# Kept: this environment's own piece it cannot name still refuses (43a), and a newer piece of another environment still does (47a).
 
 printf '\n== 27. an unset variable aborts install with rc != 0 (bash 3.2 + EXIT trap, REL-4.S5e)\n'
 # A copy with an unset variable read right before 4b's staging mkdir, where
