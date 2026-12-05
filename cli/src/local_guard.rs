@@ -568,7 +568,7 @@ mod tests {
         assert!(supports_local(&new) && !supports_local(&binary_of(&env, "old").unwrap()));
         let e = check_pin(&env, "old").unwrap_err().to_string();
         assert!(e.contains("REFUSED") && e.contains("2 thread(s)"), "{e}");
-        assert!(e.contains("cauldron --env t local-threads --to-claude") && e.contains("cauldron --env t pin threads old"), "{e}");
+        assert!(e.contains("cauldron --env t local-threads --resource claude_code") && e.contains("cauldron --env t pin threads old"), "{e}");
         check_pin(&env, "new").expect("a build with local support may be pinned");
     }
 

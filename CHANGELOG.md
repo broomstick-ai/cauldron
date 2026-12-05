@@ -21,8 +21,38 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 ### Not yet scheduled to a release
 
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.26, only an
+  the disable and trigger a fresh usage reading. Through 0.1.27, only an
   explicit enable clears it.
+
+## [0.1.27] — 2026-12-05
+
+An interface that holds the threads daemon's door key can now connect to a
+daemon that still serves clients without the key, once that daemon proves it
+holds the same key.
+
+### Changed
+
+- **A held door key is proved on an open door that offers the challenge.**
+  Some threads daemons run a transition stage: they still serve clients that
+  have no key (the welcome says `auth_required: false`) while they hold a key
+  and offer the v2 challenge beside it. Through 0.1.26 an interface holding
+  the key refused every such welcome ("says it needs no door key, but this
+  client holds one"), so it could not connect to that daemon at all, while
+  older interfaces without the key could. Now, when an open welcome offers the
+  challenge, a client holding the key answers it as it does at a closed door:
+  it proves the key without sending it, and checks the daemon's proof back
+  (`server_mac`) before it sends any request. A listener that cannot prove the
+  key is refused and gets nothing. An open welcome that offers **no**
+  challenge is still refused while a key is held, as before: that is an older
+  daemon, or not the daemon.
+  - Every client that speaks the door behaves the same way: the chat and
+    Cauldron interfaces' threads link (`tui`), the account pool's client, the
+    ripples runner's threads client, the `threads` CLI verbs that act through
+    the running daemon, `threads-stress`, and the threads board
+    (`threads-app`), which has its own copy of the exchange in Python.
+  - Nothing changes against the daemon this release ships with, whose door
+    is closed (`auth_required: true`, challenge, proof required), or for
+    clients that hold no key.
 
 ## [0.1.26] — 2026-12-05
 
@@ -3934,7 +3964,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.26...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.27...HEAD
+[0.1.27]: https://github.com/broomstick-ai/cauldron/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/broomstick-ai/cauldron/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/broomstick-ai/cauldron/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/broomstick-ai/cauldron/compare/v0.1.23...v0.1.24

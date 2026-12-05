@@ -125,7 +125,8 @@ fn is_nonce(s: &str) -> bool {
 /// writes the sentence, naming the address the caller dialled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorError {
-    /// The welcome says no key is needed, and this client holds one. A keyless
+    /// The welcome says no key is needed and offers no v2 challenge, and this
+    /// client holds one. A keyless
     /// daemon is older than the door key (0.1.17 is one) — or a listener pretending to be one so it can
     /// receive requests.
     KeylessListener,
@@ -327,6 +328,17 @@ mod keyed {
         }
     }
 
+    /// The v2 challenge a welcome offers, if it lists `proof-v2` (or lists no
+    /// methods) and carries one this build can read.
+    fn offered(welcome: &Value) -> Option<Challenge> {
+        if let Some(methods) = welcome.get("auth_methods").and_then(Value::as_array) {
+            if !methods.iter().any(|m| m.as_str() == Some(METHOD_PROOF)) {
+                return None;
+            }
+        }
+        welcome.get("challenge").cloned().and_then(|c| serde_json::from_value::<Challenge>(c).ok())
+    }
+
     /// **WHAT A CLIENT DOES WITH A WELCOME.** `key` is the door key (or configured
     /// secret) the client holds, if any.
     ///
@@ -334,9 +346,11 @@ mod keyed {
     ///   `auth`.
     /// * `Ok(Some(answer))`: send `answer.auth_frame(..)`, then check the ack with
     ///   [`Answer::check_ack`] before anything else.
-    /// * `Err`: close; nothing was sent. A held key with an open welcome is
-    ///   refused ([`DoorError::KeylessListener`]): a listener can claim to be
-    ///   keyless to receive the client's requests.
+    /// * `Err`: close; nothing was sent. A held key with an open welcome that
+    ///   offers NO v2 challenge is refused ([`DoorError::KeylessListener`]): a
+    ///   listener can claim to be keyless to receive the client's requests. An
+    ///   open welcome that offers one is answered like a closed one, and the
+    ///   listener must prove the key back before anything else is sent.
     pub fn respond(welcome: &Value, key: Option<&str>) -> Result<Option<Answer>, DoorError> {
         if welcome.get("type").and_then(Value::as_str) != Some("welcome") {
             return Err(DoorError::Unexpected(format!(
@@ -348,7 +362,17 @@ mod keyed {
         let key = key.filter(|k| !k.is_empty());
         match (required, key) {
             (false, None) => Ok(None),
-            (false, Some(_)) => Err(DoorError::KeylessListener),
+            // **AN OPEN DOOR THAT STILL OFFERS THE CHALLENGE**: a daemon in a
+            // transition stage serves keyless clients AND offers the v2
+            // challenge. Prove the key against it; the ack's `server_mac` is
+            // checked before any request, exactly as when the door is closed,
+            // so a listener that is not the daemon still gets nothing it can
+            // use. An open welcome with NO challenge is still refused: that is
+            // an older daemon, or not the daemon.
+            (false, Some(k)) => match offered(welcome) {
+                Some(challenge) => Answer::new(k, &challenge).map(Some).ok_or(DoorError::KeylessListener),
+                None => Err(DoorError::KeylessListener),
+            },
             (true, None) => Err(DoorError::NoKey),
             (true, Some(k)) => {
                 // Versioned: a door that lists its methods and not this one
@@ -381,6 +405,24 @@ mod tests {
     fn welcome(ch: &Challenge) -> Value {
         json!({"type":"welcome","proto":1,"daemon":"threads","daemon_version":"x","boot_id":"b",
                "auth_required":true,"challenge":ch})
+    }
+
+    #[test]
+    fn an_open_welcome_that_offers_the_challenge_is_proved_and_one_without_is_refused() {
+        let ch = Challenge::fresh();
+        let mut open = welcome(&ch);
+        open["auth_required"] = json!(false);
+        open["auth_methods"] = json!(["proof-v2", "key"]);
+        let a = respond(&open, Some(KEY)).unwrap().expect("an offered challenge is answered");
+        let f = a.auth_frame(json!({}));
+        assert!(verify_proof(KEY, &ch, &serde_json::from_value(f["proof"].clone()).unwrap()));
+        assert!(f.get("secret").is_none(), "the key itself is never sent");
+        // Keyless still connects; an open door with no challenge is still refused.
+        assert!(matches!(respond(&open, None), Ok(None)));
+        let bare = json!({"type":"welcome","auth_required":false,"auth_methods":["key"]});
+        assert!(matches!(respond(&bare, Some(KEY)), Err(DoorError::KeylessListener)));
+        let no_ch = json!({"type":"welcome","auth_required":false});
+        assert!(matches!(respond(&no_ch, Some(KEY)), Err(DoorError::KeylessListener)));
     }
 
     #[test]

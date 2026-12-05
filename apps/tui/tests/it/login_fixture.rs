@@ -26,6 +26,40 @@ pub fn fakes() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/login")
 }
 
+/// **WHERE A FIXTURE MAY PUT A SCRIPT THE FACE WILL RUN.** The face runs
+/// only a login script that passes `env::trust` (no directory on its path
+/// writable by group or others, `/private/tmp` included despite its sticky
+/// bit), so a copy under a `TMPDIR` in such a directory is refused before it
+/// starts, and the test then times out waiting for the script. The system's
+/// temporary directory when it passes; otherwise Cargo's own temporary
+/// directory for this target.
+pub fn trusted_scratch() -> PathBuf {
+    fn passes(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let uid = env::trust::current_uid();
+        let Ok(canonical) = std::fs::canonicalize(dir) else { return false };
+        [dir.to_path_buf(), canonical].iter().all(|p| {
+            p.ancestors().all(|a| match std::fs::metadata(a) {
+                Ok(m) => (m.uid() == 0 || Some(m.uid()) == uid) && m.mode() & 0o022 == 0,
+                Err(_) => false,
+            })
+        })
+    }
+    let tmp = std::env::temp_dir();
+    if passes(&tmp) {
+        return tmp;
+    }
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&target).unwrap();
+    assert!(
+        passes(&target),
+        "neither TMPDIR ({}) nor Cargo's target temporary directory ({}) passes the face's trust check for the login script",
+        tmp.display(),
+        target.display()
+    );
+    target
+}
+
 pub struct LoginFix {
     pub root: PathBuf,
     pub script: PathBuf,
@@ -38,7 +72,7 @@ pub struct LoginFix {
 impl LoginFix {
     pub fn new(tag: &str) -> LoginFix {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = trusted_scratch().join(format!(
             "login-fix-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)

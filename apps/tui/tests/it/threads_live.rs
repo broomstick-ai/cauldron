@@ -26,7 +26,7 @@ use tui::cauldron::render_to_text;
 use tui::cauldron::store::seed_dir;
 use tui::cauldron::threads::{self, Block, TFocus};
 
-use crate::fake::{Conn, Fake};
+use crate::fake::{Conn, Fake, FakeDoor};
 
 const AT: &str = "2026-10-30T11:00:00Z";
 const A: &str = "th-pinned-aaaa";
@@ -987,6 +987,60 @@ fn lm4_r3_f1_the_cauldron_face_presents_the_environments_door_key_and_its_thread
     assert_eq!(fake.authed(), before, "a wrong key was accepted");
     assert!(fake.unauthed() >= 1, "the face did not try the door");
     assert!(!s.contains(B_NAME), "threads drawn without the key:\n{s}");
+}
+
+// ── 0.1.27: a key held, and a daemon that still serves keyless clients ────
+
+/// **AN OPEN DOOR THAT OFFERS THE CHALLENGE IS PROVED; ONE WITHOUT IS NOT.**
+/// A daemon in a transition stage serves keyless clients (`auth_required:
+/// false`, a bearer on the welcome) while it holds a key and offers the v2
+/// challenge. The BUILT face holding the key, as a Threads dump, against
+/// four doors:
+/// (i) open, challenge offered, the daemon proves back: connects and draws;
+/// (ii) open, challenge offered, a WRONG proof back: refused after its own
+///     proof, before any request — the fake logs none;
+/// (iii) open, no challenge: refused as before, nothing sent at all;
+/// (iv) closed (the released daemon's door): unchanged, connects.
+#[test]
+fn an_open_welcome_offering_the_challenge_is_proved_both_ways_and_one_without_is_refused() {
+    const KEY: &str = "5f1e0c9a7b3d2e4f6a8b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f";
+    let rt = rt();
+    let run = |door: FakeDoor| {
+        let conn = || Conn { key: Some(KEY.into()), door, ..serving() };
+        let fake = rt.block_on(Fake::start(vec![conn(), conn(), conn(), conn()]));
+        let root = root_declaring(fake.port);
+        let home = home();
+        let key_file = env::door_keys::threads_key_path(&env_in(&root));
+        std::fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+        std::fs::write(&key_file, KEY).unwrap();
+        let out = dump_threads(&root, &home, Some(fake.port), fake.port);
+        assert_eq!(out.status.code(), Some(0), "{door:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+        (fake, String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    // (i) open + challenge + the right proof back: proved both ways, drawn.
+    let (fake, s) = run(FakeDoor::OpenProving);
+    assert!(fake.authed() >= 1, "(i) the face never proved the key on an open door that offered the challenge:\n{s}");
+    assert!(s.contains("Recent") && s.contains(B_NAME), "(i) the Threads tab did not connect:\n{s}");
+    assert!(!s.contains("threads is down"), "(i) {s}");
+
+    // (ii) open + challenge + a WRONG proof back: the face proved itself,
+    // then refused the listener — no request reached it.
+    let (fake, s) = run(FakeDoor::OpenWrongServerMac);
+    assert!(fake.authed() >= 1, "(ii) the face did not try the door:\n{s}");
+    assert!(fake.log().is_empty(), "(ii) requests reached a listener that could not prove the key: {:?}", fake.log());
+    assert!(!s.contains(B_NAME), "(ii) threads drawn from an unproved listener:\n{s}");
+
+    // (iii) open + NO challenge: refused as before, and nothing was sent.
+    let (fake, s) = run(FakeDoor::OpenNoChallenge);
+    assert!(fake.connections() >= 1, "(iii) the face never dialled:\n{s}");
+    assert_eq!((fake.authed(), fake.unauthed()), (0, 0), "(iii) an auth frame reached a door that offered no challenge");
+    assert!(fake.log().is_empty(), "(iii) requests reached a keyless listener: {:?}", fake.log());
+    assert!(!s.contains(B_NAME), "(iii) {s}");
+
+    // (iv) the closed door, as released: unchanged.
+    let (fake, s) = run(FakeDoor::Closed);
+    assert!(fake.authed() >= 1 && s.contains(B_NAME), "(iv) the closed door no longer connects:\n{s}");
 }
 
 // ── REL-6b: tool-call detail, and in-process (Task) subagents ──────────────

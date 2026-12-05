@@ -70,7 +70,9 @@ fn daemon() -> Daemon {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     keychain::install();
     fake_login::install_identity_seam();
-    let tmp = tempfile::tempdir().unwrap();
+    // The daemon's data dir holds the `add-account` the face runs, so it
+    // must pass the face's trust check: see `trusted_scratch`.
+    let tmp = tempfile::tempdir_in(crate::login_fixture::trusted_scratch()).unwrap();
     let home = tmp.path().to_path_buf();
     let kc = fake_login::keychain_at(&home);
     std::fs::create_dir_all(home.join("scripts")).unwrap();

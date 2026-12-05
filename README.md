@@ -220,6 +220,9 @@ your dumps into records:
   model the `inference` service registered, with no Claude account, its
   tools in a deny-by-default sandbox; the threads daemon's door needs a
   key. Going back to an older release leaves local threads refused there.
+- 0.1.27: an interface holding the door key connects to a threads daemon
+  that still lets clients in without the key, once that daemon proves it
+  holds the same key; a daemon that cannot prove it is refused.
 
 cauldron has three parts:
 
@@ -309,16 +312,16 @@ From 0.1.15, each release on GitHub carries two files: the bundle
 terminal UI, the `threads` daemon, the `mcp` service, from 0.1.17 the
 `inference` and `ripples` services, their declarations and the installer)
 and `SHA256SUMS`, its checksum. Download both with `curl`,
-check the checksum, unpack, and install (the commands are for 0.1.26;
+check the checksum, unpack, and install (the commands are for 0.1.27;
 change the version for another release):
 
 ```sh
 mkdir cauldron-download && cd cauldron-download
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.26/cauldron-0.1.26-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.26/SHA256SUMS
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.27/cauldron-0.1.27-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.27/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-tar -xzf cauldron-0.1.26-aarch64-apple-darwin.tar.gz
-cauldron-0.1.26-aarch64-apple-darwin/install --prebuilt cauldron-0.1.26-aarch64-apple-darwin.tar.gz
+tar -xzf cauldron-0.1.27-aarch64-apple-darwin.tar.gz
+cauldron-0.1.27-aarch64-apple-darwin/install --prebuilt cauldron-0.1.27-aarch64-apple-darwin.tar.gz
 ```
 
 `shasum -a 256 -c SHA256SUMS` must print `OK` for the tarball. The installer

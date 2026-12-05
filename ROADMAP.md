@@ -130,6 +130,11 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   in a deny-by-default sandbox that reaches only the model's port. The
   threads daemon's door needs a key, proved and never sent. Going back to
   an older release leaves local threads refused there, never run on Claude.
+- **0.1.27: a held door key is proved on an open door**: an interface
+  holding the threads daemon's door key connects to a daemon that still
+  serves clients without the key but offers the challenge, proving the key
+  without sending it and checking the daemon's proof before any request; a
+  daemon that offers no challenge, or cannot prove the key, is refused.
 
 ## Next
 

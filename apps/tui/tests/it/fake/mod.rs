@@ -84,6 +84,9 @@ pub struct Conn {
     /// does once it has minted one (`auth_required`, a v2 challenge). A face
     /// that proves it is answered; one that does not is refused and closed.
     pub key: Option<String>,
+    /// How a keyed connection's door stands (see [`FakeDoor`]); only read
+    /// when `key` is set. The default is the closed door above.
+    pub door: FakeDoor,
     /// DF1i F1: frames pushed after a `shapes/{shape}/subscribe` whose
     /// `key` is this one (`None`: keyless) — a pool's membership, or one
     /// thread's row when the face holds it. `(shape, key, frame)`.
@@ -107,11 +110,30 @@ impl Default for Conn {
             hang: Vec::new(),
             after: Vec::new(),
             key: None,
+            door: FakeDoor::Closed,
             on_subscribe: Vec::new(),
             lists: false,
             stream: None,
         }
     }
+}
+
+/// **HOW A KEYED FAKE'S DOOR STANDS.** `Closed` is the released daemon's
+/// door (`auth_required`, a v2 challenge, a proof required). The `Open*`
+/// doors play a daemon that still serves keyless clients (`auth_required:
+/// false`, a bearer on the welcome) while it holds a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FakeDoor {
+    #[default]
+    Closed,
+    /// Open, offering the v2 challenge; a proof is answered with the right
+    /// `server_mac`.
+    OpenProving,
+    /// Open, offering the v2 challenge; a proof is answered `ok` but with a
+    /// WRONG `server_mac` — a listener that cannot prove it holds the key.
+    OpenWrongServerMac,
+    /// Open, and NO challenge: an older daemon, or not the daemon.
+    OpenNoChallenge,
 }
 
 impl Conn {
@@ -494,18 +516,31 @@ async fn serve(
     // parse" }` and breaks the session — so a fake missing a required field
     // never reaches `shapes/list` at all. `proto` and `daemon` are the two this
     // fake was not sending, and their absence masked every other finding.
-    let challenge = script.key.as_ref().map(|_| shapewire::door::Challenge::fresh());
+    let open = script.door != FakeDoor::Closed;
+    let challenge = script
+        .key
+        .as_ref()
+        .filter(|_| script.door != FakeDoor::OpenNoChallenge)
+        .map(|_| shapewire::door::Challenge::fresh());
     let mut welcome = json!({
         "type": "welcome",
         "proto": 1,
         "daemon": "threads",
         "boot_id": script.boot_id,
-        "auth_required": script.key.is_some(),
+        "auth_required": script.key.is_some() && !open,
         "daemon_version": "fake",
     });
+    if script.key.is_some() && open {
+        welcome["bearer"] = json!("fake-open-bearer");
+        welcome["auth_methods"] = json!([shapewire::door::METHOD_KEY]);
+    }
     if let Some(c) = &challenge {
         welcome["challenge"] = json!(c);
-        welcome["auth_methods"] = json!([shapewire::door::METHOD_PROOF]);
+        welcome["auth_methods"] = if open {
+            json!([shapewire::door::METHOD_PROOF, shapewire::door::METHOD_KEY])
+        } else {
+            json!([shapewire::door::METHOD_PROOF])
+        };
     }
     if sink.send(Message::Text(welcome.to_string())).await.is_err() {
         return;
@@ -522,8 +557,11 @@ async fn serve(
         match proof {
             Some(p) if shapewire::door::verify_proof(key, c, &p) => {
                 shared.lock().unwrap().authed += 1;
-                let ack = json!({"type": "auth_ack", "ok": true, "bearer": "fake-bearer",
-                    "server_mac": shapewire::door::server_mac(key, &c.server_nonce, &p.client_nonce)});
+                let mut server_mac = shapewire::door::server_mac(key, &c.server_nonce, &p.client_nonce);
+                if script.door == FakeDoor::OpenWrongServerMac {
+                    server_mac = shapewire::door::server_mac(&key.replace('5', "6"), &c.server_nonce, &p.client_nonce);
+                }
+                let ack = json!({"type": "auth_ack", "ok": true, "bearer": "fake-bearer", "server_mac": server_mac});
                 if sink.send(Message::Text(ack.to_string())).await.is_err() {
                     return;
                 }

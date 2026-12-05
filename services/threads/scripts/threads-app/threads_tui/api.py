@@ -291,8 +291,20 @@ class Api:
         # exchange as `shapewire::door`): the welcome carries a challenge, this
         # board answers with an HMAC, and the daemon proves it holds the key
         # back before anything else is sent.
+        # An OPEN welcome (a daemon that still serves keyless clients) that
+        # offers the challenge is proved exactly like a closed one; an open
+        # welcome with no challenge is refused while a key is held.
         _, _, secret = endpoint.daemon_endpoint()
-        if not welcome.get("auth_required"):
+        challenge = welcome.get("challenge") or {}
+        server_nonce = challenge.get("server_nonce") or ""
+        methods = welcome.get("auth_methods")
+        offered = not (
+            (isinstance(methods, list) and "proof-v2" not in methods)
+            or challenge.get("v") != 2
+            or challenge.get("alg") != "hmac-sha256"
+            or len(server_nonce) != 64
+        )
+        if not welcome.get("auth_required") and not (secret and offered):
             if secret:
                 raise DaemonUnavailable(
                     "the listener says it needs no door key, but this board holds one; "
@@ -305,15 +317,7 @@ class Api:
                     "the daemon requires a shared secret; set THREADS_SECRET "
                     "(or `secret` in the threads config) and relaunch"
                 )
-            challenge = welcome.get("challenge") or {}
-            server_nonce = challenge.get("server_nonce") or ""
-            methods = welcome.get("auth_methods")
-            if (
-                (isinstance(methods, list) and "proof-v2" not in methods)
-                or challenge.get("v") != 2
-                or challenge.get("alg") != "hmac-sha256"
-                or len(server_nonce) != 64
-            ):
+            if not offered:
                 raise DaemonUnavailable(
                     "the listener asked for the door key in plain form and offered no v2 "
                     "challenge; this board never sends the key itself, so nothing was sent"
