@@ -4393,3 +4393,43 @@ fn x3_the_unlink_refusal_prints_a_way_out_that_works() {
     // The new record keeps the old one's state (U12i Y2: it dropped it).
     assert_eq!(new["state"], old["state"], "{old} {new}");
 }
+
+// ------------------------------------------------------------------ X12
+
+/// Issue #26 (records drawn from a removed dump): after `dump-remove`, the
+/// records a ripple drew from the dump are still listed by the dump's id
+/// and rejected in one decision; a rejected record keeps its text. This is
+/// what the plugin README's "Removing a dump" says to do.
+#[test]
+fn x12_a_removed_dumps_records_are_found_and_rejected_by_its_id() {
+    let s = Scratch::new("x12", &["a"]);
+    let regions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../claude-code/cauldron/regions.example.json");
+    let o = s.run(&["soup", "import", regions.to_str().unwrap(), "--env", "dev", "--cauldron", "a", "--remint"], &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let dm = s.dump("a", "a dump that held something it must not");
+    let ids = crate::ripples::ripple_write(&s.soup("a"), "run-x", &dm, "sonnet", &[("idea", "drawn from the dump", "one"), ("task", "also drawn from it", "two")]);
+    let by_dump = |s: &Scratch| -> Value {
+        let o = s.run(&["ripples", "review", "--dump", &dm, "--env", "dev", "--cauldron", "a"], &[]);
+        assert_eq!(o.rc, 0, "{}", o.err);
+        o.json()
+    };
+    assert_eq!(by_dump(&s)["counts"]["unreviewed"], json!(2));
+    let o = s.run(&["soup", "dump-remove", &dm, "--env", "dev", "--cauldron", "a", "--yes"], &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let d = s.dumps("a").into_iter().find(|d| d["id"] == json!(dm)).expect("the tombstone");
+    assert_eq!(d["state"], json!("removed"), "{d}");
+    // Still found by the dump's id.
+    let q = by_dump(&s);
+    assert_eq!(q["counts"]["unreviewed"], json!(2), "{q}");
+    // Rejected in one decision, through the service.
+    s.grant("a");
+    let svc = Service::start(&s);
+    let o = s.on_tty(&["ripples", "reject", "--dump", &dm, "--env", "dev", "--cauldron", "a", "--reason", "its dump was removed"], &[svc.pid()], None);
+    assert_eq!(o.rc, 0, "{}", o.out);
+    svc.stop();
+    assert_eq!(by_dump(&s)["counts"]["unreviewed"], json!(0));
+    for (id, body) in ids.iter().zip(["one", "two"]) {
+        let r = s.get("a", id);
+        assert_eq!((r["rejected"].clone(), r["body"].clone()), (json!(true), json!(body)), "{r}");
+    }
+}

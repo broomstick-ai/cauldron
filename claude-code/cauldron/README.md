@@ -693,10 +693,20 @@ that came from a dump can cite it: `meta.cites: [{"kind": "dump", "id": "DM-3"}]
   the same bytes, the blob is kept and that dump is named
   (`same_bytes_in`): remove it too. Copies made elsewhere (a backup, a
   cauldron put away with `cauldron remove`) are not touched, and neither are
-  the records a ripple drew from the dump (find them by their cite,
-  `{"kind": "dump", "id": "DM-<n>"}` in `meta.cites`, and supersede any you
-  do not want) nor the threads service's copy of each ripple call's prompt
-  and answer. Treat a secret that was dumped as exposed, and change it.
+  the records drawn from the dump nor the threads service's copy of each
+  ripple call's prompt and answer. Treat a secret that was dumped as
+  exposed, and change it.
+
+  The records a ripple drew from the dump are still found by the dump's id
+  once it is removed: `cauldron ripples review --dump DM-<n> --env <env>
+  --cauldron <cauldron>` lists the ones waiting for review, and `cauldron
+  ripples reject --dump DM-<n> --env <env> --cauldron <cauldron> --reason
+  "<why>"` rejects them in one decision (a decision goes through the `mcp`
+  service, so make it after step 3; an approved record is not rejected
+  until it is unapproved). A rejected record is kept, with its text, and
+  left out of the normal reads; nothing removes a record from the soup.
+  Records a session wrote from the dump are found by their cite, `{"kind":
+  "dump", "id": "DM-<n>"}` in `meta.cites`: supersede any you do not want.
 
   A removal runs in two phases. It first marks the dump `removing`, and from
   then on nothing reads its content. It then erases, and only once the

@@ -213,6 +213,9 @@ your dumps into records:
   records stay readable, and merge and undo work across versions. A second
   version is permanent for that soup: 0.1.23 and earlier can no longer
   write to it.
+- 0.1.25: notes only: what stopping a turn stops (issue #13), what to do
+  with records drawn from a removed dump (issue #26), and two corrections
+  of earlier notes.
 
 cauldron has three parts:
 
@@ -300,16 +303,16 @@ From 0.1.15, each release on GitHub carries two files: the bundle
 terminal UI, the `threads` daemon, the `mcp` service, from 0.1.17 the
 `inference` and `ripples` services, their declarations and the installer)
 and `SHA256SUMS`, its checksum. Download both with `curl`,
-check the checksum, unpack, and install (the commands are for 0.1.24;
+check the checksum, unpack, and install (the commands are for 0.1.25;
 change the version for another release):
 
 ```sh
 mkdir cauldron-download && cd cauldron-download
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.24/cauldron-0.1.24-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.24/SHA256SUMS
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.25/cauldron-0.1.25-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.25/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-tar -xzf cauldron-0.1.24-aarch64-apple-darwin.tar.gz
-cauldron-0.1.24-aarch64-apple-darwin/install --prebuilt cauldron-0.1.24-aarch64-apple-darwin.tar.gz
+tar -xzf cauldron-0.1.25-aarch64-apple-darwin.tar.gz
+cauldron-0.1.25-aarch64-apple-darwin/install --prebuilt cauldron-0.1.25-aarch64-apple-darwin.tar.gz
 ```
 
 `shasum -a 256 -c SHA256SUMS` must print `OK` for the tarball. The installer
@@ -3186,6 +3189,16 @@ This is an early release. These are known:
   Mesh, Soup and Bus views and some Config views. The Threads tab, Status →
   Tokens and the threads face (`cauldron tui --chat`) are wired to the live
   threads daemon, and the Ledger reads the environment's own data.
+- **Stopping a turn stops its process group, not every descendant.** Each
+  turn's `claude` is started as the leader of its own process group. When
+  the threads daemon stops a turn (you cancel it, a budget or usage limit
+  stops it, its output stalls), it sends the whole group SIGTERM and,
+  after a grace window (3 seconds; `THREADS_KILL_GRACE_MS`, in
+  milliseconds), SIGKILL. That reaches the shells, tools and MCP helpers
+  `claude` started. A descendant that leaves the group, by calling `setsid`
+  or daemonising itself, is not reached and keeps running; no test covers
+  that case. `THREADS_TEARDOWN=child_only` signals `claude` alone and is
+  kept only as a comparison.
 - **Cluster seeding runs a local stand-in.** The model-backed seeding call needs
   a `type-one` tool that this release does not include. Without it, cauldron
   seeds a new cluster by matching words between your boundary and the

@@ -21,8 +21,45 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 ### Not yet scheduled to a release
 
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.24, only an
+  the disable and trigger a fresh usage reading. Through 0.1.25, only an
   explicit enable clears it.
+
+## [0.1.25] — 2026-12-04
+
+Two notes for issues #13 and #26, and two corrections of earlier notes.
+Documentation and tests; no behaviour changes.
+
+### Documented
+
+- **README: what stopping a turn stops (issue #13).** Known limitations
+  now says that a stopped turn's whole process group is signalled (SIGTERM,
+  then SIGKILL after the grace window), and that a descendant which leaves
+  the group (`setsid`, a daemon) is not reached. Documentation only; the
+  teardown is unchanged.
+- **Plugin README: what to do with records drawn from a removed dump
+  (issue #26).** "Removing a dump" now says that the records a ripple drew
+  from it are still listed by the dump's id (`cauldron ripples review
+  --dump DM-<n>`) and rejected in one decision (`cauldron ripples reject
+  --dump DM-<n>`), that a rejected record keeps its text, and that records
+  a session wrote are found by their cite. A new test proves it on a
+  removed dump. No behaviour changes.
+
+### Corrected
+
+- **A merged copy of a record reports its source's grammar version.**
+  0.1.24's notes say a copy a merge carries "lands under the target's
+  current version". It is stamped with that version, but its
+  `schema_version` (in `soup get`, `soup nodes`, `soup search` and their
+  MCP tools) is the version it was written under in the source; the
+  target's version is in `merged.stamped_version`, and the source's also
+  in `meta.merged_from`. So a copy of a version-1 record merged into a
+  soup at version 2 reads `schema_version: 1`. 0.1.24's "Telling versions
+  apart" entry and the README say so; only the summary read otherwise.
+- **ROADMAP no longer says a new thread can run on local inference.** Its
+  0.1.22 entry said new threads choose "the Claude accounts, or local
+  inference when the daemon has models registered". No published release
+  runs a thread on local inference (0.1.24's notes say so); threads on a
+  local model stay under Next.
 
 ## [0.1.24] — 2026-12-02
 
@@ -3519,7 +3556,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.24...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.25...HEAD
+[0.1.25]: https://github.com/broomstick-ai/cauldron/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/broomstick-ai/cauldron/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/broomstick-ai/cauldron/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/broomstick-ai/cauldron/compare/v0.1.21...v0.1.22

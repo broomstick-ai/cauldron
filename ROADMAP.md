@@ -99,9 +99,8 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
 - **0.1.22: the interface release** (issue #29): a cauldron's Threads tab
   lists that cauldron's own threads, a page at a time from the threads
   daemon's `threads/cauldron-list`, with an Unassigned band for the rest,
-  and starts new threads there, choosing where each runs (the Claude
-  accounts, or local inference when the daemon has models registered) and
-  its model; one tab bar, the settings pages under Settings, permissions
+  and starts new threads there on the Claude accounts, with their model
+  (no release runs a thread on local inference: see Next); one tab bar, the settings pages under Settings, permissions
   global with a per-cauldron override; the Cauldron tab shows the
   environment's soups read-only; and the daemon catches a slow interface up
   with only the rows it missed, so a burst no longer stalls it.
@@ -117,6 +116,11 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   undo work across versions. The first second version moves that soup's
   spine to schema 2 for good, so 0.1.23 and earlier can no longer write to
   it; `grammar add` says so and asks first.
+- **0.1.25: notes for issues #13 and #26**: what stopping a turn stops (its
+  process group, not a descendant that left it), and how to find and reject
+  the records drawn from a removed dump; two corrections of earlier notes
+  (a merged copy's `schema_version` is its source's; no release runs a
+  thread on local inference).
 
 ## Next
 

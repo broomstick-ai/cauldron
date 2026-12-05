@@ -1721,7 +1721,7 @@ impl Service {
 /// whenever the workspace version is not this constant, so every release
 /// bump makes someone check rv3 and rv4 against the new relation and move
 /// it.
-const OLDER_SERVICE_TESTS_CHECKED_AT: &str = "0.1.24";
+const OLDER_SERVICE_TESTS_CHECKED_AT: &str = "0.1.25";
 
 #[test]
 fn rv0_the_older_service_tests_were_checked_against_the_workspace_version() {

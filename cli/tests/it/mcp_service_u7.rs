@@ -250,11 +250,22 @@ fn run_old(s: &Scratch, old: &Path, args: &[&str]) -> Out {
 }
 
 /// **A published release's `mcp` service on a soup with two versions**
-/// (`CAULDRON_OLD_MCP`, the real 0.1.20 or 0.1.19 `cauldron-mcp`): a write
-/// through it is refused, and nothing in the soup changes; a read through it
-/// answers each record exactly as this build stores it (less the
-/// `schema_version` it does not know), or refuses; this build then reads and
-/// writes everything.
+/// (`CAULDRON_OLD_MCP`). Which answer is right depends on the release, and
+/// the test asks it first, reading only: a service whose `soup_get` reports
+/// `schema_version` knows grammar versions (0.1.24 and later).
+/// - **Before grammar versions** (0.1.19 to 0.1.23): a write through it is
+///   refused, and nothing in the soup changes; a read through it answers each
+///   record exactly as this build stores it (less the `schema_version` it
+///   does not know), or refuses.
+/// - **From 0.1.24** (it knows versions): a write is judged by the current
+///   version, so a workspace task lands and a book holding the retired
+///   `year` is refused `retired-field`; a read answers each record exactly as
+///   this build reads it, `schema_version` included.
+///
+/// In both cases this build then reads and writes everything. (Until 0.1.25
+/// the test expected the refusal from every older service, so it went red
+/// whenever the previous release was 0.1.24 or later, which behaves
+/// correctly.)
 // RED: a soup left at spine schema 1 after a version — the older service
 // lands the task under rules it cannot see.
 #[test]
@@ -279,20 +290,30 @@ fn u7_the_real_older_service_on_a_two_version_soup_writes_nothing_and_reads_trut
     let before = fingerprint();
     s.grant("kb");
     let svc = Service::start_bin(&s, Path::new(&old));
-    let r = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [task("t", "A task through the old door")]}));
-    assert_eq!(r["isError"], json!(true), "the older service writes nothing to a versioned soup: {r}");
     let g = svc.call(&s, "soup_get", json!({"cauldron": "kb", "ids": ["BK-1", "BK-2"]}));
-    if g["isError"] != json!(true) {
-        let g: Value = serde_json::from_str(g["content"][0]["text"].as_str().unwrap()).unwrap();
-        for r in g["records"].as_array().into_iter().flatten() {
+    let read: Option<Value> = (g["isError"] != json!(true)).then(|| serde_json::from_str(g["content"][0]["text"].as_str().unwrap()).unwrap());
+    let knows_versions = read.as_ref().is_some_and(|g| g["records"].as_array().into_iter().flatten().any(|r| r.get("schema_version").is_some()));
+    let r = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [task("t", "A task through the old door")]}));
+    if knows_versions {
+        assert_ne!(r["isError"], json!(true), "a service that knows versions judges the write by the current one: {r}");
+        let retired = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [{"id": "b", "type": "book", "handle": "Old habits", "year": 2001}]}));
+        assert!(retired.to_string().contains("retired-field"), "a retired field is refused, naming it: {retired}");
+        for r in read.as_ref().unwrap()["records"].as_array().into_iter().flatten() {
+            assert_eq!(*r, by_id(&ours, r["id"].as_str().unwrap()), "the service reads the record as this build does");
+        }
+    } else {
+        assert_eq!(r["isError"], json!(true), "an older service, without grammar versions, writes nothing to a versioned soup: {r}");
+        for r in read.as_ref().map(|g| g["records"].as_array().cloned().unwrap_or_default()).unwrap_or_default() {
             let mut mine = by_id(&ours, r["id"].as_str().unwrap());
             mine.as_object_mut().unwrap().remove("schema_version");
             mine.as_object_mut().unwrap().remove("retired_names");
-            assert_eq!(*r, mine, "the older service reads the record as stored");
+            assert_eq!(r, mine, "the older service reads the record as stored");
         }
     }
     svc.stop();
-    assert_eq!(fingerprint(), before, "nothing was written");
+    if !knows_versions {
+        assert_eq!(fingerprint(), before, "nothing was written");
+    }
     let o = s.import("kb", &s.write("t2.json", &json!([task("t", "Written by this build")])), &["--remint"], &[]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
 }
