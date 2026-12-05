@@ -118,6 +118,7 @@ fn capped_grammar() -> PoolGrammar {
         version: 1,
         node_types,
         edge_kinds,
+        renamed: Default::default(),
     }
 }
 

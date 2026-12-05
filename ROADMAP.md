@@ -110,6 +110,13 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   environment's binary and pins; a downgrade, or an installed build it
   cannot name, is refused unless `--allow-downgrade` is given, and the dry
   run gives the same answer.
+- **0.1.24: versions for a user grammar** (issue #28): a registered
+  grammar takes a next version that adds names freely and renames or
+  retires them only through an explicit mapping; no record is rewritten,
+  older records stay readable, a retired name stays reserved, and merge and
+  undo work across versions. The first second version moves that soup's
+  spine to schema 2 for good, so 0.1.23 and earlier can no longer write to
+  it; `grammar add` says so and asks first.
 
 ## Next
 

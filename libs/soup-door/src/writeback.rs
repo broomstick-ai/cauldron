@@ -70,6 +70,16 @@ pub const IGNORED: &[Key] = &[
         why: "how many edges arrive at the record when `edges_in` lists only the first ones",
     },
     Key {
+        key: "schema_version",
+        on: "*",
+        why: "the version of its grammar a user grammar's record was written under (reads add it to those records only); a write is always judged by, and stamped with, the pool's current version, so it is dropped. Every grammar reserves the name",
+    },
+    Key {
+        key: "retired_names",
+        on: "*",
+        why: "the names a user grammar's record holds that the pool's current version retired (reads add it to those records only); a write never sets them, so it is dropped. Every grammar reserves the name",
+    },
+    Key {
         key: "pool",
         on: "*",
         why: "the pool a read found a user grammar's record in (reads add it to those records only); a write sends every record to its pool by its type, so it is dropped. A user grammar cannot declare a field `pool` (reserved), and no built-in type has one",

@@ -52,7 +52,7 @@ fn region_grammar() -> PoolGrammar {
     edge_kinds.insert("rejected_by".to_string(), EdgeKindDef::local("note", "region"));
     edge_kinds.insert("links".to_string(), EdgeKindDef::local("note", "note"));
     edge_kinds.insert("supersedes".to_string(), EdgeKindDef::local("note", "note"));
-    PoolGrammar { pool: PoolName::new(RP), kind: PoolKind::new("regions"), version: 1, node_types, edge_kinds }
+    PoolGrammar { pool: PoolName::new(RP), kind: PoolKind::new("regions"), version: 1, node_types, edge_kinds, renamed: Default::default() }
 }
 
 fn fresh(dir: &Path) -> Cauldron {

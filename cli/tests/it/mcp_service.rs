@@ -1721,7 +1721,7 @@ impl Service {
 /// whenever the workspace version is not this constant, so every release
 /// bump makes someone check rv3 and rv4 against the new relation and move
 /// it.
-const OLDER_SERVICE_TESTS_CHECKED_AT: &str = "0.1.23";
+const OLDER_SERVICE_TESTS_CHECKED_AT: &str = "0.1.24";
 
 #[test]
 fn rv0_the_older_service_tests_were_checked_against_the_workspace_version() {
@@ -3090,14 +3090,14 @@ fn u1_a_user_grammar_is_registered_by_the_owner_and_its_records_are_written_and_
     assert!(rules.contains(&"kind_needs_hyphen".into()) && rules.contains(&"handle_required".into()), "{rules:?}");
 
     // The owner act.
-    let o = s.run(&["soup", "grammar", "add", f, "--env", "dev", "--cauldron", "kb"], &[]);
+    let o = s.run(&["soup", "grammar", "add", "--yes", f, "--env", "dev", "--cauldron", "kb"], &[]);
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(o.err.contains("REFUSED: registering a grammar is the owner's act") && o.err.contains("owner-acts open --only grammar"), "{}", o.err);
     assert!(!s.soup("kb").join("reading-list.db").exists(), "nothing was added");
-    let o = s.run_with(&["soup", "grammar", "add", f, "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", f, "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     assert_eq!((o.json()["outcome"].clone(), o.json()["by"].clone()), (json!("added"), json!("agent")));
-    let again = s.run_with(&["soup", "grammar", "add", f, "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let again = s.run_with(&["soup", "grammar", "add", "--yes", f, "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(again.json()["outcome"], "already-added", "{}", again.out);
 
     // Written and read through the command line.
@@ -3150,7 +3150,7 @@ fn u1_a_user_grammar_is_registered_by_the_owner_and_its_records_are_written_and_
     let ff = s.write("film.grammar.json", &films);
     // (Sent to the service, which takes an agent's add only where the
     // owner's persisted setting opens `grammar`: the variable alone does not.)
-    let o = s.run_with(&["soup", "grammar", "add", ff.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &pids, &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", ff.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &pids, &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(o.err.contains("holds cauldron `kb`'s soup") && o.err.contains("owner_act_closed") && !o.err.contains("mcp revoke"), "{}", o.err);
     assert!(!s.soup("kb").join("film-list.db").exists());
@@ -3162,6 +3162,16 @@ fn u1_a_user_grammar_is_registered_by_the_owner_and_its_records_are_written_and_
 /// `ws` as before, refuses a user record as a type `ws` does not know, and
 /// answers a user id missing; nothing of the user pool is lost, and this
 /// build reads every record afterwards.
+/// Does a published release, by its version (`0.1.N`, or `cauldron 0.1.N
+/// (…)`), route user grammars' records (0.1.20 and later)? 0.1.17 to 0.1.19
+/// refuse them as types the workspace does not know.
+fn routes_user_grammars(version: &str) -> bool {
+    let v = version.split_whitespace().find(|w| w.starts_with("0.")).unwrap_or(version);
+    let mut it = v.split('.').map(|n| n.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().unwrap_or(0));
+    let (major, minor, patch) = (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0));
+    (major, minor, patch) >= (0, 1, 20)
+}
+
 #[test]
 fn u1_the_real_older_service_refuses_user_records_and_corrupts_nothing() {
     let Some(old) = std::env::var_os("CAULDRON_OLD_MCP") else {
@@ -3171,7 +3181,7 @@ fn u1_the_real_older_service_refuses_user_records_and_corrupts_nothing() {
     let s = Scratch::new("u1old", &["kb"]);
     let file = s.0.join("reading-list.grammar.json");
     std::fs::write(&file, READING_LIST).unwrap();
-    let o = s.run_with(&["soup", "grammar", "add", file.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", file.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let batch = s.write(
         "books.json",
@@ -3183,18 +3193,26 @@ fn u1_the_real_older_service_refuses_user_records_and_corrupts_nothing() {
     assert_eq!(s.import("kb", &batch, &[], &[]).rc, 0);
     s.grant("kb");
     let svc = Service::start_bin(&s, Path::new(&old));
+    // 0.1.20 and later route user records (and write them under the pin);
+    // earlier releases refuse them. Either way nothing is lost.
+    let routes = routes_user_grammars(&svc.server_version(&s));
     let r = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [{"id": "b", "type": "book", "state": "read", "handle": "Through the old door"}]}));
-    assert_eq!(r["isError"], json!(true), "{r}");
+    assert_eq!(r["isError"] == json!(true), !routes, "{r}");
     let r = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [task("t", "A task through the old door")]}));
     assert_ne!(r["isError"], json!(true), "{r}");
     let g = svc.call(&s, "soup_get", json!({"cauldron": "kb", "ids": ["BK-1"]}));
     let g: Value = serde_json::from_str(g["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(g["missing"], json!(["BK-1"]), "{g}");
+    if routes {
+        assert_eq!(g["records"][0]["id"], json!("BK-1"), "{g}");
+    } else {
+        assert_eq!(g["missing"], json!(["BK-1"]), "{g}");
+    }
     svc.stop();
     let got = s.run(&["soup", "get", "BK-1", "T-1", "--env", "dev", "--cauldron", "kb"], &[]).json();
     assert_eq!(got["records"].as_array().unwrap().len(), 2, "{got}");
     let list = s.run(&["soup", "grammar", "list", "--env", "dev", "--cauldron", "kb"], &[]).json();
-    assert!(list["pools"].as_array().unwrap().iter().any(|p| p["pool"] == "reading-list" && p["nodes"] == 1), "{list}");
+    let held = if routes { 2 } else { 1 };
+    assert!(list["pools"].as_array().unwrap().iter().any(|p| p["pool"] == "reading-list" && p["nodes"] == held), "{list}");
 }
 
 #[path = "mcp_service_u2.rs"]
@@ -3202,3 +3220,6 @@ mod u2;
 
 #[path = "mcp_service_u3.rs"]
 mod u3;
+
+#[path = "mcp_service_u7.rs"]
+mod u7;

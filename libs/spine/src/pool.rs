@@ -140,6 +140,44 @@ pub struct Pool {
 /// The busy timeout matters here in its own right: two pool handles on the
 /// SAME file are exactly the contention the count-cell commutativity proof
 /// needs (N >= 2 or not proven).
+/// **A user pool's pins after its first** (`crate::user_versions`):
+/// insert-only, one row per version, made the first time the pool takes a
+/// second version. The newest row is the pool's pin; `pool_meta` keeps the
+/// first pin as it was written (an older release reads that one).
+pub const POOL_PINS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS pool_pins (
+  version INTEGER PRIMARY KEY,
+  grammar TEXT NOT NULL CHECK (json_valid(grammar)),
+  added   TEXT NOT NULL
+);
+"#;
+
+fn has_pool_pins(conn: &Connection) -> Result<bool> {
+    let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'pool_pins'", [], |r| r.get(0))?;
+    Ok(n > 0)
+}
+
+/// The pool's pin: the newest row of `pool_pins` when it has any, else the
+/// first pin (`pool_meta`'s), judged as the first is (it names this pool,
+/// and its version is the newest).
+fn newest_pin(conn: &Connection, name: &str, first: PoolGrammar) -> Result<PoolGrammar> {
+    if !has_pool_pins(conn)? {
+        return Ok(first);
+    }
+    let newest: Option<(i64, String)> = conn
+        .query_row("SELECT version, grammar FROM pool_pins ORDER BY version DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((version, json)) = newest else { return Ok(first) };
+    let g: PoolGrammar = serde_json::from_str(&json).map_err(|e| SpineError::hard(format!("pool `{name}`'s newest pin will not parse: {e}")))?;
+    if g.pool.as_str() != name || i64::from(g.version) != version || g.version < first.version {
+        return Err(SpineError::hard(format!(
+            "pool `{name}`'s newest pin (`pool_pins` version {version}) disagrees with the pool (`{}` v{}); refusing rather than guessing",
+            g.pool, g.version
+        )));
+    }
+    Ok(g)
+}
+
 fn open_connection(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -364,6 +402,7 @@ impl Pool {
             )));
         }
         upgrade_sealed_column(&conn, &name, path)?;
+        let grammar = newest_pin(&conn, &name, grammar)?;
         Ok(Pool {
             conn,
             name: PoolName::new(name),
@@ -411,11 +450,75 @@ impl Pool {
                  once through its soup)"
             )));
         }
+        let grammar = newest_pin(&conn, &name, grammar)?;
         Ok(Pool { conn, name: PoolName::new(name), grammar })
     }
 
     pub fn name(&self) -> &PoolName {
         &self.name
+    }
+
+    /// **Append a user pool's pin for a new version** (`crate::user_versions`).
+    /// Insert-only: the pool's first pin row (`pool_meta`, which every
+    /// release reads) is never written again; every later pin is a row of
+    /// [`POOL_PINS_DDL`], the newest of which is the pool's pin, and every
+    /// earlier one stays there as history (the first version's is copied in
+    /// as version `from`'s row the first time). Only from the version `from`
+    /// (or when the newest pin already is `to`, which does nothing). No
+    /// node, field or edge row is touched: a record keeps the version it was
+    /// written under. Crate-private: the spine records the version first
+    /// ([`crate::Cauldron::add_version`]).
+    pub(crate) fn append_pin(path: &Path, from: u32, to: &PoolGrammar) -> Result<()> {
+        let mut conn = open_connection(path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (name, first_json, first_version, created): (String, String, i64, String) = tx.query_row(
+            "SELECT pool, grammar, grammar_version, created FROM pool_meta WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let first: PoolGrammar = serde_json::from_str(&first_json).map_err(|e| SpineError::hard(format!("pool `{name}`'s pinned grammar will not parse: {e}")))?;
+        let held = newest_pin(&tx, &name, first)?;
+        if held.version == to.version {
+            if &held == to {
+                return Ok(());
+            }
+            return Err(SpineError::hard(format!("pool file `{}` already holds another pin for version {}", path.display(), to.version)));
+        }
+        if held.version != from {
+            return Err(SpineError::hard(format!(
+                "pool file `{}` holds version {}, not {from}: no pin is added for {}",
+                path.display(),
+                held.version,
+                to.version
+            )));
+        }
+        tx.execute_batch(POOL_PINS_DDL)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pool_pins (version, grammar, added) VALUES (?1, ?2, ?3)",
+            rusqlite::params![first_version, first_json, created],
+        )?;
+        let json = serde_json::to_string(to).map_err(|e| SpineError::hard(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO pool_pins (version, grammar, added) VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            rusqlite::params![to.version, json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every pin the pool file holds, oldest first: its `pool_pins` history,
+    /// or its one pin when it never had a second.
+    pub fn pins(&self) -> Result<Vec<PoolGrammar>> {
+        if !has_pool_pins(&self.conn)? {
+            return Ok(vec![self.grammar.clone()]);
+        }
+        let mut q = self.conn.prepare("SELECT grammar FROM pool_pins ORDER BY version")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?).map_err(|e| SpineError::hard(format!("pool `{}`'s pin history will not parse: {e}", self.name)))?);
+        }
+        Ok(out)
     }
 
     /// The per-statement busy wait, from configuration
@@ -863,14 +966,20 @@ impl Pool {
                     )
                 }
             };
-            let n: i64 = match end {
-                ScalarEnd::From(_) => {
-                    sql.query_row(sql_text, params![key, kind], |r| r.get(0))?
-                }
-                ScalarEnd::To(pool, _) => {
-                    sql.query_row(sql_text, params![key, kind, pool.as_str()], |r| r.get(0))?
-                }
-            };
+            // The slice is the kind's FAMILY: a retired kind renamed into it
+            // ([`PoolGrammar::edge_family`]) holds the same slot, so an edge
+            // written under the old name still fills it.
+            let mut n: i64 = 0;
+            for k in grammar.edge_family(kind) {
+                n += match end {
+                    ScalarEnd::From(_) => {
+                        sql.query_row(sql_text, params![key, k], |r| r.get::<_, i64>(0))?
+                    }
+                    ScalarEnd::To(pool, _) => {
+                        sql.query_row(sql_text, params![key, k, pool.as_str()], |r| r.get::<_, i64>(0))?
+                    }
+                };
+            }
             if n > 1 {
                 let which = match end {
                     ScalarEnd::From(s) => format!("leaving `{s}`"),

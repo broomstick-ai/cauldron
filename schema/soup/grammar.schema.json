@@ -191,6 +191,16 @@
       ],
       "type": "object"
     },
+    "retire": {
+      "additionalProperties": false,
+      "properties": {
+        "renamed_to": {
+          "maxLength": 81,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "type_ref": {
       "oneOf": [
         {
@@ -247,7 +257,14 @@
   "$id": "https://github.com/broomstick-ai/cauldron/schema/soup/grammar.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A grammar a cauldron can register as a new pool (`cauldron soup grammar check | add`). This schema describes the file's shape and names. `cauldron soup grammar check` also judges what needs the cauldron (names, kinds and prefixes already taken; reach targets), the reach rules (which built-in types an edge may reach, and edge names reserved to the built-in grammars) and that a pool's id prefixes and type names are once per cauldron. The display contract (every type's `handle`, `$defs/handle`) is here. Generated from libs/spine/src/user_grammar.rs; do not edit by hand.",
+  "description": "A grammar a cauldron can register as a new pool (`cauldron soup grammar check | add`). This schema describes the file's shape and names. `cauldron soup grammar check` also judges what needs the cauldron (names, kinds and prefixes already taken; reach targets), the reach rules (which built-in types an edge may reach, and edge names reserved to the built-in grammars) and that a pool's id prefixes and type names are once per cauldron. The display contract (every type's `handle`, `$defs/handle`) is here. Format 2 adds `retired`: the mapping a new version of a grammar gives for each type, field, edge kind or state it no longer declares (judged by `check` against the version before it in a cauldron). Generated from libs/spine/src/user_grammar.rs; do not edit by hand.",
+  "if": {
+    "properties": {
+      "format": {
+        "const": "cauldron-grammar/1"
+      }
+    }
+  },
   "properties": {
     "edge_kinds": {
       "additionalProperties": {
@@ -260,7 +277,10 @@
       "type": "object"
     },
     "format": {
-      "const": "cauldron-grammar/1"
+      "enum": [
+        "cauldron-grammar/1",
+        "cauldron-grammar/2"
+      ]
     },
     "kind": {
       "$ref": "#/$defs/kind",
@@ -280,6 +300,49 @@
     "pool": {
       "$ref": "#/$defs/kind"
     },
+    "retired": {
+      "additionalProperties": false,
+      "description": "Format 2 only. What this version no longer declares, each removed ({}) or renamed ({\"renamed_to\": a name new in this version}). Fields and states are named `<type>.<name>`. A retired name stays readable on the records written before; a new write may not use it.",
+      "properties": {
+        "edge_kinds": {
+          "additionalProperties": {
+            "$ref": "#/$defs/retire"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/ident"
+          },
+          "type": "object"
+        },
+        "fields": {
+          "additionalProperties": {
+            "$ref": "#/$defs/retire"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,39}\\.[a-z][a-z0-9_]{0,39}$"
+          },
+          "type": "object"
+        },
+        "node_types": {
+          "additionalProperties": {
+            "$ref": "#/$defs/retire"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/ident"
+          },
+          "type": "object"
+        },
+        "states": {
+          "additionalProperties": {
+            "$ref": "#/$defs/retire"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,39}\\.[a-z][a-z0-9_-]{0,39}$"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "version": {
       "maximum": 9999,
       "minimum": 1,
@@ -292,6 +355,13 @@
     "version",
     "node_types"
   ],
-  "title": "A user-defined grammar file (cauldron-grammar/1)",
+  "then": {
+    "not": {
+      "required": [
+        "retired"
+      ]
+    }
+  },
+  "title": "A user-defined grammar file (cauldron-grammar/1 or cauldron-grammar/2)",
   "type": "object"
 }

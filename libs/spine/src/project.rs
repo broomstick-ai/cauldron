@@ -69,6 +69,7 @@ pub fn projected_grammar() -> PoolGrammar {
             },
         )]),
         edge_kinds: BTreeMap::new(),
+        renamed: Default::default(),
     }
 }
 

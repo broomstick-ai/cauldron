@@ -86,7 +86,7 @@ fn u3_one_pool_file_restored_from_an_older_backup_is_taken_by_rebind() {
 fn u3_a_pool_file_moved_out_keeps_its_ids_and_frees_the_rest() {
     let s = books("u3n23");
     std::fs::write(s.0.join("film.grammar.json"), FILMS).unwrap();
-    let o = s.run_with(&[&["soup", "grammar", "add", s.0.join("film.grammar.json").to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&[&["soup", "grammar", "add", "--yes", s.0.join("film.grammar.json").to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let o = s.import("kb", &s.write("fm.json", &json!([{"id": "FM-1", "type": "film", "handle": "The film", "edges": [{"kind": "based_on", "to": "BK-1"}]}])), &[], &[]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
@@ -108,7 +108,7 @@ fn u3_a_pool_file_moved_out_keeps_its_ids_and_frees_the_rest() {
     let list = run_k(&s, &["soup", "grammar", "list"]).json();
     assert!(list["pools"].as_array().unwrap().iter().any(|p| p["pool"] == "reading-list" && p["missing"] == true), "{list}");
     let file = s.0.join("reading-list.grammar.json");
-    let o = s.run_with(&[&["soup", "grammar", "add", file.to_str().unwrap(), "--pool", "reading-list-2"][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&[&["soup", "grammar", "add", "--yes", file.to_str().unwrap(), "--pool", "reading-list-2"][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(o.out.contains("kind_registered"), "{}", o.out);
     let mut other: Value = serde_json::from_str(READING_LIST).unwrap();
@@ -116,7 +116,7 @@ fn u3_a_pool_file_moved_out_keeps_its_ids_and_frees_the_rest() {
     other["node_types"] = json!({"novel": {"id_prefix": "BK", "fields": {"handle": {"required": true, "kind": "text", "min_chars": 1, "max_chars": 235}}}});
     other["edge_kinds"] = json!({});
     let nf = s.write("novel.grammar.json", &other);
-    let o = s.run_with(&[&["soup", "grammar", "add", nf.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&[&["soup", "grammar", "add", "--yes", nf.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(o.out.contains("prefix_taken") && o.out.contains("prefix_has_history"), "{}", o.out);
     move_pool(&aside, &soup, "reading-list");
@@ -135,7 +135,7 @@ fn u3_a_grammar_with_no_record_is_removed_and_one_with_records_is_not() {
     let s = books("u3f7");
     let gf = s.0.join("game.grammar.json");
     std::fs::write(&gf, GAMES).unwrap();
-    let add = |s: &Scratch| s.run_with(&[&["soup", "grammar", "add", gf.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let add = |s: &Scratch| s.run_with(&[&["soup", "grammar", "add", "--yes", gf.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(add(&s).rc, 0);
     let o = run_k(&s, &["soup", "grammar", "remove", "game-list"]);
     assert_eq!((o.rc, o.json()["outcome"].clone()), (0, json!("would-remove")), "{}{}", o.out, o.err);
@@ -156,7 +156,7 @@ fn u3_a_grammar_with_no_record_is_removed_and_one_with_records_is_not() {
     std::fs::write(&rl, READING_LIST).unwrap();
     std::fs::write(s2.0.join("film.json"), FILMS).unwrap();
     for f in [rl.clone(), s2.0.join("film.json")] {
-        let o = s2.run_with(&[&["soup", "grammar", "add", f.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+        let o = s2.run_with(&[&["soup", "grammar", "add", "--yes", f.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
         assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     }
     let o = run_k(&s2, &["soup", "grammar", "remove", "reading-list"]);
@@ -218,14 +218,20 @@ fn u4_a_soup_written_by_a_published_release_opens_on_this_build_and_back() {
     assert_eq!(run_k(&s, &["soup", "get", "DEC-1"]).json()["records"][0]["id"], "DEC-1", "this build reads it");
     let file = s.0.join("reading-list.grammar.json");
     std::fs::write(&file, READING_LIST).unwrap();
-    let o = s.run_with(&[&["soup", "grammar", "add", file.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&[&["soup", "grammar", "add", "--yes", file.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let o = s.import("kb", &s.write("b.json", &json!([{"id": "b", "type": "book", "handle": "A book", "edges": [{"kind": "about", "to": "R-1"}]}])), &["--remint"], &[]);
     assert_eq!(o.json()["id_map"]["b"], "BK-1", "{}{}", o.out, o.err);
     // The published release on the soup this build changed.
     let o = run_old(&s, &old, &["soup", "get", "DEC-1", "BK-1", "--env", "dev", "--cauldron", "kb"]);
     let v: Value = serde_json::from_str(&o.out).unwrap_or_else(|e| panic!("published get ({e}): {}{}", o.out, o.err));
-    assert_eq!((v["records"][0]["id"].clone(), v["missing"].clone()), (json!("DEC-1"), json!(["BK-1"])), "{v}");
+    // 0.1.20 and later route a user id to its pool; earlier releases answer
+    // it missing.
+    if super::routes_user_grammars(&run_old(&s, &old, &["--version"]).out) {
+        assert_eq!((v["records"][0]["id"].clone(), v["records"][1]["id"].clone(), v["records"][1]["handle"].clone()), (json!("DEC-1"), json!("BK-1"), json!("A book")), "{v}");
+    } else {
+        assert_eq!((v["records"][0]["id"].clone(), v["missing"].clone()), (json!("DEC-1"), json!(["BK-1"])), "{v}");
+    }
     let o = run_old(&s, &old, &["soup", "import", s.write("t.json", &json!([task("t", "Written by the published release")])).to_str().unwrap(), "--remint", "--env", "dev", "--cauldron", "kb"]);
     assert_eq!(o.rc, 0, "published import after the user grammar: {}{}", o.out, o.err);
     // Back on this build: everything, and no problem listed.
@@ -284,7 +290,7 @@ fn other_cauldron_with_a_secret(s: &Scratch, secret: &str) -> PathBuf {
     let o = s.run(&["create", "other", "--env", "dev"], &[]);
     assert_eq!(o.rc, 0, "{}", o.err);
     let file = s.0.join("reading-list.grammar.json");
-    let o = s.run_with(&["soup", "grammar", "add", file.to_str().unwrap(), "--env", "dev", "--cauldron", "other"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", file.to_str().unwrap(), "--env", "dev", "--cauldron", "other"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let theirs = s.write("theirs.json", &json!([
         {"id": "R-1", "type": "region", "handle": "Theirs", "boundary": "Another cauldron's region, which this one must never show."},
@@ -353,7 +359,7 @@ fn u5_an_edge_field_cannot_forge_the_source_edges_in_shows() {
     let nf = s.write("note.grammar.json", &n);
     let o = s.run(&["soup", "grammar", "check", nf.to_str().unwrap()], &[]);
     assert!(o.rc == 1 && o.out.contains("edge_kinds/about/fields/note"), "{}", o.out);
-    let o = s.run_with(&[&["soup", "grammar", "add", f.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&[&["soup", "grammar", "add", "--yes", f.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(!s.soup("kb").join("reading-list.db").exists(), "nothing added");
 }
@@ -402,7 +408,7 @@ fn u6_an_edge_field_cannot_forge_a_review_mark() {
     let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
     g["edge_kinds"]["about"]["fields"]["context"] = json!({"required": false, "kind": "object"});
     let f = s.write("nested.grammar.json", &g);
-    let o = s.run_with(&[&["soup", "grammar", "add", f.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&[&["soup", "grammar", "add", "--yes", f.to_str().unwrap()][..], &K].concat(), &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let batch = s.write("b.json", &json!([
         {"id": "R-1", "type": "region", "handle": "Reading", "boundary": "Everything about the books this project reads and what they changed."},

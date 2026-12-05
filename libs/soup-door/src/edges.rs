@@ -468,6 +468,12 @@ pub fn link(handle: &spine::Cauldron, t: &Target, links: &[Link], w: &Writer) ->
             }
         }
         if !why.contains_key(&i) && !present[i] {
+            let from = &types[&l.from];
+            if let Some(r) = crate::grammars::retired_edge(c, &from.pool, &from.ty, &l.kind)? {
+                why.insert(i, r);
+            }
+        }
+        if !why.contains_key(&i) && !present[i] {
             let (s, b) = statement(&[l], &types, "CREATE");
             let mut env = envelope(s, b, w, "soup-link");
             env.mode = Mode::Validate;
@@ -564,6 +570,64 @@ fn with_pools(mut doc: Value, links: &[Link], types: &BTreeMap<String, At>) -> V
 /// lack. A workspace record is held to workspace@6's table
 /// ([`spine::grammar_v6::required_edges`], [`spine::grammar_v6::mint_alternatives`]),
 /// a user grammar's record to its type's `required_edges_at_mint`.
+/// **The way out when a replacement cannot be added beside the edge**
+/// (U12i X3): a required kind that holds at most one edge per record (its
+/// family counted together, so a renamed kind's old edge fills the new
+/// kind's slot) refuses a second edge, so "add the replacement first" is
+/// itself refused. A user pool whose grammar declares `supersedes` takes a
+/// new record that supersedes this one instead; it is printed whole, as
+/// an import, with `<to>` for the edge's new end. `None`: the usual way.
+fn supersede_instead(
+    snap: &spine::pool::Snapshot<'_>,
+    pool: &PoolName,
+    grammar: &spine::schema_def::PoolGrammar,
+    node: &spine::pool::NodeRecord,
+    kind: &str,
+    removed: &BTreeSet<(String, QualifiedNodeId)>,
+    t: &Target,
+) -> Result<Option<String>> {
+    let live = grammar.renamed.edges.get(kind).cloned().unwrap_or_else(|| kind.to_string());
+    if pool.as_str() == DEFAULT_POOL || !grammar.edge_kinds.get(&live).is_some_and(|k| k.at_most_one_per_from) || !grammar.edge_kinds.contains_key("supersedes") {
+        return Ok(None);
+    }
+    let Some(def) = grammar.node_types.get(&node.node_type) else { return Ok(None) };
+    let mut rec = serde_json::Map::new();
+    rec.insert("id".into(), json!("new"));
+    rec.insert("type".into(), json!(node.node_type));
+    if let Some(s) = node.state.as_ref().filter(|s| def.states.contains(*s)) { rec.insert("state".into(), json!(s)); }
+    for (f, v) in &node.fields {
+        let name = grammar.renamed.fields.get(&format!("{}.{f}", node.node_type)).cloned().unwrap_or_else(|| f.clone());
+        if def.fields.contains_key(&name) {
+            rec.insert(name, v.value.clone());
+        }
+    }
+    let mut edges = vec![json!({"kind": live, "to": "<to>"})];
+    for e in snap.edges_from(&node.id, None).map_err(store)? {
+        let k = grammar.renamed.edges.get(&e.kind).cloned().unwrap_or_else(|| e.kind.clone());
+        if k == live || k == "supersedes" || removed.contains(&(e.kind.clone(), e.dst.clone())) {
+            continue;
+        }
+        let to = if &e.dst.pool == pool { e.dst.id.0.clone() } else { format!("{}@{}", e.dst.id.0, e.dst.pool) };
+        edges.push(json!({"kind": k, "to": to}));
+    }
+    edges.push(json!({"kind": "supersedes", "to": node.id.0}));
+    rec.insert("edges".into(), Value::Array(edges));
+    let record = Value::Array(vec![Value::Object(rec)]);
+    Ok(Some(format!(
+        "A `{}` holds at most one `{live}` edge (an edge of a kind renamed into it counts), so a replacement cannot be added \
+         beside this one, and this one cannot go first. Write a new `{}` that supersedes `{}` instead, with the edge you want \
+         (`{}` then reads as replaced, and keeps its edge as history): put this in a file, `<to>` replaced by the record the \
+         new edge reaches, and run `cauldron soup import <file> --remint --env {} --cauldron {}`: {}",
+        node.node_type,
+        node.node_type,
+        node.id.0,
+        node.id.0,
+        t.env.name,
+        t.cauldron.name,
+        serde_json::to_string(&record).unwrap_or_default()
+    )))
+}
+
 fn still_minted(
     snap: &spine::pool::Snapshot<'_>,
     pool: &PoolName,
@@ -578,7 +642,11 @@ fn still_minted(
             *left.entry(e.kind.clone()).or_default() += 1;
         }
     }
-    let has = |k: &str| left.get(k).copied().unwrap_or(0);
+    // A rule counts a kind's family: an edge written under a retired kind
+    // renamed into `k` is a `k` edge (`PoolGrammar::edge_family`), so the
+    // edge that met the rule before the rename still meets it, and removing
+    // it is judged as removing a `k`.
+    let has = |k: &str| grammar.edge_family(k).iter().map(|f| left.get(f).copied().unwrap_or(0)).sum::<u32>();
     let (required, alts) = if pool.as_str() == DEFAULT_POOL {
         (spine::grammar_v6::required_edges(&node.node_type), spine::grammar_v6::mint_alternatives(&node.node_type))
     } else {
@@ -595,9 +663,21 @@ fn still_minted(
     if alts.is_empty() {
         return Ok(None);
     }
-    let met = alts.iter().any(|a| a.edges.iter().all(|(k, n)| has(k) >= *n) && a.fields.iter().all(|f| node.fields.contains_key(f)));
+    let field = |f: &str| node.fields.contains_key(f);
+    let met = alts.iter().any(|a| a.edges.iter().all(|(k, n)| has(k) >= *n) && a.fields.iter().all(|f| grammar.holds_field(&node.node_type, f, &field)));
     if met {
         return Ok(None);
+    }
+    if pool.as_str() != DEFAULT_POOL {
+        let each: Vec<String> = alts
+            .iter()
+            .map(|a| {
+                let mut parts: Vec<String> = a.edges.iter().map(|(k, n)| format!("{n} `{k}`")).collect();
+                parts.extend(a.fields.iter().map(|f| format!("field `{f}`")));
+                parts.join(" and ")
+            })
+            .collect();
+        return Ok(Some(format!("a `{}` keeps one of its mint alternatives: {}", node.node_type, each.join("; or "))));
     }
     Ok(Some(format!(
         "a `{}` keeps at least one `in_region` (or, with none, at least {} `rejected_by` and its `searched` field)",
@@ -673,8 +753,12 @@ pub fn unlink(handle: &spine::Cauldron, t: &Target, links: &[Link], w: &Writer) 
         if let Some(lack) = still_minted(&snap, &at.pool, grammar, &node, removed)? {
             for (i, l) in links.iter().enumerate() {
                 if &l.from == from && present[i] && !why.contains_key(&i) {
+                    let way = match supersede_instead(&snap, &at.pool, grammar, &node, &l.kind, removed, t)? {
+                        Some(way) => way,
+                        None => "Add the replacement edge first (soup_link), then remove this one".to_string(),
+                    };
                     why.insert(i, json!({"reason": "required-edge",
-                        "detail": format!("removing `{}` -[{}]-> `{}` would leave `{from}` without an edge its type requires: {lack}. Add the replacement edge first (soup_link), then remove this one", l.from, l.kind, l.to)}));
+                        "detail": format!("removing `{}` -[{}]-> `{}` would leave `{from}` without an edge its type requires: {lack}. {way}", l.from, l.kind, l.to)}));
                 }
             }
         }
@@ -821,6 +905,29 @@ pub fn cite(handle: &spine::Cauldron, t: &Target, id: &str, op: &CiteOp, w: &Wri
                 ),
             )
             .with_detail(json!({"reason": "no-meta-field", "pool": pool.as_str(), "type": node.node_type})));
+        }
+        // ... and the record's own version (the one it was written under)
+        // must declare it too: a later version adding `meta` does not give a
+        // record written before it one. Such a record moves to the version by
+        // being superseded, and the new record is cited.
+        let history = crate::grammars::versioned(c, pool.as_str())?;
+        if let Some(own) = history.iter().find(|v| v.version == node.schema_version) {
+            if !own.pin.node_types.get(&node.node_type).is_some_and(|d| d.fields.contains_key("meta")) {
+                let first = match spine::user_versions::supersede_how(g, &node.node_type, &node.node_type) {
+                    Ok(()) => String::new(),
+                    Err((how, _)) => format!("first, a version must let {} `{}` supersede one ({how}); then ", spine::user_versions::article(&node.node_type), node.node_type),
+                };
+                return Err(Error::new(
+                    Code::Usage,
+                    format!(
+                        "`{id}` was written under `{}@{}`, whose `{}` declares no `meta`, so it carries no citations (a later version's \
+                         `meta` is not its own). Nothing was written. To cite it: {first}supersede it with a record written under `{}@{}` (a \
+                         new `{}` with a `supersedes` edge to `{id}`), and cite that one",
+                        g.kind, own.version, node.node_type, g.kind, g.version, node.node_type
+                    ),
+                )
+                .with_detail(json!({"reason": "no-meta-field-in-its-version", "pool": pool.as_str(), "type": node.node_type, "written_under": own.version})));
+            }
         }
     }
     // A record a ripple wrote: its `dump` citation is part of its review

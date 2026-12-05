@@ -119,6 +119,7 @@ fn main() {
                 version: 1,
                 node_types,
                 edge_kinds,
+                renamed: Default::default(),
             };
             spine::pool::Pool::create(&dir, &g).map(|_| ())
         }

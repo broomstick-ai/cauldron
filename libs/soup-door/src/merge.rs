@@ -122,7 +122,7 @@ use spine::envelope::Initiator;
 use spine::migrate::records::{import_records, RecordsOptions};
 use spine::migrate::{Landing, MigrationPlan};
 use spine::pool::{EdgeRecord, NodeRecord, Pool};
-use spine::schema_def::PoolName;
+use spine::schema_def::{PoolGrammar, PoolName};
 
 use crate::dumps::{self, Store};
 use crate::provenance::{self, MergeTx};
@@ -142,6 +142,56 @@ pub const DIR: &str = "merges";
 pub const JOURNAL: &str = "journal.json";
 /// A finished merge's record.
 pub const RECORD: &str = "merge.json";
+/// **A merge into a versioned soup keeps its journal and its record under
+/// these names** (U12i X1), which no older release reads or writes:
+/// 0.1.19 to 0.1.22 read `journal.json` and `merge.json` without asking
+/// the soup's spine, and their `soup recover --abandon-merge
+/// --keep-partial-merge` rewrote this release's cut-short journal to
+/// `abandoned` (and their `--settle-merge` moved or rewrote the record of
+/// a merge being undone) while answering refused. [`JOURNAL`] is still
+/// written, first, as a stub ([`journal_stub`]): an older release's
+/// `soup recover` removes a merge directory that holds neither name.
+pub const JOURNAL_V2: &str = "journal.v2.json";
+/// The record of a merge whose journal is [`JOURNAL_V2`].
+pub const RECORD_V2: &str = "merge.v2.json";
+/// The `state` of the stub [`JOURNAL`] beside a [`JOURNAL_V2`]: not
+/// `landing`, so no release takes the merge for one cut short there.
+const STUB_STATE: &str = "kept-elsewhere";
+
+/// The journal of the merge in `mdir`: [`JOURNAL_V2`] when the merge keeps
+/// one, else [`JOURNAL`].
+pub(crate) fn journal_in(mdir: &Path) -> PathBuf {
+    let v2 = mdir.join(JOURNAL_V2);
+    if v2.exists() { v2 } else { mdir.join(JOURNAL) }
+}
+
+/// The record of the merge in `mdir`, beside its journal's kind: a merge
+/// whose journal is [`JOURNAL_V2`] keeps (and writes) [`RECORD_V2`].
+pub(crate) fn record_in(mdir: &Path) -> PathBuf {
+    let v2 = mdir.join(RECORD_V2);
+    if v2.exists() || mdir.join(JOURNAL_V2).exists() { v2 } else { mdir.join(RECORD) }
+}
+
+/// The stub [`JOURNAL`] of a merge whose journal is [`JOURNAL_V2`].
+fn journal_stub(merge: &str) -> Value {
+    json!({
+        "format": 2,
+        "merge": merge,
+        "state": STUB_STATE,
+        "journal": JOURNAL_V2,
+        "note": "this merge's journal and record are journal.v2.json and merge.v2.json, beside this file: the soup's grammar has a second version, so only a release that reads versioned soups settles this merge",
+    })
+}
+
+/// Did the merge in `mdir` begin landing (it wrote a journal, not only the
+/// stub, or a record)? One that did not is swept.
+fn started(mdir: &Path) -> bool {
+    let stub_only = std::fs::read_to_string(mdir.join(JOURNAL))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|j| j["state"] == STUB_STATE);
+    mdir.join(JOURNAL_V2).exists() || mdir.join(RECORD_V2).exists() || mdir.join(RECORD).exists() || (mdir.join(JOURNAL).exists() && !stub_only)
+}
 /// A finished merge's id map.
 pub const ID_MAP: &str = "id-map.json";
 /// The record an undo leaves in the snapshot's directory.
@@ -150,6 +200,48 @@ pub const UNDO: &str = "undo.json";
 pub const STAGED: &str = "staged";
 /// The journal's format.
 pub const FORMAT: u32 = 1;
+
+/// **The format of an undo's marker this release writes** (`merge-undoing.json`).
+/// 2 since versioned user grammars: an older release writes 1. On a soup at
+/// spine schema 2 (a versioned grammar), which no older release can open, a
+/// marker of an older format can only be an older release's undo that was
+/// refused before it did anything; this release never finishes an undo from
+/// one ([`foreign_marker`]).
+pub const UNDO_MARKER_FORMAT: u32 = 2;
+
+/// Is the soup at `soup` at spine schema 2 (a user grammar with a second
+/// version)? Read through a connection that cannot write.
+pub fn soup_versioned(soup: &Path) -> bool {
+    let Ok(conn) = spine::offline::read_only_connection(&soup.join(spine::spine_db::SPINE_FILE)) else { return false };
+    conn.query_row("SELECT spine_schema_version FROM spine_state WHERE singleton = 1", [], |r| r.get::<_, i64>(0))
+        .map(|v| v >= i64::from(spine::spine_db::SPINE_SCHEMA_VERSIONED))
+        .unwrap_or(false)
+}
+
+/// **When `m` is a marker an older release left on a versioned soup**: what
+/// it is, and the one command that clears it. That release wrote it and was
+/// then refused opening the soup (its spine is at schema 2), so nothing of
+/// the undo was done; finishing it now would carry out an undo the owner was
+/// told was refused.
+pub(crate) fn foreign_marker(c: &env::Cauldron, m: &Value) -> Option<String> {
+    let format = m["format"].as_u64().unwrap_or(1);
+    if format >= u64::from(UNDO_MARKER_FORMAT) || !soup_versioned(&c.soup()) || m["state"] != "verified" {
+        return None;
+    }
+    let merge = m["merge"].as_str().unwrap_or("?");
+    Some(format!(
+        "the marker {} was left by an older release's undo of merge {merge} (its format is {format}; this release writes \
+         {UNDO_MARKER_FORMAT}). That undo was refused: the older release cannot open this soup, whose spine is at schema version 2 \
+         (a user grammar with a second version), so nothing of it was done. This release does not finish an undo from that marker, \
+         and nothing of this release writes to the cauldron while it is there. Clear it with `{}`: it moves the marker aside and \
+         changes nothing else (the merge stays). The merge cannot be undone after that: an undo puts back only a cauldron nothing \
+         else has changed since the merge began, and this one has (its second grammar version was registered after the merge: \
+         an older release can open a soup until then, so that is when its marker was written), so an undo of merge {merge} is \
+         refused `changed_since`, naming that version",
+        undoing_path(c).display(),
+        stuck::recover_cmd(c, "--abandon-undo"),
+    ))
+}
 /// The prefix of a merge's id: `MG-<n>`.
 pub const PREFIX: &str = "MG";
 /// The prefix of a source id used as a batch label: a label never looks
@@ -185,7 +277,7 @@ pub fn pending(c: &env::Cauldron) -> Result<Option<(String, Value)>> {
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(n) = merge_serial(&name) else { continue };
-        let j = entry.path().join(JOURNAL);
+        let j = journal_in(&entry.path());
         let text = match std::fs::read_to_string(&j) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -325,6 +417,11 @@ pub mod fault {
 
     /// Refuse an undo when [`UNDO_ENV`] is set in a build without the seam.
     pub fn check_undo() -> Result<()> {
+        if let Ok(v) = std::env::var(UNDO_DELAY_ENV) {
+            if !cfg!(feature = "fault-injection") {
+                refuse!(Code::Usage, "REFUSED: {UNDO_DELAY_ENV} is set (`{v}`), and this build has no fault seam. Nothing was changed.");
+            }
+        }
         if let Ok(v) = std::env::var(UNDO_ENV) {
             if !cfg!(feature = "fault-injection") {
                 refuse!(Code::Usage, "REFUSED: {UNDO_ENV} is set (`{v}`), and this build has no fault seam. Nothing was changed.");
@@ -333,7 +430,16 @@ pub mod fault {
         Ok(())
     }
 
+    /// `CAULDRON_UNDO_DELAY_MS=<n>` (a build with the seam only; refused by
+    /// [`check_undo`] otherwise): the undo sleeps that long after each of
+    /// its steps, so a test can race it.
+    pub const UNDO_DELAY_ENV: &str = "CAULDRON_UNDO_DELAY_MS";
+
     pub fn at_undo(step: &str) {
+        #[cfg(feature = "fault-injection")]
+        if let Some(ms) = std::env::var(UNDO_DELAY_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         #[cfg(feature = "fault-injection")]
         if std::env::var(UNDO_ENV).is_ok_and(|v| v == step) {
             use std::io::Write;
@@ -705,6 +811,128 @@ fn pools_of(soup: &Path) -> Result<Vec<String>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// **Whether a source's user pool `pool` (holding `read`) can be carried**
+/// into `dst`, and the source pin its records were judged under. Versions
+/// (issue #28) make one case safe: the target registers the same kind, and
+/// one of its recorded versions is the source's current version exactly
+/// (the same pin digest); every later version of the target only adds, so
+/// each source record is valid in the target as it stands. Every other case
+/// blocks the merge, with the way out: a target that holds no such grammar,
+/// an older version of it, or another grammar under the same
+/// `kind@version`; a carried record that uses a name the target's grammar
+/// retired after that version (it would land as a new write under rules
+/// that refuse the name); and a type with records but no `meta` (its
+/// records' provenance has nowhere to go, and a second merge would carry
+/// them again).
+fn user_pool_carry(src: &env::Cauldron, dst: &env::Cauldron, pool: &str, read: &[Read]) -> Result<std::result::Result<(PoolGrammar, Value), Value>> {
+    let what = format!("user pool `{pool}` of the source ({} record(s))", read.len());
+    let block = |why: String, fix: String| json!({"what": what, "why": why, "fix": fix});
+    let Some(src_row) = crate::grammars::registry(src)?.remove(pool).filter(|r| r.is_live()) else {
+        return Ok(Err(block(format!("the source's spine has no record of registering pool `{pool}`"), "read the source's `cauldron soup grammar list` and follow what it says".into())));
+    };
+    let kind = src_row.kind.clone();
+    let src_hist = crate::grammars::history_of(src, &src_row)?;
+    let cur = src_hist.last().cloned().expect("a history has a version");
+    let show = format!("cauldron soup grammar show {pool} --version <n> --file --env <env> --cauldron {} > <file>", src.name);
+    let Some(dst_row) = crate::grammars::registered_kind(dst, &kind)? else {
+        return Ok(Err(block(
+            format!("the target registers no grammar of kind `{kind}`, and a merge does not register one"),
+            format!(
+                "register the source's grammar in the target first, version by version from 1 (each version's file: `{show}`; then `cauldron soup grammar add <file> --env <env> --cauldron {}`), then merge",
+                dst.name
+            ),
+        )));
+    };
+    let dst_hist = crate::grammars::history_of(dst, &dst_row)?;
+    let dst_cur = dst_hist.last().map(|v| v.version).unwrap_or(0);
+    let Some(at) = dst_hist.iter().find(|v| v.digest == cur.digest) else {
+        let why = match dst_hist.iter().find(|v| v.version == cur.version) {
+            Some(_) => format!(
+                "the source's `{kind}@{}` and the target's are two different grammars under one name (their pins' digests differ), so the source's records may not be valid in the target",
+                cur.version
+            ),
+            None if dst_cur < cur.version => format!(
+                "the target holds `{kind}@{dst_cur}`, older than the source's `{kind}@{}`: the source's records may use what the later versions added",
+                cur.version
+            ),
+            None => format!("no version of the target's `{kind}` (it is at {dst_cur}) is the source's `{kind}@{}` (their histories differ)", cur.version),
+        };
+        let fix = if dst_cur < cur.version && dst_hist.iter().all(|t| src_hist.iter().any(|s| s.digest == t.digest)) {
+            format!("add the source's versions {} to {} to the target, in order (each version's file: `{show}`; then `cauldron soup grammar add <file> --env <env> --cauldron {}`), then merge", dst_cur + 1, cur.version, dst.name)
+        } else {
+            "keep the two cauldrons apart, or carry the records by hand; the source is not changed".into()
+        };
+        return Ok(Err(block(why, fix)));
+    };
+    let pin = cur.pin.clone();
+    if let Some(t) = pin.node_types.iter().find(|(t, d)| !d.fields.contains_key("meta") && read.iter().any(|r| &r.n.node_type == *t)).map(|(t, _)| t.clone()) {
+        return Ok(Err(block(
+            format!("type `{t}` declares no `meta`, so its records cannot say where a merge brought them from, and a second merge would carry them again"),
+            "keep the two cauldrons apart; a later version of the grammar that adds an optional `meta` (an added field needs no mapping) makes them mergeable".into(),
+        )));
+    }
+    if dst_hist.len() > 1 {
+        // A record a record of the source supersedes is history: it is
+        // carried as written (the target's pin still declares every retired
+        // name, so it is valid there), beside the record that replaced it.
+        // Only a record nothing supersedes would land as a current record
+        // using a name the target no longer lets a new write use.
+        let superseded: std::collections::BTreeSet<&str> =
+            read.iter().flat_map(|r| r.edges.iter().filter(|e| e.kind == "supersedes").map(|e| e.dst.id.0.as_str())).collect();
+        for r in read.iter().filter(|r| !superseded.contains(r.n.id.0.as_str())) {
+            let fields: Vec<&str> = r.n.fields.keys().map(String::as_str).collect();
+            let edges: Vec<&str> = r.edges.iter().map(|e| e.kind.as_str()).collect();
+            if let Some((reason, why)) = spine::user_versions::retired_use(&dst_hist, &r.n.node_type, &fields, r.n.state.as_deref(), &edges) {
+                let why = crate::grammars::filled(dst, &why);
+                use spine::user_versions::article;
+                let hold = format!("the source must hold `{kind}@{dst_cur}` too: `cauldron soup grammar add`");
+                let t = r.n.node_type.as_str();
+                let pin = &dst_hist.last().expect("a history").pin;
+                // The record moves only by a record of its type's live name
+                // superseding it; for a removed type, there is none.
+                let live = if reason == "retired-type" { dst_hist.last().and_then(|v| v.retired_all.live_type(t)).flatten() } else { Some(t.to_string()) };
+                let uses = if reason == "retired-type" { "of the new type" } else { "that does without the retired name (or uses its new one)" };
+                let Some(live) = live else {
+                    return Ok(Err(block(
+                        format!("record {} would land as a new write in the target, where {why}", r.n.id.0),
+                        format!("type `{t}` was removed, not renamed: supersede it in the source with a record of a type `supersedes` lets supersede {} `{t}` ({hold}), then merge", article(t)),
+                    )));
+                };
+                let mut item = match spine::user_versions::supersede_how(pin, &live, t) {
+                    Ok(()) => block(
+                        format!("record {} would land as a new write in the target, where {why}", r.n.id.0),
+                        format!("supersede it in the source with {} `{live}` record {uses}, holding a `supersedes` edge to it ({hold}), then merge: a superseded record is carried as written, as history", article(&live)),
+                    ),
+                    Err((how, ops)) => {
+                        let mut b = block(
+                            format!("record {} would land as a new write in the target, where {why}", r.n.id.0),
+                            format!(
+                                "the grammar must first let {} `{live}` supersede {} `{t}`: {how}, as version `{kind}@{}` (the edit is `grammar_fix`: apply its `ops`, in order, to the output of `cauldron soup grammar show {} --file --env {} --cauldron {}`; they also drop that file's `retired` block, which names what version {dst_cur} retired, and set `version`), added to both cauldrons (`cauldron soup grammar add <file> --env {} --cauldron <name>`); then supersede it in the source with {} `{live}` record {uses}, holding a `supersedes` edge to it, then merge: a superseded record is carried as written, as history",
+                                article(&live), article(t), dst_cur + 1, dst_row.pool, dst.env, dst.name, dst.env, article(&live)
+                            ),
+                        );
+                        // The ops are the WHOLE edit of the shown file: the
+                        // shown version's `retired` block names what it
+                        // retired, which the next version may not retire
+                        // again, so it goes; and the version is set.
+                        let mut all = vec![spine::user_grammar::fix_remove(&["retired"]), spine::user_grammar::fix_set(&["version"], json!(dst_cur + 1))];
+                        all.extend(ops);
+                        b["grammar_fix"] = json!({"version": dst_cur + 1, "ops": all, "add_to": "both cauldrons"});
+                        b
+                    }
+                };
+                item["record"] = json!(r.n.id.0);
+                return Ok(Err(item));
+            }
+        }
+    }
+    let note = json!(format!(
+        "user pool `{pool}` (`{kind}@{}` in the source, version {} of the target's pool `{}`, which is at {dst_cur}): its {} record(s) are carried there, each a new record written under `{kind}@{dst_cur}`, its `meta.merged_from` naming the record it came from",
+        cur.version, at.version, dst_row.pool, read.len()
+    ));
+    Ok(Ok((pin, note)))
 }
 
 fn read_pool(soup: &Path, pool: &str) -> Result<Vec<Read>> {
@@ -1203,7 +1431,10 @@ pub fn prepare(src: &Target, dst: &Target) -> Result<Prepared> {
     let dst_merges = provenance::merge_txs(&dst_soup)?;
     let merge = next_merge_id(d, &dst_merges)?;
     let cluster_pool = crate::clusters::POOL;
-    let carried_pools = [DEFAULT_POOL, cluster_pool];
+    let mut carried_pools: Vec<String> = vec![DEFAULT_POOL.to_string(), cluster_pool.to_string()];
+    // The pins of the source's user pools whose records are carried, by
+    // pool (their `meta` carries the provenance).
+    let mut user_pins: BTreeMap<String, PoolGrammar> = BTreeMap::new();
 
     let mut blocking: Vec<Value> = Vec::new();
     let mut not_carried: Vec<Value> = Vec::new();
@@ -1212,29 +1443,32 @@ pub fn prepare(src: &Target, dst: &Target) -> Result<Prepared> {
 
     // ---- the source ----
     let mut nodes: Vec<Read> = Vec::new();
+    let mut user_nodes: Vec<Read> = Vec::new();
     for p in &src_pools {
-        if carried_pools.contains(&p.as_str()) {
+        if carried_pools.contains(p) {
             nodes.extend(read_pool(&src_soup, p)?);
             continue;
         }
-        // A user grammar's pool (issue #28) is not carried in this release.
-        // Its records are never left behind silently: a source pool that
-        // holds any refuses the whole merge (nothing is half-merged), and
-        // an empty one is listed as not carried.
-        let held = read_pool(&src_soup, p)?.len();
-        if held > 0 {
-            blocking.push(json!({
-                "what": format!("user pool `{p}` of the source ({held} record(s))"),
-                "why": format!(
-                    "a merge carries the soup's `ws` pool and its cluster pool, and merging the records of a user grammar is not \
-                     built in this release, so carrying the rest would leave pool `{p}`'s records behind (and the edges from them)"
-                ),
-                "fix": "merge a source whose user pools are empty, or keep the two cauldrons apart; the source is not changed",
-            }));
-        } else {
+        // A user grammar's pool (issue #28): its records are carried when the
+        // target holds the same grammar at the source's version or later
+        // ([`user_pool_carry`]); otherwise the whole merge is refused, never
+        // half-made. An empty one is listed as not carried.
+        let read = read_pool(&src_soup, p)?;
+        if read.is_empty() {
             not_carried.push(json!({"what": format!("pool `{p}`"), "why": "an empty user grammar's pool: a merge does not register a grammar in the target (`cauldron soup grammar add` does)"}));
+            continue;
+        }
+        match user_pool_carry(s, d, p, &read)? {
+            Ok((pin, note)) => {
+                carried_pools.push(p.clone());
+                user_pins.insert(p.clone(), pin);
+                notes.push(note);
+                user_nodes.extend(read);
+            }
+            Err(block) => blocking.push(block),
         }
     }
+    nodes.extend(user_nodes);
     let src_dumps = dumps::all_nodes(s)?;
     let digest = content_digest(&nodes, &src_dumps);
     let target_id = d.id();
@@ -1467,7 +1701,7 @@ pub fn prepare(src: &Target, dst: &Target) -> Result<Prepared> {
         if let Some((pool, t)) = dst_ids.get(&id) {
             collisions.push(json!({"id": id, "source_type": ty, "target_pool": pool, "target_type": t}));
         }
-        let grammar = crate::clusters::grammar_of_type(&ty);
+        let grammar = user_pins.get(&r.pool).cloned().or_else(|| crate::clusters::grammar_of_type(&ty));
         let has_meta = grammar.as_ref().and_then(|g| g.node_types.get(&ty)).is_some_and(|t| t.fields.contains_key("meta"));
         let mut rec = Map::new();
         rec.insert("id".into(), json!(label(&id)));
@@ -1598,6 +1832,13 @@ pub fn prepare(src: &Target, dst: &Target) -> Result<Prepared> {
                 }
             }
             let mut from = json!({"merge": merge, "cauldron": s.name, "cauldron_id": source_id, "id": id, "written_by": wb, "review": review});
+            // A user grammar's record lands as a new record written under the
+            // target's current version; where it came from names the version
+            // it was written under there.
+            if let Some(g) = user_pins.get(&r.pool) {
+                from["pool"] = json!(r.pool);
+                from["schema"] = json!(format!("{}@{}", g.kind, r.n.schema_version));
+            }
             if let Some(d) = &decision {
                 from["decision"] = d.clone();
             }
@@ -1616,8 +1857,8 @@ pub fn prepare(src: &Target, dst: &Target) -> Result<Prepared> {
         let mut edges = Vec::new();
         for e in &r.edges {
             let (dp, did) = (e.dst.pool.as_str().to_string(), e.dst.id.0.clone());
-            let in_batch = carried_pools.contains(&dp.as_str()) && src_ids.contains(&did);
-            if let Some((tid, tpool)) = existing.get(&did).filter(|_| carried_pools.contains(&dp.as_str())) {
+            let in_batch = carried_pools.contains(&dp) && src_ids.contains(&did);
+            if let Some((tid, tpool)) = existing.get(&did).filter(|_| carried_pools.contains(&dp)) {
                 // Toward a record already here: the target's copy.
                 *edge_counts.entry(e.kind.clone()).or_default() += 1;
                 let mut x = Map::new();
@@ -1899,7 +2140,7 @@ struct Predicted {
 
 fn judge(handle: &spine::Cauldron, records: &[Value]) -> Result<std::result::Result<BTreeMap<String, String>, Value>> {
     let plan = MigrationPlan::new(Initiator::Agent { thread: "cauldron-merge".into(), dispatch: "cauldron merge (judging)".into() });
-    let opts = RecordsOptions { pool: PoolName::new(DEFAULT_POOL), routes: crate::clusters::routes(), remint: true, commit: false };
+    let opts = RecordsOptions { pool: PoolName::new(DEFAULT_POOL), routes: crate::grammars::routes(handle), remint: true, commit: false };
     let run = import_records(handle, &plan, records, &opts).map_err(crate::region_lock::spine_error)?;
     if run.all_accepted() {
         Ok(Ok(run.id_map))
@@ -2326,7 +2567,16 @@ pub fn apply(mut p: Prepared, before: &Before, dst: &Target, handle: &mut spine:
     let merge_id = p.merge.clone();
     drop(pr);
     drop(p);
-    write_atomic(&mdir.join(JOURNAL), &journal)?;
+    // On a versioned soup the journal is kept where no older release
+    // reads it; the stub goes first, so a directory with the journal
+    // always holds a name an older release's sweep keeps.
+    let jpath = if soup_versioned(&c.soup()) {
+        write_atomic(&mdir.join(JOURNAL), &journal_stub(&merge_id))?;
+        mdir.join(JOURNAL_V2)
+    } else {
+        mdir.join(JOURNAL)
+    };
+    write_atomic(&jpath, &journal)?;
     fault::at("journal");
     // ---- THE HOLD: from here until the merge's last soup commit, every
     // other writer of the target's two stores, of any version, is refused
@@ -2744,7 +2994,7 @@ pub fn roll_forward(dst: &Target, handle: &mut spine::Cauldron, mut dumps: Optio
             }
         }
     };
-    let opts = RecordsOptions { pool: PoolName::new(DEFAULT_POOL), routes: crate::clusters::routes(), remint: true, commit: true };
+    let opts = RecordsOptions { pool: PoolName::new(DEFAULT_POOL), routes: crate::grammars::routes(handle), remint: true, commit: true };
     let land = |handle: &mut spine::Cauldron, plan: MigrationPlan, rs: &[Value], lift: bool| -> Result<(String, i64)> {
         if lift {
             handle.lift_hold_at_next_commit();
@@ -2924,11 +3174,19 @@ pub fn roll_forward(dst: &Target, handle: &mut spine::Cauldron, mut dumps: Optio
         "dumps": dump_map,
         "id_map": format!("{DIR}/{merge}/{ID_MAP}"),
         "landed_as_planned": as_planned,
-        "snapshot": j["snapshot"],
+        // On a versioned soup (spine schema 2), the snapshot is recorded
+        // under a key only this release reads: an older release's undo,
+        // which cannot open the soup, then stops before it writes its marker
+        // ("recorded no snapshot to undo it from") rather than after.
+        "snapshot": if soup_versioned(&c.soup()) {
+            json!({"versioned": j["snapshot"], "note": "the snapshot of a merge into a soup with a versioned user grammar; a release that cannot open such a soup does not read it"})
+        } else {
+            j["snapshot"].clone()
+        },
         "after": {"soup_counter": soup_counter, "dumps_counter": dumps_counter},
         "undo": undo,
     });
-    write_atomic(&mdir.join(RECORD), &record).map_err(interrupted)?;
+    write_atomic(&record_in(&mdir), &record).map_err(interrupted)?;
     fault::at("record");
     let _ = std::fs::remove_dir_all(mdir.join(STAGED));
     let mut done = j.clone();
@@ -2942,7 +3200,7 @@ pub fn roll_forward(dst: &Target, handle: &mut spine::Cauldron, mut dumps: Optio
         m.remove("records");
         m.remove("dumps");
     }
-    write_atomic(&mdir.join(JOURNAL), &done).map_err(interrupted)?;
+    write_atomic(&journal_in(&mdir), &done).map_err(interrupted)?;
     let mut doc = j["plan"].clone();
     doc["dry_run"] = json!(false);
     doc["outcome"] = json!("merged");
@@ -2950,7 +3208,7 @@ pub fn roll_forward(dst: &Target, handle: &mut spine::Cauldron, mut dumps: Optio
     doc["dump_map"] = json!(dump_map);
     doc["ids"] = json!("every source id is re-minted in the target: `id_map` (records) and `dump_map` (dumps), source id to target id, read back from what landed");
     doc["landed"] = json!({"soup_tx": tx, "seq": seq, "records": records.len(), "dumps": carries.len()});
-    doc["record"] = json!(mdir.join(RECORD).display().to_string());
+    doc["record"] = json!(record_in(&mdir).display().to_string());
     doc["id_map_file"] = json!(mdir.join(ID_MAP).display().to_string());
     doc["snapshot"] = j["snapshot"].clone();
     doc["undo"] = json!(undo);
@@ -3004,7 +3262,7 @@ pub fn recover(dst: &Target, handle: &mut spine::Cauldron) -> Result<Option<Valu
             m.remove("records");
             m.remove("dumps");
         }
-        write_atomic(&mdir.join(JOURNAL), &gone)?;
+        write_atomic(&journal_in(&mdir), &gone)?;
         let _ = std::fs::remove_dir_all(mdir.join(STAGED));
         return Ok(Some(json!({
             "merge": merge,
@@ -3108,7 +3366,7 @@ pub fn abandon(dst: &Target) -> Result<Value> {
         m.remove("links");
         m.remove("dumps");
     }
-    write_atomic(&dir(c).join(&merge).join(JOURNAL), &gone)?;
+    write_atomic(&journal_in(&dir(c).join(&merge)), &gone)?;
     Ok(json!({
         "merge": merge,
         "outcome": "abandoned-on-request",
@@ -3138,7 +3396,7 @@ pub fn sweep_unstarted(c: &env::Cauldron) -> Result<Vec<String>> {
     if let Ok(rd) = std::fs::read_dir(dir(c)) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if merge_serial(&name).is_none() || e.path().join(JOURNAL).exists() || e.path().join(RECORD).exists() {
+            if merge_serial(&name).is_none() || started(&e.path()) {
                 continue;
             }
             std::fs::remove_dir_all(e.path()).map_err(|err| store(format!("sweeping {}: {err}", e.path().display())))?;
@@ -3186,7 +3444,7 @@ pub fn unused_snapshots(c: &env::Cauldron) -> Vec<String> {
             }
         }
         let mdir = dir(c).join(merge);
-        let used = mdir.join(JOURNAL).exists() || mdir.join(RECORD).exists() || e.path().join(UNDO).exists() || e.path().join(UNDOING).exists();
+        let used = started(&mdir) || e.path().join(UNDO).exists() || e.path().join(UNDOING).exists() || e.path().join(UNDOING_V2).exists();
         if !used {
             out.push(e.path().display().to_string());
         }
@@ -3218,8 +3476,35 @@ fn own_dir(_c: &env::Cauldron, merge: &str) -> String {
 pub const UNDOING: &str = "merge-undoing.json";
 
 /// The marker's path for `c`.
+/// **The name of this release's undo marker on a soup with a versioned
+/// grammar** (spine schema 2). Releases through 0.1.20 read only [`UNDOING`],
+/// and theirs resume an undo from it by moving files, without opening the
+/// soup (which they cannot), whatever they answer. Under this name an undo
+/// this release began, and that was cut short, is never acted on by them;
+/// this release reads both names (an older release's [`UNDOING`] on such a
+/// soup is [`foreign_marker`]).
+pub const UNDOING_V2: &str = "merge-undoing.v2.json";
+
+/// The undo marker's path: the one present, if any (this release's name
+/// first); else, for a new one, [`UNDOING_V2`] on a versioned soup and
+/// [`UNDOING`] otherwise (where an older release finishing it is the right
+/// recovery, since it can open that soup).
 fn undoing_path(c: &env::Cauldron) -> PathBuf {
-    env::private::data_dir(c).join(UNDOING)
+    let d = env::private::data_dir(c);
+    let (v2, v1) = (d.join(UNDOING_V2), d.join(UNDOING));
+    if v2.exists() {
+        v2
+    } else if v1.exists() || !soup_versioned(&c.soup()) {
+        v1
+    } else {
+        v2
+    }
+}
+
+/// The file name of `c`'s undo marker ([`undoing_path`]), for its copy in the
+/// snapshot (which an older release's `--abandon-undo` reads).
+pub(crate) fn undoing_name(c: &env::Cauldron) -> &'static str {
+    if undoing_path(c).file_name().and_then(|n| n.to_str()) == Some(UNDOING_V2) { UNDOING_V2 } else { UNDOING }
 }
 
 /// **The undo of a merge into `c` that was cut short**, if there is one:
@@ -3345,8 +3630,8 @@ pub fn undo(dst: &Target, merge: &str, by: &str, var: Option<&str>) -> Result<Va
         );
     }
     let mdir = dir(c).join(merge);
-    let record: Value = match std::fs::read_to_string(mdir.join(RECORD)) {
-        Ok(t) => serde_json::from_str(&t).map_err(|e| store(format!("{} will not parse: {e}", mdir.join(RECORD).display())))?,
+    let record: Value = match std::fs::read_to_string(record_in(&mdir)) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| store(format!("{} will not parse: {e}", record_in(&mdir).display())))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(done) = undone(c, merge) {
                 refuse!(
@@ -3360,14 +3645,14 @@ pub fn undo(dst: &Target, merge: &str, by: &str, var: Option<&str>) -> Result<Va
                 Code::NotFound,
                 "REFUSED: cauldron `{}` holds no finished merge {merge} (no {}). Nothing was changed. The merges it holds: {}.",
                 c.name,
-                mdir.join(RECORD).display(),
+                record_in(&mdir).display(),
                 recorded(c).iter().filter_map(|r| r["merge"].as_str().map(str::to_string)).collect::<Vec<_>>().join(", ")
             )
         }
-        Err(e) => return Err(store(format!("reading {}: {e}", mdir.join(RECORD).display()))),
+        Err(e) => return Err(store(format!("reading {}: {e}", record_in(&mdir).display()))),
     };
     undo_gate(dst, merge, &record, by == "tty", var)?;
-    let Some(snap) = record["snapshot"]["dir"].as_str().map(PathBuf::from) else {
+    let Some(snap) = record["snapshot"]["dir"].as_str().or_else(|| record["snapshot"]["versioned"]["dir"].as_str()).map(PathBuf::from) else {
         refuse!(Code::Usage, "REFUSED: merge {merge} recorded no snapshot to undo it from. Nothing was changed.");
     };
     if !snap.join(crate::snapshot::MANIFEST).is_file() {
@@ -3400,7 +3685,7 @@ pub fn undo(dst: &Target, merge: &str, by: &str, var: Option<&str>) -> Result<Va
     let aside = undone_dir(c, merge, &at);
     let reason = undo_hold_reason(c, merge);
     let mut marker = json!({
-        "format": FORMAT,
+        "format": UNDO_MARKER_FORMAT,
         "merge": merge,
         "env": dst.env.name,
         "cauldron": c.name,
@@ -3415,7 +3700,7 @@ pub fn undo(dst: &Target, merge: &str, by: &str, var: Option<&str>) -> Result<Va
     // The marker first: from here on every writer of this release is
     // refused (or finishes the undo), and a cut is resumable.
     write_atomic(&undoing_path(c), &marker)?;
-    let _ = crate::snapshot::write_json(&snap.join(UNDOING), &marker);
+    let _ = crate::snapshot::write_json(&snap.join(undoing_name(c)), &marker);
     fault::at_undo("marked");
     resume_undo(c, std::mem::take(&mut marker), "")
 }
@@ -3481,6 +3766,10 @@ pub(crate) fn marker_unsound(c: &env::Cauldron, m: &Value) -> Option<String> {
 /// finishes it, never over a write that came after it began). `finished_by`
 /// names what finished an undo cut short (empty for one that ran through).
 pub fn resume_undo(c: &env::Cauldron, mut m: Value, finished_by: &str) -> Result<Value> {
+    if let Some(why) = foreign_marker(c, &m) {
+        return Err(Error::new(Code::NotAtRest, format!("REFUSED: cauldron `{}`: {why}. Nothing was written.", c.name))
+            .with_detail(json!({"reason": "older-release-undo-marker", "merge": m["merge"], "clear": stuck::recover_cmd(c, "--abandon-undo")})));
+    }
     let merge = m["merge"].as_str().unwrap_or("").to_string();
     let snap = PathBuf::from(m["snapshot"].as_str().unwrap_or(""));
     let aside = PathBuf::from(m["aside"].as_str().unwrap_or(""));
@@ -3511,14 +3800,14 @@ pub fn resume_undo(c: &env::Cauldron, mut m: Value, finished_by: &str) -> Result
                 return e;
             }
             let _ = std::fs::remove_file(undoing_path(c));
-            let _ = std::fs::remove_file(snap.join(UNDOING));
+            let _ = std::fs::remove_file(snap.join(undoing_name(c)));
             dropped(c, &m, why, finished_by)
         };
         let mdir = dir(c).join(&merge);
-        let Some(record) = std::fs::read_to_string(mdir.join(RECORD)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+        let Some(record) = std::fs::read_to_string(record_in(&mdir)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
             return Err(drop_it(Error::new(
                 Code::NotFound,
-                format!("the record of merge {merge} ({}) is gone or cannot be read", mdir.join(RECORD).display()),
+                format!("the record of merge {merge} ({}) is gone or cannot be read", record_in(&mdir).display()),
             )));
         };
         let checked = if snap.join(crate::snapshot::MANIFEST).is_file() {
@@ -3552,7 +3841,7 @@ pub fn resume_undo(c: &env::Cauldron, mut m: Value, finished_by: &str) -> Result
                 .collect(),
         );
         write_atomic(&undoing_path(c), &m)?;
-        let _ = crate::snapshot::write_json(&snap.join(UNDOING), &m);
+        let _ = crate::snapshot::write_json(&snap.join(undoing_name(c)), &m);
         fault::at_undo("recorded");
         checked_now = fresh;
     }
@@ -3607,7 +3896,7 @@ pub fn resume_undo(c: &env::Cauldron, mut m: Value, finished_by: &str) -> Result
     }
     crate::snapshot::write_json(&snap.join(UNDO), &doc)?;
     let _ = std::fs::remove_file(undoing_path(c));
-    let _ = std::fs::remove_file(snap.join(UNDOING));
+    let _ = std::fs::remove_file(snap.join(undoing_name(c)));
     Ok(doc)
 }
 
@@ -3667,7 +3956,7 @@ fn merge_writes(c: &env::Cauldron, merge: &str) -> Result<crate::snapshot::Merge
 /// (after a crash and a recover, a release that knows nothing of merges
 /// too), and putting the snapshot back would remove it: refused, listing
 /// what changed by count and id.
-fn refuse_changed(c: &env::Cauldron, merge: &str, _record: &Value, snap: &Path) -> Result<()> {
+pub(crate) fn refuse_changed(c: &env::Cauldron, merge: &str, _record: &Value, snap: &Path) -> Result<()> {
     // A snapshot that is not there reads as an empty cauldron, which would
     // make the target's own records look like later writes.
     if !snap.join(crate::snapshot::MANIFEST).is_file() || !snap.join(crate::snapshot::FILES).is_dir() {
@@ -3706,11 +3995,23 @@ fn changed_since(c: &env::Cauldron, merge: &str, diff: Value, snap: &Path) -> Er
         .filter_map(|v| v.as_str().map(|s| s.rsplit('/').next().unwrap_or(s).to_string()))
         .take(20)
         .collect();
-    let see = if ids.is_empty() {
-        format!("`cauldron soup changes --env {} --cauldron {}` lists the writes since", c.env, c.name)
-    } else {
-        format!("`cauldron soup get {} --env {} --cauldron {}` shows them", ids.join(" "), c.env, c.name)
-    };
+    // Each kind of change names the command that shows it (U12i X6: a
+    // grammar registration is not a soup write, and `soup changes` lists
+    // none).
+    let has = |k: &str| diff.get(k).is_some();
+    let mut sees = Vec::new();
+    if !ids.is_empty() {
+        sees.push(format!("`cauldron soup get {} --env {} --cauldron {}` shows the records", ids.join(" "), c.env, c.name));
+    } else if has("soup_txs") || has("records") || has("edges") {
+        sees.push(format!("`cauldron soup changes --env {} --cauldron {}` lists the soup writes since", c.env, c.name));
+    }
+    if has("grammars") {
+        sees.push(format!("`cauldron soup grammar list --env {} --cauldron {}` shows each pool and its versions", c.env, c.name));
+    }
+    if has("dumps") || has("dump_txs") || has("blobs") {
+        sees.push(format!("`cauldron soup dumps --env {} --cauldron {}` lists the dumps", c.env, c.name));
+    }
+    let see = if sees.is_empty() { format!("the files named above, under {}", env::private::data_dir(c).display()) } else { sees.join("; ") };
     Error::new(
         Code::ChangedSince,
         format!(
@@ -3822,8 +4123,8 @@ pub fn status(c: &env::Cauldron, merge: &str) -> Result<Value> {
     let mdir = dir(c).join(merge);
     let mut doc = json!({"env": c.env, "cauldron": c.name, "merge": merge});
     let read = |p: &Path| -> Option<Value> { std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()) };
-    let journal = read(&mdir.join(JOURNAL));
-    let record = read(&mdir.join(RECORD));
+    let journal = read(&journal_in(&mdir));
+    let record = read(&record_in(&mdir));
     let snaps = snapshots_of(c, merge);
     doc["snapshots"] = json!(snaps.iter().map(|p| p.display().to_string()).collect::<Vec<_>>());
     if let Some(u) = undo_pending(c)?.filter(|u| u["merge"] == json!(merge)) {
@@ -3892,7 +4193,7 @@ pub fn status(c: &env::Cauldron, merge: &str) -> Result<Value> {
             doc["state"] = json!(if held["state"] == "before-merge" { "unknown" } else { "partial" });
             doc["note"] = json!(format!(
                 "merge {merge} finished, but its record ({}) is not there: it cannot be undone. The cauldron holds {}; {}.",
-                mdir.join(RECORD).display(),
+                record_in(&mdir).display(),
                 held["soup"].as_str().unwrap_or(""),
                 held["dumps"].as_str().unwrap_or("")
             ));
@@ -3963,7 +4264,7 @@ pub fn recorded(c: &env::Cauldron) -> Vec<Value> {
     if let Ok(rd) = std::fs::read_dir(dir(c)) {
         for e in rd.flatten() {
             let Some(n) = merge_serial(&e.file_name().to_string_lossy()) else { continue };
-            if let Some(v) = std::fs::read_to_string(e.path().join(RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            if let Some(v) = std::fs::read_to_string(record_in(&e.path())).ok().and_then(|t| serde_json::from_str(&t).ok()) {
                 out.push((n, v));
             }
         }

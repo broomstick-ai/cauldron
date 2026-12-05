@@ -16,18 +16,37 @@ cauldron soup grammar — a cauldron's grammars (ontologies), and adding your ow
         id prefixes and kinds already taken; reach targets). JSON out: `ok`, `problems`
         (each with its `rule`, where in the file `at`, and `detail`), and the grammar's
         `schema` and `digest`. Exit 0 when ok, 1 when not.
-    cauldron soup grammar add <file> --env <e> --cauldron <c> [--pool <p>]
+    cauldron soup grammar add <file> --env <e> --cauldron <c> [--pool <p>] [--yes]
         Register the grammar as a new pool of the cauldron's soup (the pool is named by
         --pool, else by the file's `pool`, else by its kind). An owner act: it runs with an
         interactive terminal, or where the owner opened `grammar` (`cauldron owner-acts
         open --only grammar`). When the `mcp` service holds the soup, the add is sent to
         it and made through its own handle (`forwarded_to`); no grant is touched. Adding
         the same grammar again changes nothing (`already-added`).
+        A file of a kind the cauldron already holds is that grammar's NEXT VERSION
+        (`version` one more than the pool's): it is judged against the version before it
+        and added to the same pool (`version-added`). No record is rewritten: each keeps
+        the version it was written under, and moves to a newer one only by being
+        superseded. Added types, optional fields, edge kinds, states and endpoints need no
+        mapping. A type, field, edge kind or state the new version no longer declares
+        needs one: format `cauldron-grammar/2` and a `retired` block naming each as
+        removed (`{}`) or renamed (`{\"renamed_to\": ...}`); it stays readable on the
+        records that have it, and a new write that uses it is refused. Narrowing a kept
+        name, changing an id prefix or removing an endpoint is refused.
+        THE FIRST SECOND VERSION IN A SOUP IS PERMANENT: from then on releases 0.1.23 and
+        earlier can no longer write to that soup, and there is no way back (a version is
+        never removed, and a pool with more than one version cannot be removed). `add`
+        says so before it writes and asks [y/N] at a terminal; without one it is refused
+        unless --yes is given (for scripts).
     cauldron soup grammar list [--env <e>] [--cauldron <c>]
         Every pool of the soup: pool, kind, version, `origin` (builtin or user), types, id
-        prefixes, node count, and a user grammar's digest.
-    cauldron soup grammar show <pool> [--env <e>] [--cauldron <c>]
-        One pool's pinned grammar, as a grammar file.
+        prefixes, node count, and a user grammar's digest and `versions` (each with how
+        many records were written under it, and what it retired).
+    cauldron soup grammar show <pool> [--version <n>] [--file] [--env <e>] [--cauldron <c>]
+        One pool's grammar, as a grammar file: a user pool's current version (or version
+        <n>), with its `retired` block, the digest of the pin it makes, and every name
+        retired so far (`retired_in_force`). With --file, only the grammar file, which
+        `grammar add` takes as it is (`... --file > v2.json`, then `grammar add v2.json`).
     cauldron soup grammar rebind <pool> --env <e> --cauldron <c> [--yes]
         Take the pool file now in the soup as the pool's own: a copy restored from a backup
         taken before the pool's last write, or a pool an earlier build added. Refused unless
@@ -42,7 +61,7 @@ cauldron soup grammar — a cauldron's grammars (ontologies), and adding your ow
         record is never deleted). An owner act; while the `mcp` service holds the soup it
         is sent to it. Without --yes, judges only.
 
-  The file format is `cauldron-grammar/1`: the published grammar.json shape
+  The file format is `cauldron-grammar/1` (or `/2`, the same plus `retired`): the published grammar.json shape
   (schema/soup/*/grammar.json) plus `\"format\": \"cauldron-grammar/1\"`, with `pool`
   optional. Its JSON Schema is schema/soup/grammar.schema.json; a worked example is
   schema/soup/examples/reading-list.grammar.json. The rules: the kind has a hyphen
@@ -63,7 +82,9 @@ struct Args {
     env: Option<String>,
     cauldron: Option<String>,
     pool: Option<String>,
+    version: Option<String>,
     yes: bool,
+    file: bool,
     pos: Vec<String>,
 }
 
@@ -83,7 +104,11 @@ fn parse(verb: &str, args: &[String]) -> Result<Args> {
             a.yes = true;
             continue;
         }
-        if !["--env", "--cauldron", "-c", "--pool"].contains(&flag) {
+        if flag == "--file" {
+            a.file = true;
+            continue;
+        }
+        if !["--env", "--cauldron", "-c", "--pool", "--version"].contains(&flag) {
             bail!("unknown option `{s}` for `cauldron soup grammar {verb}` (`cauldron soup grammar help`)");
         }
         let v = match inline {
@@ -93,6 +118,7 @@ fn parse(verb: &str, args: &[String]) -> Result<Args> {
         match flag {
             "--env" => a.env = Some(v),
             "--pool" => a.pool = Some(v),
+            "--version" => a.version = Some(v),
             _ => a.cauldron = Some(v),
         }
     }
@@ -155,7 +181,12 @@ fn check(args: &[String]) -> Result<i32> {
     let file = one_file("check", &a)?;
     let bytes = read_file(file)?;
     let t = if a.env.is_some() || a.cauldron.is_some() { Some(target("check", &a, false)?) } else { None };
-    let v = soup_door::grammars::check(t.as_ref(), &bytes, a.pool.as_deref())?;
+    let mut v = soup_door::grammars::check(t.as_ref(), &bytes, a.pool.as_deref())?;
+    if let Some(t) = t.as_ref() {
+        if let Some(pool) = crosses_fence(t, &v).map(str::to_string) {
+            v["permanent"] = Value::String(fence_words(&t.cauldron.name, &pool));
+        }
+    }
     print(&v)?;
     Ok(if v["ok"] == Value::Bool(true) { 0 } else { 1 })
 }
@@ -200,6 +231,10 @@ fn add(args: &[String]) -> Result<i32> {
             e.name
         ),
     )?;
+    // The one-way fence, said before anything is written (U12i X4).
+    if let Some(rc) = fence(&t, &judged, &command, a.yes)? {
+        return Ok(rc);
+    }
     let mut tries = 0;
     loop {
         tries += 1;
@@ -219,6 +254,54 @@ fn add(args: &[String]) -> Result<i32> {
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+/// The words of the one-way fence, for a soup whose grammar is about to have
+/// its second version (also printed by `grammar check`).
+pub(crate) fn fence_words(cauldron: &str, pool: &str) -> String {
+    format!(
+        "This adds a second version to pool `{pool}`, the first in cauldron `{cauldron}`'s soup. It is PERMANENT: from then \
+         on, releases 0.1.23 and earlier can no longer write to this soup (they refuse to open it for writing; their reads \
+         still work), and there is no way back: a version is never removed, the soup's spine stays at schema 2, and a pool \
+         with more than one version cannot be removed. Every program that writes this soup must be this release or later."
+    )
+}
+
+/// The pool this judged file would give the soup's first second version,
+/// if it would.
+fn crosses_fence<'a>(t: &soup_door::target::Target, judged: &'a Value) -> Option<&'a str> {
+    if judged["version_of"].is_null() || soup_door::merge::soup_versioned(&t.cauldron.soup()) {
+        return None;
+    }
+    judged["pool"].as_str()
+}
+
+/// **Say the fence, then ask** when this add would give the soup its first
+/// pool with a second version. `None`: go on (no fence crossed, `--yes`, or
+/// `yes` typed at the terminal). `Some(rc)`: stop, nothing written.
+fn fence(t: &soup_door::target::Target, judged: &Value, command: &str, yes: bool) -> Result<Option<i32>> {
+    let Some(pool) = crosses_fence(t, judged) else { return Ok(None) };
+    eprintln!("{}", fence_words(&t.cauldron.name, pool));
+    if yes {
+        eprintln!("--yes: going on.");
+        return Ok(None);
+    }
+    if crate::owner_acts::at_terminal() {
+        use std::io::{BufRead, Write};
+        eprint!("Add it, permanently? [y/N] ");
+        std::io::stderr().flush().ok();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).ok();
+        if matches!(line.trim(), "y" | "Y" | "yes") {
+            return Ok(None);
+        }
+        eprintln!("Stopped. Nothing was written.");
+        return Ok(Some(1));
+    }
+    eprintln!(
+        "REFUSED: without a terminal to confirm it, this add is made only with --yes. Nothing was written. To add it:\n    {command} --yes"
+    );
+    Ok(Some(1))
 }
 
 /// What to run when the service holding the soup cannot take the add: stop
@@ -415,6 +498,12 @@ fn show(args: &[String]) -> Result<i32> {
         bail!("`cauldron soup grammar show` takes one pool name (`cauldron soup grammar list`)");
     };
     let pool = soup_door::reads::checked_pool(pool)?;
-    print(&soup_door::grammars::show(&target("show", &a, false)?, &pool)?)?;
+    let version = match a.version.as_deref() {
+        None => None,
+        Some(v) => Some(v.parse::<u32>().ok().filter(|n| *n >= 1).with_context(|| format!("`--version {v}`: a version is a number from 1"))?),
+    };
+    let doc = soup_door::grammars::show(&target("show", &a, false)?, &pool, version)?;
+    // `--file`: the grammar file alone, as `grammar add` takes it.
+    print(if a.file { &doc["grammar"] } else { &doc })?;
     Ok(0)
 }

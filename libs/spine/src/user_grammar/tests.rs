@@ -72,8 +72,15 @@ fn format_and_unknown_keys_refuse_by_name() {
     v.as_object_mut().unwrap().remove("format");
     refused_by(v, "wrong_format");
     let mut v = sample();
-    v["format"] = json!("cauldron-grammar/2");
+    v["format"] = json!("cauldron-grammar/3");
     refused_by(v, "wrong_format");
+    // Format 2 is format 1 plus `retired`; a format-1 file may not carry one.
+    let mut v = sample();
+    v["format"] = json!("cauldron-grammar/2");
+    assert!(rules_of(&v, &[]).is_empty(), "format 2 is read");
+    let mut v = sample();
+    v["retired"] = json!({"node_types": {"magazine": {}}});
+    refused_by(v, "retired_needs_format_2");
     // A key of a later format, at any depth, is never ignored.
     let mut v = sample();
     v["node_types"]["book"]["fields"]["handle"]["pattern"] = json!("(a+)+$");

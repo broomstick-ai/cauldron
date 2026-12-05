@@ -358,8 +358,13 @@ pub fn restore_except(c: &env::Cauldron, dir: &Path, aside: &Path, only: Option<
         std::fs::rename(s.base.join(rel), &to).map_err(|e| store(format!("moving {} aside: {e}", s.base.join(rel).display())))
     };
     let (mut put_back, mut moved, mut kept) = (0usize, 0usize, 0usize);
-    // Files the snapshot does not hold: aside.
-    for f in have_files.difference(&want.keys().cloned().collect()) {
+    // Files the snapshot does not hold: aside; a merge directory's stub
+    // `journal.json` after the rest of its directory (see restore_guarded).
+    let wanted: BTreeSet<String> = want.keys().cloned().collect();
+    let mut gone: Vec<&String> = have_files.difference(&wanted).collect();
+    let stub = |p: &str| p.strip_suffix(crate::merge::JOURNAL).is_some_and(|d| d.ends_with('/') && have_files.contains(&format!("{d}{}", crate::merge::JOURNAL_V2)));
+    gone.sort_by_key(|p| (stub(p), p.to_string()));
+    for f in gone {
         move_aside(f)?;
         moved += 1;
     }
@@ -503,6 +508,49 @@ pub fn outside(base: &Path, soup_name: &str, leave_out: Option<&MergeWrites>) ->
             }
         }
     }
+    // User grammars: every pin of every user pool, and every row of the
+    // spine's registry of them. A merge registers none, so any difference
+    // is a `grammar add` (a pool, or a pool's next version), `rebind` or
+    // `remove` made since it began, which putting the snapshot back would
+    // undo.
+    let mut grammars = BTreeMap::new();
+    for pool in &pools {
+        let name = spine::schema_def::PoolName::new(pool);
+        let handle = spine::pool::Pool::open_read_only(&spine::pool::Pool::path_in(&soup, &name)).map_err(|e| store(format!("reading pool `{pool}`: {e}")))?;
+        if !spine::user_grammar::is_user_kind(handle.grammar().kind.as_str()) {
+            continue;
+        }
+        for pin in handle.pins().map_err(store)? {
+            grammars.insert(format!("pool `{pool}` pinned to `{}@{}`", pin.kind, pin.version), h(&json!(spine::user_grammar::digest(&pin))));
+        }
+    }
+    if soup.join(spine::spine_db::SPINE_FILE).is_file() {
+        let conn = spine::offline::read_only_connection(&soup.join(spine::spine_db::SPINE_FILE)).map_err(store)?;
+        // Each pool's versions as its history reads them: version 1 is the
+        // registry row until a second version records it, so it is the same
+        // entry before and after.
+        for row in spine::user_registry::read(&conn).map_err(store)?.unwrap_or_default().into_values() {
+            for v in spine::user_versions::history(&conn, &row).map_err(store)? {
+                grammars.insert(format!("registered `{}` version {}", row.pool, v.version), h(&json!(v.digest)));
+            }
+        }
+        for (table, sql) in [
+            ("user_pools", "SELECT 'registered pool `' || pool || '` (' || kind || ')', state FROM user_pools"),
+            ("user_pool_forgiven", "SELECT 'lost write of `' || pool || '` ' || tx_hash || '/' || part, at FROM user_pool_forgiven"),
+            ("user_pool_lost_ids", "SELECT 'lost id `' || pool || '` ' || id, at FROM user_pool_lost_ids"),
+        ] {
+            let has: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).map_err(store)?;
+            if has == 0 {
+                continue;
+            }
+            let mut st = conn.prepare(sql).map_err(store)?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(store)?;
+            for r in rows {
+                let (k, v) = r.map_err(store)?;
+                grammars.insert(k, h(&json!(v)));
+            }
+        }
+    }
     for (from, kind, to, note, fields) in all_edges {
         let to_id = to.split('@').next().unwrap_or(&to).to_string();
         if merged_nodes.contains(&to) || merged_nodes.contains(&to_id) {
@@ -569,7 +617,7 @@ pub fn outside(base: &Path, soup_name: &str, leave_out: Option<&MergeWrites>) ->
         }
         files.insert(f.clone(), digest(&base.join(&f))?.0);
     }
-    Ok(json!({"soup_txs": soup_txs, "records": records, "edges": edges, "dumps": dumps, "dump_txs": dump_txs, "blobs": blobs, "files": files}))
+    Ok(json!({"soup_txs": soup_txs, "records": records, "edges": edges, "dumps": dumps, "dump_txs": dump_txs, "blobs": blobs, "files": files, "grammars": grammars}))
 }
 
 /// **What differs between two [`outside`]s** (the snapshot's, then the
@@ -589,7 +637,7 @@ pub fn outside_changed(before: &Value, now: &Value) -> Value {
             out.insert(k.into(), json!({"added": added.len(), "removed": removed.len(), "added_ids": added.iter().take(50).collect::<Vec<_>>(), "removed_ids": removed.iter().take(50).collect::<Vec<_>>()}));
         }
     }
-    for k in ["records", "dumps", "blobs", "files"] {
+    for k in ["records", "dumps", "blobs", "files", "grammars"] {
         let (a, b) = (map(&before[k]), map(&now[k]));
         let added: Vec<&String> = b.keys().filter(|x| !a.contains_key(*x)).collect();
         let removed: Vec<&String> = a.keys().filter(|x| !b.contains_key(*x)).collect();
@@ -615,6 +663,7 @@ pub fn outside_said(d: &Value) -> Vec<String> {
         "dumps" => "dump(s) that are not the merge's",
         "dump_txs" => "dumps-store write(s) that are not the merge's",
         "blobs" => "blob(s) no dump of the merge names",
+        "grammars" => "user grammar registration(s) and pin(s) a merge never writes (a `grammar add` of a pool or of a pool's next version, a `rebind` or a `remove` since the merge)",
         _ => "other file(s) of the cauldron",
     };
     for (k, v) in d.as_object().into_iter().flatten() {
@@ -718,9 +767,18 @@ pub fn restore_guarded(c: &env::Cauldron, dir: &Path, aside: &Path, start: &BTre
     let mut all: BTreeSet<String> = want.keys().cloned().collect();
     all.extend(have_files.iter().cloned());
     all.extend(start.keys().cloned());
-    let mut order: Vec<String> = all.into_iter().collect();
+    // A merge directory's stub `journal.json` (beside a `journal.v2.json`)
+    // goes last of its group: while any file of the directory is still
+    // there, the stub is too, so an older release's `soup recover`, which
+    // removes a merge directory holding neither `journal.json` nor
+    // `merge.json`, leaves it (U12i X1; found by mk1 at undo `file:5`).
+    let stub = |p: &str| {
+        p.strip_suffix(crate::merge::JOURNAL)
+            .is_some_and(|d| d.ends_with('/') && all.contains(&format!("{d}{}", crate::merge::JOURNAL_V2)))
+    };
+    let mut order: Vec<String> = all.iter().cloned().collect();
     // Within a store's spine group, the side files before the spine file.
-    order.sort_by_key(|p| (group(p), p.ends_with(&format!("/{spine}")), p.clone()));
+    order.sort_by_key(|p| (group(p), stub(p), p.ends_with(&format!("/{spine}")), p.clone()));
     env::private::make_dir(aside).map_err(|e| store(format!("making {}: {e}", aside.display())))?;
     let move_aside = |rel: &str| -> Result<()> {
         let mut at = aside.to_path_buf();

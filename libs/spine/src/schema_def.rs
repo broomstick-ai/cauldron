@@ -139,6 +139,50 @@ pub struct PoolGrammar {
     pub version: u32,
     pub node_types: BTreeMap<String, NodeTypeDef>,
     pub edge_kinds: BTreeMap<String, EdgeKindDef>,
+    /// **The names a user grammar's versions renamed** (`user_versions`),
+    /// each resolved to its live name: what an edge or a field written under
+    /// the old name counts as, wherever a rule counts by name (a mint rule,
+    /// an at-most-one slice, a required edge kept on unlink). Empty (and
+    /// left out of the JSON, so every pin without a rename is what it was)
+    /// for every grammar with no renamed name.
+    #[serde(default, skip_serializing_if = "Renamed::is_empty")]
+    pub renamed: Renamed,
+}
+
+/// [`PoolGrammar::renamed`]: retired edge kinds → live edge kind; retired
+/// fields (`<type>.<field>`) → live field name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Renamed {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edges: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+}
+
+impl Renamed {
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty() && self.fields.is_empty()
+    }
+}
+
+impl PoolGrammar {
+    /// The edge kinds that count as `kind`: itself and every retired kind
+    /// renamed (through any chain) into it.
+    pub fn edge_family(&self, kind: &str) -> Vec<String> {
+        let mut out = vec![kind.to_string()];
+        out.extend(self.renamed.edges.iter().filter(|(_, live)| live.as_str() == kind).map(|(old, _)| old.clone()));
+        out
+    }
+    /// Does a record of `node_type` carrying `fields` hold field `f` (or a
+    /// retired field renamed into it)?
+    pub fn holds_field(&self, node_type: &str, f: &str, has: &dyn Fn(&str) -> bool) -> bool {
+        has(f)
+            || self
+                .renamed
+                .fields
+                .iter()
+                .any(|(old, live)| live == f && old.split_once('.').is_some_and(|(t, of)| t == node_type && has(of)))
+    }
 }
 
 /// One node type: its fields, its state vocabulary, its count cells.
@@ -1468,7 +1512,7 @@ impl PoolGrammar {
                 // `exec::projected_occupancy` — and the survivors counted.
                 // The minted node has no edges outside this part, so the
                 // set starts empty.
-                let found = Self::surviving_edges(&ix, id, kname);
+                let found = self.surviving_edges(&ix, id, kname);
                 if found < *minimum {
                     // THE IMPORT ISSUE: a CARRIED
                     // node whose v5 source never had this edge — it says so
@@ -1488,7 +1532,7 @@ impl PoolGrammar {
                 }
             }
             if !tdef.required_at_mint_any_of.is_empty() {
-                if let Some(f) = Self::one_of_shortfall(&ix, id, node_type, tdef) {
+                if let Some(f) = self.one_of_shortfall(&ix, id, node_type, tdef) {
                     // The one-of's import issue: declared under ANY of its
                     // alternatives' edge kinds, and waived only when the
                     // part carries NO edge of ANY alternative's kinds.
@@ -1498,7 +1542,7 @@ impl PoolGrammar {
                         .flat_map(|a| a.edges.keys().map(String::as_str))
                         .collect();
                     let waived = carried_in_part(tdef, id)
-                        && kinds.iter().all(|k| Self::surviving_edges(&ix, id, k) == 0)
+                        && kinds.iter().all(|k| self.surviving_edges(&ix, id, k) == 0)
                         && kinds.iter().any(|k| declares_never_had(part, id, k));
                     if !waived {
                         return Err(fail(f));
@@ -1513,22 +1557,31 @@ impl PoolGrammar {
     /// removes applied in delta order over a set keyed on the target (the
     /// closes the add-then-remove hole). The minted node has no
     /// edges outside the part, so the set starts empty.
-    fn surviving_edges(ix: &PartIndex<'_>, id: &NodeId, kind: &str) -> u32 {
-        let mut survivors: BTreeSet<&QualifiedNodeId> = BTreeSet::new();
-        for (add, dst) in ix.edges.get(&(id, kind)).map(Vec::as_slice).unwrap_or(&[]) {
-            if *add {
-                survivors.insert(dst);
-            } else {
-                survivors.remove(dst);
+    ///
+    /// An edge of a retired kind renamed into `kind` ([`Self::edge_family`])
+    /// counts as `kind`: a rule follows the rename, so a record written
+    /// under the old name meets the rule the new name states.
+    fn surviving_edges(&self, ix: &PartIndex<'_>, id: &NodeId, kind: &str) -> u32 {
+        let mut all: BTreeSet<&QualifiedNodeId> = BTreeSet::new();
+        for k in self.edge_family(kind) {
+            let mut survivors: BTreeSet<&QualifiedNodeId> = BTreeSet::new();
+            for (add, dst) in ix.edges.get(&(id, k.as_str())).map(Vec::as_slice).unwrap_or(&[]) {
+                if *add {
+                    survivors.insert(dst);
+                } else {
+                    survivors.remove(dst);
+                }
             }
+            all.extend(survivors);
         }
-        u32::try_from(survivors.len()).unwrap_or(u32::MAX)
+        u32::try_from(all.len()).unwrap_or(u32::MAX)
     }
 
     /// Judge [`NodeTypeDef::required_at_mint_any_of`] for the node `id`
     /// minted by `part`: `None` when some alternative holds in full, else the
     /// fault of the closest alternative (rule on [`MintAlternative`]).
     fn one_of_shortfall(
+        &self,
         ix: &PartIndex<'_>,
         id: &NodeId,
         node_type: &str,
@@ -1536,13 +1589,15 @@ impl PoolGrammar {
     ) -> Option<GrammarFault> {
         // A field is present when the CREATE carries it or the same part
         // SETs it whole; no delta removes a field, so presence only grows.
-        let has_field = |f: &str| ix.fields.get(id).is_some_and(|fs| fs.contains(f));
+        let has_raw = |f: &str| ix.fields.get(id).is_some_and(|fs| fs.contains(f));
+        // A retired field renamed into `f` counts as `f` (the rule follows the rename).
+        let has_field = |f: &str| self.holds_field(node_type, f, &has_raw);
         let mut best: Option<(u64, GrammarFault)> = None;
         for alt in &tdef.required_at_mint_any_of {
             let mut progress: u64 = 0;
             let mut shortfall: Option<GrammarFault> = None;
             for (kname, minimum) in &alt.edges {
-                let found = Self::surviving_edges(ix, id, kname);
+                let found = self.surviving_edges(ix, id, kname);
                 progress += u64::from(found.min(*minimum));
                 if found < *minimum && shortfall.is_none() {
                     shortfall = Some(GrammarFault::required_edge(node_type, kname, *minimum, found));
@@ -2112,6 +2167,7 @@ pub mod fixtures {
             version: 1,
             node_types,
             edge_kinds,
+            renamed: Default::default(),
         }
     }
 
@@ -2158,6 +2214,7 @@ pub mod fixtures {
             version: 2,
             node_types,
             edge_kinds,
+            renamed: Default::default(),
         }
     }
 
@@ -2251,6 +2308,7 @@ pub mod fixtures {
             version,
             node_types,
             edge_kinds,
+            renamed: Default::default(),
         }
     }
 
@@ -2276,6 +2334,7 @@ pub mod fixtures {
             version: 4,
             node_types,
             edge_kinds: BTreeMap::new(),
+            renamed: Default::default(),
         }
     }
 

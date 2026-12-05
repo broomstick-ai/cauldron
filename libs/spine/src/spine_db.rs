@@ -182,6 +182,19 @@ CREATE TABLE quiescers (
 /// recovery pass would abort it under a live tranche.
 pub const SPINE_SCHEMA_VERSION: u32 = 1;
 
+/// **Spine schema 2: a soup with a versioned user grammar** (issue #28,
+/// `crate::user_versions`). Nothing about the spine file's tables changes
+/// beyond the `user_pool_versions` history; what changes is what the pool
+/// pins mean: a pin declares names an earlier version RETIRED, which only a
+/// release that knows versions refuses to a new write. So the first time a
+/// soup's user grammar gets a second version, the spine moves from
+/// [`SPINE_SCHEMA_VERSION`] to this, and every release before this one
+/// refuses to open the soup for writing, by name
+/// ([`crate::error::SpineError::SpineSchemaNewer`]); a soup with no second
+/// version stays at 1, exactly as before. This binary opens both, and is
+/// what every production open passes as the highest version it knows.
+pub const SPINE_SCHEMA_VERSIONED: u32 = 2;
+
 /// The tranche record, `IF NOT EXISTS` so the same text both
 /// creates a fresh spine and upgrades a version-0 one in place.
 ///
@@ -420,12 +433,12 @@ impl SpineDb {
     /// - a spine NEWER than `binary_version` → refused by name,
     ///   [`SpineError::SpineSchemaNewer`] — nothing written;
     /// - a spine OLDER (a version-0 spine from before the tranche record) →
-    ///   upgraded in place to `binary_version`'s shape, in one IMMEDIATE
+    ///   upgraded in place to version 1's shape, in one IMMEDIATE
     ///   transaction (two processes opening at once serialize, and the second
     ///   finds the work done);
-    /// - equal → nothing.
+    /// - equal, or 1 or 2 (the same tables; [`SPINE_SCHEMA_VERSIONED`]) → nothing.
     ///
-    /// `binary_version` is [`SPINE_SCHEMA_VERSION`] on every production path;
+    /// `binary_version` is [`SPINE_SCHEMA_VERSIONED`] on every production path;
     /// only the test-support "older binary" simulation passes another
     /// (`Cauldron::open_as_older_binary`).
     pub(crate) fn fence_and_upgrade(&mut self, binary_version: u32) -> Result<()> {
@@ -448,7 +461,10 @@ impl SpineDb {
                 binary_version,
             });
         }
-        if found == binary_version {
+        // 1 and 2 have the same tables (2 only says a user grammar was
+        // versioned, `SPINE_SCHEMA_VERSIONED`): a binary that knows 2 opens
+        // either as it stands.
+        if found == binary_version || found >= SPINE_SCHEMA_VERSION {
             return Ok(());
         }
         // found < binary_version: the only older shape is 0, and the only
@@ -467,7 +483,7 @@ impl SpineDb {
         tx.execute_batch(TRANCHE_DDL)?;
         tx.execute(
             "UPDATE spine_state SET spine_schema_version = ?1 WHERE singleton = 1",
-            params![binary_version],
+            params![SPINE_SCHEMA_VERSION.min(binary_version)],
         )?;
         tx.commit()?;
         Ok(())

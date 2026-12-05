@@ -30,8 +30,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The one file format this build reads, named in the file's `format` key.
+/// The grammar file format, named in the file's `format` key: format 1, or
+/// format 2 ([`FORMAT_2`]), which is format 1 plus a `retired` block.
 pub const FORMAT: &str = "cauldron-grammar/1";
+
+/// **Format 2**: format 1 plus an optional `retired` block, the explicit
+/// mapping a new version of a grammar gives for each type, field, edge kind
+/// or state it no longer declares ([`crate::user_versions`]). A release that
+/// reads only format 1 refuses a format-2 file by its `format`, before any
+/// key of it.
+pub const FORMAT_2: &str = "cauldron-grammar/2";
 
 /// The rule a pool name whose file is gone, with writes recorded under it
 /// in the spine, is refused by (it is never made again as an empty pool).
@@ -67,7 +75,7 @@ pub const BODY_CAP: u64 = crate::grammar_v6::BODY_CAP;
 /// (the state vocabulary's), and the keys a read adds to a record.
 pub const RESERVED_FIELDS: &[&str] = &[
     "id", "rev", "schema_version", "created_tx", "updated_tx", "sealed", "state", "type", "edges", "superseded_by",
-    "unreviewed", "rejected", "claims", "regions", "pool", "provenance", "label",
+    "unreviewed", "rejected", "claims", "regions", "pool", "provenance", "retired_names", "label", "merged", "edges_in", "edges_in_total",
 ];
 /// Names a user grammar may not give an edge field: an edge record's own keys.
 /// An edge record's own keys, which an edge field never takes: reads print
@@ -85,15 +93,58 @@ pub const RESERVED_POOLS: &[&str] = &["ws", "cauldron", "dumps", "spine"];
 /// One rule a grammar file broke: the rule's stable name, where in the file
 /// (a `/`-separated path, `""` for the whole file), and what was found.
 /// Suites match on `rule`; `detail` is prose.
+///
+/// `fix`, when the remedy `detail` describes is an edit of the file: that
+/// edit, as a list of operations on the file's JSON, each `{"op": "set",
+/// "path": [keys], "value": …}` (intermediate objects made) or `{"op":
+/// "remove", "path": [keys]}`. Applied in order, they are exactly the change
+/// the words say; a tool (or a test) can follow the remedy without reading
+/// prose.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Problem {
     pub rule: &'static str,
     pub at: String,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<Vec<Value>>,
 }
 
 fn problem(rule: &'static str, at: impl Into<String>, detail: impl Into<String>) -> Problem {
-    Problem { rule, at: at.into(), detail: detail.into() }
+    Problem { rule, at: at.into(), detail: detail.into(), fix: None }
+}
+
+/// A `set` operation of a [`Problem::fix`].
+pub fn fix_set(path: &[&str], value: Value) -> Value {
+    json!({"op": "set", "path": path, "value": value})
+}
+
+/// A `remove` operation of a [`Problem::fix`].
+pub fn fix_remove(path: &[&str]) -> Value {
+    json!({"op": "remove", "path": path})
+}
+
+/// Apply a [`Problem::fix`] to a grammar file's JSON.
+pub fn apply_fix(file: &mut Value, ops: &[Value]) {
+    for op in ops {
+        let path: Vec<String> = op["path"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
+        let Some((last, parents)) = path.split_last() else { continue };
+        let mut cur = &mut *file;
+        for k in parents {
+            if !cur.get(k).is_some_and(Value::is_object) {
+                cur[k.as_str()] = json!({});
+            }
+            cur = &mut cur[k.as_str()];
+        }
+        match op["op"].as_str() {
+            Some("set") => cur[last.as_str()] = op["value"].clone(),
+            Some("remove") => {
+                if let Some(o) = cur.as_object_mut() {
+                    o.remove(last.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// At most 80 characters of something the file said, for a message.
@@ -121,6 +172,9 @@ struct FileDoc {
     node_types: BTreeMap<String, FileNodeType>,
     #[serde(default)]
     edge_kinds: BTreeMap<String, FileEdgeKind>,
+    /// Format 2 only: what this version no longer declares, mapped.
+    #[serde(default)]
+    retired: Option<crate::user_versions::Retired>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +260,10 @@ impl FileTypeRef {
 pub struct UserGrammar {
     pub grammar: PoolGrammar,
     pub pool_named: bool,
+    /// The file's `retired` block (format 2); empty for format 1.
+    pub retired: crate::user_versions::Retired,
+    /// The file's `format`.
+    pub format: &'static str,
     /// Per type, `count_cells` the file declared (refused by the check).
     count_cells: BTreeMap<String, usize>,
     /// Per edge kind, how many `to` entries the file listed.
@@ -219,9 +277,35 @@ impl UserGrammar {
         UserGrammar {
             grammar: g.clone(),
             pool_named: true,
+            retired: crate::user_versions::Retired::default(),
+            format: FORMAT,
             count_cells: g.node_types.iter().map(|(t, d)| (t.clone(), d.count_cells.len())).collect(),
             endpoints: g.edge_kinds.iter().map(|(k, e)| (k.clone(), e.to.len())).collect(),
         }
+    }
+}
+
+impl UserGrammar {
+    /// **What the FILE declared that its parsed grammar no longer shows**,
+    /// judged as [`check_user`] judges a first grammar: `count_cells` (no
+    /// user grammar takes them) and more endpoints than allowed (a set
+    /// collapses a repeat). A version is judged on its pin, which has lost
+    /// both, so its file is judged by this too.
+    pub fn file_problems(&self) -> Vec<Problem> {
+        let mut out = Vec::new();
+        for (t, n) in &self.count_cells {
+            if *n > 0 {
+                let mut pr = problem("count_cells_unsupported", format!("node_types/{t}/count_cells"), "a user grammar declares no count cells in this release");
+                pr.fix = Some(vec![fix_remove(&["node_types", t, "count_cells"])]);
+                out.push(pr);
+            }
+        }
+        for (k, n) in &self.endpoints {
+            if *n > MAX_ENDPOINTS {
+                out.push(problem("too_many", format!("edge_kinds/{k}"), format!("more than {MAX_ENDPOINTS} endpoints")));
+            }
+        }
+        out
     }
 }
 
@@ -345,16 +429,17 @@ pub fn parse_file(bytes: &[u8], pool: Option<&str>) -> Result<UserGrammar, Vec<P
     };
     // The format word first, by itself: a file for a later format is refused
     // as that, not as whatever key of it this build does not know.
-    match value.get("format") {
-        Some(Value::String(f)) if f == FORMAT => {}
+    let format = match value.get("format") {
+        Some(Value::String(f)) if f == FORMAT => FORMAT,
+        Some(Value::String(f)) if f == FORMAT_2 => FORMAT_2,
         Some(Value::String(f)) => {
             return Err(vec![problem(
                 "wrong_format",
                 "format",
-                format!("the file says format {}; this build reads only `{FORMAT}`", quoted(f)),
+                format!("the file says format {}; this build reads `{FORMAT}` and `{FORMAT_2}`", quoted(f)),
             )])
         }
-        Some(_) => return Err(vec![problem("wrong_format", "format", format!("`format` must be the string `{FORMAT}`"))]),
+        Some(_) => return Err(vec![problem("wrong_format", "format", format!("`format` must be the string `{FORMAT}` or `{FORMAT_2}`"))]),
         None => {
             return Err(vec![problem(
                 "wrong_format",
@@ -362,9 +447,17 @@ pub fn parse_file(bytes: &[u8], pool: Option<&str>) -> Result<UserGrammar, Vec<P
                 format!("the file has no `format`; a grammar file says `\"format\": \"{FORMAT}\"`"),
             )])
         }
-    }
+    };
     let doc: FileDoc = serde_json::from_value(value)
         .map_err(|e| vec![problem("unknown_or_malformed_key", "", format!("the file does not have the grammar file's shape: {e}"))])?;
+    if doc.retired.is_some() && format == FORMAT {
+        return Err(vec![problem(
+            "retired_needs_format_2",
+            "retired",
+            format!("a `retired` block is format 2: the file says `\"format\": \"{FORMAT_2}\"` (a release that reads only `{FORMAT}` then refuses it by name rather than ignoring the mapping)"),
+        )]);
+    }
+    let retired = doc.retired.unwrap_or_default();
     let pool_named = pool.is_some() || doc.pool.is_some();
     let name = match (pool, doc.pool.as_deref()) {
         (Some(a), Some(b)) if a != b => {
@@ -416,8 +509,10 @@ pub fn parse_file(bytes: &[u8], pool: Option<&str>) -> Result<UserGrammar, Vec<P
         })
         .collect();
     Ok(UserGrammar {
-        grammar: PoolGrammar { pool: PoolName(name), kind: PoolKind(doc.kind), version: doc.version, node_types, edge_kinds },
+        grammar: PoolGrammar { pool: PoolName(name), kind: PoolKind(doc.kind), version: doc.version, node_types, edge_kinds, renamed: Default::default() },
         pool_named,
+        retired,
+        format,
         count_cells,
         endpoints,
     })
@@ -428,6 +523,17 @@ pub fn parse_file(bytes: &[u8], pool: Option<&str>) -> Result<UserGrammar, Vec<P
 pub fn to_file(g: &PoolGrammar) -> Value {
     let mut v = serde_json::to_value(g).expect("a grammar serializes");
     v["format"] = json!(FORMAT);
+    v
+}
+
+/// A version's own grammar as a grammar FILE: format 1, or format 2 with
+/// its `retired` block when it retired anything.
+pub fn to_file_of_version(file: &PoolGrammar, retired: &crate::user_versions::Retired) -> Value {
+    let mut v = to_file(file);
+    if !retired.is_empty() {
+        v["format"] = json!(FORMAT_2);
+        v["retired"] = serde_json::to_value(retired).expect("a retired block serializes");
+    }
     v
 }
 
@@ -549,9 +655,10 @@ pub fn check_user(u: &UserGrammar, pins: &[&PoolGrammar]) -> Vec<Problem> {
                 "kind_registered",
                 "kind".into(),
                 format!(
-                    "this cauldron already holds kind `{}` as pool `{}` (`{}@{}`); one pool per user kind in this release \
-                     (moving to a new version is a later step)",
-                    g.kind, x.pool, x.kind, x.version
+                    "this cauldron already holds kind `{}` as pool `{}` (`{}@{}`), and a user kind has one pool. A changed \
+                     grammar of that kind is its next version, `{}@{}`, added to pool `{}` (`cauldron soup grammar add` \
+                     judges a file of a registered kind as a new version)",
+                    g.kind, x.pool, x.kind, x.version, x.kind, x.version + 1, x.pool
                 ),
             );
         }
@@ -564,12 +671,14 @@ pub fn check_user(u: &UserGrammar, pins: &[&PoolGrammar]) -> Vec<Problem> {
                 "pool".into(),
                 format!(
                     "this cauldron already has pool `{pool}`, pinned to `{}@{}` with other content: the pinned grammar's digest \
-                     is {}, this file's is {}. A pinned grammar is never replaced, and a new version of a kind is not built in \
-                     this release (`cauldron soup grammar show {pool}` prints the pinned one)",
+                     is {}, this file's is {}. A registered version never changes: a changed grammar is the next version, \
+                     `{}@{}` (`cauldron soup grammar show {pool} --env <env> --cauldron <name>` prints the pinned one)",
                     x.kind,
                     x.version,
                     digest(x),
-                    digest(g)
+                    digest(g),
+                    x.kind,
+                    x.version + 1
                 ),
             );
         } else {
@@ -733,6 +842,13 @@ pub fn check_user(u: &UserGrammar, pins: &[&PoolGrammar]) -> Vec<Problem> {
         }
     }
 
+    // Every type can be written: no mint rule asks for more of an edge kind
+    // than the kind allows from one record (a type no new record can meet
+    // could never be written, nor a stored record of it superseded).
+    for (t, why) in unwritable(g) {
+        p("type_unwritable", format!("node_types/{t}"), why);
+    }
+
     // Last, the spine's own well-formedness, which every pinned grammar meets.
     if out.is_empty() {
         if let Err(e) = g.check_wellformed() {
@@ -750,6 +866,79 @@ pub fn check_user(u: &UserGrammar, pins: &[&PoolGrammar]) -> Vec<Problem> {
                 other => other.to_string(),
             };
             out.push(problem("wellformed", "", detail));
+        }
+    }
+    out
+}
+
+/// **The types of `g` no new record can meet**, each with why: an all-of
+/// mint rule asking for more than one edge of a kind that allows at most
+/// one per record, naming a kind that does not leave the type, or whose
+/// kind reaches nothing a new record can point at; a one-of rule none of
+/// whose alternatives can be met for those reasons. A first grammar holds
+/// no record, so `same_as_source` alone is never a target. (Retired names
+/// are judged by the version rules, `user_versions::judge`; a version is
+/// judged by [`unwritable_with`], which knows what is retired and held.)
+pub fn unwritable(g: &PoolGrammar) -> Vec<(String, String)> {
+    unwritable_with(g, &BTreeSet::new(), &|_| false, &|_, _| true)
+}
+
+/// [`unwritable`] for a version's pin: `retired` types cannot be written,
+/// so a target among them counts only when `held(type)` (a stored record
+/// of it can still be pointed at); retired types are not judged.
+/// `reach(kind, type)`: can a new record point at a `type` of another pool
+/// of `kind` (a live type there, or a retired one with a stored record)?
+pub fn unwritable_with(g: &PoolGrammar, retired: &BTreeSet<String>, held: &dyn Fn(&str) -> bool, reach: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let meetable = |t: &str, k: &str, n: u32| -> Result<(), String> {
+        let Some(e) = g.edge_kinds.get(k) else { return Err(format!("edge kind `{k}` is not declared")) };
+        let leaves = e.from.iter().any(|r| matches!(r, TypeRef::Local { node_type } if node_type == t) || matches!(r, TypeRef::SameAsSource));
+        if !leaves {
+            return Err(format!("edge kind `{k}` does not leave a `{t}`"));
+        }
+        if n > 1 && e.at_most_one_per_from {
+            return Err(format!("it needs {n} `{k}` edges, and `{k}` allows at most one per record (`at_most_one_per_from`)"));
+        }
+        let reachable = e.to.iter().any(|r| match r {
+            TypeRef::Local { node_type } => !retired.contains(node_type) || held(node_type),
+            TypeRef::Reach { kind, node_type } => reach(kind.as_str(), node_type),
+            TypeRef::SameAsSource => held(t),
+        });
+        if !reachable {
+            let names: Vec<String> = e
+                .to
+                .iter()
+                .map(|r| match r {
+                    TypeRef::Local { node_type } => format!("`{node_type}`"),
+                    TypeRef::Reach { kind, node_type } => format!("`{kind}:{node_type}`"),
+                    TypeRef::SameAsSource => format!("a `{t}` (its own type)"),
+                })
+                .collect();
+            return Err(format!(
+                "edge kind `{k}` reaches only {}, which no new record can be (retired, or the record's own type before any exists) and of which none is stored",
+                names.join(", ")
+            ));
+        }
+        Ok(())
+    };
+    for (t, d) in &g.node_types {
+        if retired.contains(t) {
+            continue;
+        }
+        for (k, n) in &d.required_edges_at_mint {
+            if let Err(why) = meetable(t, k, *n) {
+                out.push((t.clone(), format!("type `{t}` can never be written: its mint rule `required_edges_at_mint/{k}` cannot be met: {why}")));
+            }
+        }
+        if !d.required_at_mint_any_of.is_empty() {
+            let whys: Vec<String> = d
+                .required_at_mint_any_of
+                .iter()
+                .filter_map(|a| a.edges.iter().find_map(|(k, n)| meetable(t, k, *n).err()))
+                .collect();
+            if whys.len() == d.required_at_mint_any_of.len() {
+                out.push((t.clone(), format!("type `{t}` can never be written: no alternative of its one-of mint rule can be met ({})", whys.join("; "))));
+            }
         }
     }
     out
@@ -925,6 +1114,7 @@ pub fn refusal(dir: &std::path::Path, pins: &[&PoolGrammar]) -> crate::error::Re
                     file.display()
                 )))
             }
+            crate::user_registry::PinMatch::Differs(_) if crate::user_versions::behind(&conn, row, g)?.is_some() => {}
             crate::user_registry::PinMatch::Differs(what) => {
                 return Ok(Some(format!(
                     "pool file `{}` holds a grammar that is not the one this soup recorded when pool `{pool}` was added ({what}). A \
@@ -1078,7 +1268,7 @@ pub const DIGEST_INPUT_VERSION: u32 = 1;
 /// names a pool, not a grammar. A test pins the example grammar's digest.
 pub fn digest_input(g: &PoolGrammar) -> Value {
     use crate::schema_def::{CountCellDef, Direction, EdgeKindDef, FieldDef, NodeTypeDef};
-    let PoolGrammar { pool: _, kind, version, node_types, edge_kinds } = g;
+    let PoolGrammar { pool: _, kind, version, node_types, edge_kinds, renamed } = g;
     let field = |f: &FieldDef| {
         let FieldDef { required, kind, max_chars, min_chars } = f;
         json!({"required": required, "kind": serde_json::to_value(kind).expect("a field kind serializes"), "max_chars": max_chars, "min_chars": min_chars})
@@ -1130,7 +1320,14 @@ pub fn digest_input(g: &PoolGrammar) -> Value {
             )
         })
         .collect();
-    json!({"digest_input": DIGEST_INPUT_VERSION, "kind": kind.as_str(), "version": version, "node_types": types, "edge_kinds": edges})
+    let mut input = json!({"digest_input": DIGEST_INPUT_VERSION, "kind": kind.as_str(), "version": version, "node_types": types, "edge_kinds": edges});
+    // Only a versioned pin renames anything; every other pin's input (and
+    // so its registered digest) is what it was.
+    let crate::schema_def::Renamed { edges: re, fields: rf } = renamed;
+    if !re.is_empty() || !rf.is_empty() {
+        input["renamed"] = json!({"edges": re, "fields": rf});
+    }
+    input
 }
 
 /// `builtin` or `user`, for a listing.
@@ -1171,40 +1368,25 @@ pub fn meta_schema() -> Value {
              "properties": {"at": {"const": "same_as_source"}}}
         ]
     });
+    let retired = json!({
+                "description": "Format 2 only. What this version no longer declares, each removed ({}) or renamed ({\"renamed_to\": a name new in this version}). Fields and states are named `<type>.<name>`. A retired name stays readable on the records written before; a new write may not use it.",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "node_types": {"type": "object", "propertyNames": {"$ref": "#/$defs/ident"}, "additionalProperties": {"$ref": "#/$defs/retire"}},
+                    "fields": {"type": "object", "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,39}\\.[a-z][a-z0-9_]{0,39}$"}, "additionalProperties": {"$ref": "#/$defs/retire"}},
+                    "edge_kinds": {"type": "object", "propertyNames": {"$ref": "#/$defs/ident"}, "additionalProperties": {"$ref": "#/$defs/retire"}},
+                    "states": {"type": "object", "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,39}\\.[a-z][a-z0-9_-]{0,39}$"}, "additionalProperties": {"$ref": "#/$defs/retire"}}
+                }
+            });
     let counts = json!({"type": "object", "propertyNames": {"$ref": "#/$defs/ident"},
                         "additionalProperties": {"type": "integer", "minimum": 0, "maximum": MAX_MIN_COUNT}});
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://github.com/broomstick-ai/cauldron/schema/soup/grammar.schema.json",
-        "title": format!("A user-defined grammar file ({FORMAT})"),
-        "description": "A grammar a cauldron can register as a new pool (`cauldron soup grammar check | add`). This schema \
-                        describes the file's shape and names. `cauldron soup grammar check` also judges what needs the \
-                        cauldron (names, kinds and prefixes already taken; reach targets), the reach rules (which \
-                        built-in types an edge may reach, and edge names reserved to the built-in grammars) and \
-                        that a pool's id prefixes and type names are once per cauldron. The display contract (every \
-                        type's `handle`, `$defs/handle`) is here. Generated from \
-                        libs/spine/src/user_grammar.rs; do not edit by hand.",
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["format", "kind", "version", "node_types"],
-        "properties": {
-            "format": {"const": FORMAT},
-            "pool": {"$ref": "#/$defs/kind"},
-            "kind": {"$ref": "#/$defs/kind", "description": "A user kind always has a hyphen."},
-            "version": {"type": "integer", "minimum": 1, "maximum": MAX_VERSION},
-            "node_types": {
-                "type": "object", "minProperties": 1, "maxProperties": MAX_NODE_TYPES,
-                "propertyNames": {"$ref": "#/$defs/ident"},
-                "additionalProperties": {"$ref": "#/$defs/node_type"}
-            },
-            "edge_kinds": {
-                "type": "object", "maxProperties": MAX_EDGE_KINDS,
-                "propertyNames": {"$ref": "#/$defs/ident"},
-                "additionalProperties": {"$ref": "#/$defs/edge_kind"}
-            }
-        },
-        "$defs": {
+    let defs = json!({
             "ident": ident,
+            "retire": {
+                "type": "object", "additionalProperties": false,
+                "properties": {"renamed_to": {"type": "string", "maxLength": 81}}
+            },
             "kind": {"type": "string", "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)+$", "maxLength": 32},
             "field": field,
             "handle": {
@@ -1258,7 +1440,43 @@ pub fn meta_schema() -> Value {
                                "additionalProperties": {"$ref": "#/$defs/field"}}
                 }
             }
-        }
+        });
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://github.com/broomstick-ai/cauldron/schema/soup/grammar.schema.json",
+        "title": format!("A user-defined grammar file ({FORMAT} or {FORMAT_2})"),
+        "description": "A grammar a cauldron can register as a new pool (`cauldron soup grammar check | add`). This schema \
+                        describes the file's shape and names. `cauldron soup grammar check` also judges what needs the \
+                        cauldron (names, kinds and prefixes already taken; reach targets), the reach rules (which \
+                        built-in types an edge may reach, and edge names reserved to the built-in grammars) and \
+                        that a pool's id prefixes and type names are once per cauldron. The display contract (every \
+                        type's `handle`, `$defs/handle`) is here. Format 2 adds `retired`: the mapping a new version \
+                        of a grammar gives for each type, field, edge kind or state it no longer declares (judged by \
+                        `check` against the version before it in a cauldron). Generated from \
+                        libs/spine/src/user_grammar.rs; do not edit by hand.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["format", "kind", "version", "node_types"],
+        "properties": {
+            "format": {"enum": [FORMAT, FORMAT_2]},
+            "pool": {"$ref": "#/$defs/kind"},
+            "kind": {"$ref": "#/$defs/kind", "description": "A user kind always has a hyphen."},
+            "version": {"type": "integer", "minimum": 1, "maximum": MAX_VERSION},
+            "node_types": {
+                "type": "object", "minProperties": 1, "maxProperties": MAX_NODE_TYPES,
+                "propertyNames": {"$ref": "#/$defs/ident"},
+                "additionalProperties": {"$ref": "#/$defs/node_type"}
+            },
+            "edge_kinds": {
+                "type": "object", "maxProperties": MAX_EDGE_KINDS,
+                "propertyNames": {"$ref": "#/$defs/ident"},
+                "additionalProperties": {"$ref": "#/$defs/edge_kind"}
+            },
+            "retired": retired
+        },
+        "if": {"properties": {"format": {"const": FORMAT}}},
+        "then": {"not": {"required": ["retired"]}},
+        "$defs": defs
     })
 }
 

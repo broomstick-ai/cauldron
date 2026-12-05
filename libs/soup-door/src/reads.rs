@@ -352,6 +352,13 @@ pub fn get(t: &Target, ids: &[String], o: &ReadOpts) -> Result<Value> {
     let mut records = Vec::new();
     let mut missing = Vec::new();
     let mut cut = Cut::new(o.max_chars);
+    // A user pool's retirements now, to say which retired names a record holds.
+    let retired_now = if is_user_pool(&pool) {
+        crate::grammars::versioned(c, pool.as_str())?.last().map(|v| v.retired_all.clone())
+    } else {
+        None
+    };
+    let kind = handle.grammar().kind.as_str().to_string();
     for id in ids {
         let Some(n) = snap.node(&NodeId(id.clone())).map_err(store)? else {
             missing.push(id.clone());
@@ -362,6 +369,27 @@ pub fn get(t: &Target, ids: &[String], o: &ReadOpts) -> Result<Value> {
         rec.insert("type".into(), json!(n.node_type));
         if let Some(s) = &n.state {
             rec.insert("state".into(), json!(s));
+        }
+        // A user grammar's record names the version of its grammar it was
+        // written under (records are never rewritten; a new version of the
+        // grammar leaves it as it was). A copy a merge carried was written
+        // under the version its `merged_from` names; the version the store
+        // stamped the copy with is in `merged.stamped_version`.
+        let created_hex = snap.created_tx(&n.id).map_err(store)?.map(|h| h.to_hex());
+        let meta_v = n.fields.get("meta").map(|f| f.value.clone()).unwrap_or(Value::Null);
+        let carried = writers.merge_of(created_hex.as_deref(), &meta_v).is_some();
+        if is_user_pool(&pool) {
+            let under = spine::user_versions::written_under(&kind, n.schema_version, carried.then(|| &meta_v["merged_from"]));
+            rec.insert("schema_version".into(), json!(under));
+            if let Some(all) = &retired_now {
+                let fields: Vec<&str> = n.fields.keys().map(String::as_str).collect();
+                let kinds: Vec<String> = snap.edges_from(&n.id, None).map_err(store)?.into_iter().map(|e| e.kind).collect();
+                let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+                let held = spine::user_versions::retired_held(all, &n.node_type, &fields, n.state.as_deref(), &kinds);
+                if !held.is_empty() {
+                    rec.insert("retired_names".into(), json!(held));
+                }
+            }
         }
         for (k, f) in &n.fields {
             rec.insert(k.clone(), cut.value(&n.id.0, k, &f.value));
@@ -403,10 +431,11 @@ pub fn get(t: &Target, ids: &[String], o: &ReadOpts) -> Result<Value> {
         // (`crate::merge`); its `meta.merged_from` has the rest.
         if let Some(m) = writers.merge_of(created.as_deref(), &meta) {
             let from = &meta["merged_from"];
-            rec.insert(
-                "merged".into(),
-                json!({"merge": m.merge, "at": m.at, "from": {"cauldron": from["cauldron"], "cauldron_id": from["cauldron_id"], "id": from["id"]}}),
-            );
+            let mut merged = json!({"merge": m.merge, "at": m.at, "from": {"cauldron": from["cauldron"], "cauldron_id": from["cauldron_id"], "id": from["id"]}});
+            if is_user_pool(&pool) {
+                merged["stamped_version"] = json!(n.schema_version);
+            }
+            rec.insert("merged".into(), merged);
         }
         records.push(Value::Object(rec));
     }
@@ -497,6 +526,9 @@ struct Entry {
     rejected: bool,
     /// Who approved or rejected it ([`decided_by`]).
     decided_by: Option<&'static str>,
+    /// The version of its grammar it was written under, for a user grammar's
+    /// record (`schema_version`; a built-in record leaves it out).
+    schema_version: Option<u32>,
 }
 
 /// Every node of the pool, newest first: by the commit that created it
@@ -506,6 +538,7 @@ fn catalog(c: &env::Cauldron, pool: &PoolName, snap: &spine::pool::Snapshot<'_>,
     let order = spine::offline::commit_order(&c.soup())
         .map_err(|err| store(format!("reading cauldron `{}`'s commit order: {err}", c.name)))?;
     let writers = crate::provenance::Writers::of(c)?;
+    let snap_kind = crate::grammars::pins(c)?.into_iter().find(|g| &g.pool == pool).map(|g| g.kind.as_str().to_string()).unwrap_or_default();
     let mut out = Vec::new();
     for t in types {
         for n in snap.nodes_of(t, None).map_err(store)? {
@@ -533,6 +566,10 @@ fn catalog(c: &env::Cauldron, pool: &PoolName, snap: &spine::pool::Snapshot<'_>,
                 unreviewed,
                 rejected,
                 decided_by: decided_by(&n.fields),
+                schema_version: is_user_pool(pool).then(|| {
+                    let carried = writers.merge_of(created.as_ref().map(|h| h.to_hex()).as_deref(), &meta).is_some();
+                    spine::user_versions::written_under(snap_kind.as_str(), n.schema_version, carried.then(|| &meta["merged_from"]))
+                }),
             });
         }
     }
@@ -564,8 +601,17 @@ fn stated(mut item: Value, n: &Entry) -> Value {
         if let Some(by) = n.decided_by {
             m.insert("decided_by".into(), json!(by));
         }
+        if let Some(v) = n.schema_version {
+            m.insert("schema_version".into(), json!(v));
+        }
     }
     item
+}
+
+/// Is `pool` a user grammar's (not the soup's own, not the cluster pool)?
+/// Its records are read with the version they were written under.
+fn is_user_pool(pool: &PoolName) -> bool {
+    pool.as_str() != DEFAULT_POOL && pool.as_str() != crate::clusters::POOL
 }
 
 /// Does `n` pass the review filter `review` (none passes everything)?

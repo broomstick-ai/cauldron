@@ -2964,7 +2964,7 @@ fn add_reading_list(s: &Scratch, c: &str, version: u32) {
     let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
     g["version"] = json!(version);
     let f = s.file(&format!("rl-{c}-{version}.json"), &g.to_string());
-    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", f.to_str().unwrap(), "--env", "dev", "--cauldron", c], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", "--yes", f.to_str().unwrap(), "--env", "dev", "--cauldron", c], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
 }
 
@@ -2983,20 +2983,22 @@ fn grammar_list(s: &Scratch, c: &str) -> Value {
     s.run(&["soup", "grammar", "list", "--env", "dev", "--cauldron", c], &[]).json()
 }
 
-/// **A merge and user grammars** (issue #28 × merging): a merge carries the
-/// `ws` and cluster pools only, so a source whose user pool holds records
-/// is refused whole, before anything is written, naming the pool and why,
-/// whether the target registered the same grammar, another version of it,
-/// or none; nothing in either cauldron changes. A source whose user pool
-/// is empty merges, the pool listed as not carried and not registered in
-/// the target. A target's own user pool is untouched by a merge and by its
-/// undo, and stays readable and bound.
+/// **A merge and user grammars** (issue #28 × merging): a source whose
+/// user pool holds records is refused whole, before anything is written,
+/// naming the pool, why and the way out, when the target registers no
+/// grammar of that kind or another grammar under its name (here,
+/// `reading-list@2` registered first, with no version 1); nothing in either
+/// cauldron changes. When the target holds the same grammar, the records
+/// are carried (see `mu2_…`). A source whose user pool is empty merges, the
+/// pool listed as not carried and not registered in the target. A target's
+/// own user pool is untouched by a merge and by its undo, and stays
+/// readable and bound.
 // RED: the 0.1.19 merge listing a user pool as "not carried" and landing
 // the rest — the source's books are left behind.
 #[test]
 fn mu1_a_merge_with_user_grammars_lands_whole_or_is_refused_whole() {
     // Records in the source's user pool: refused, against each target.
-    for (tag, target_version) in [("same", Some(1)), ("other-version", Some(2)), ("none", None)] {
+    for (tag, target_version, why) in [("other-version", Some(2), "no version of the target's `reading-list`"), ("none", None, "registers no grammar of kind `reading-list`")] {
         let s = Scratch::new(&format!("mu1-{tag}"), &["a", "b"]);
         add_reading_list(&s, "a", 1);
         if let Some(v) = target_version {
@@ -3008,7 +3010,7 @@ fn mu1_a_merge_with_user_grammars_lands_whole_or_is_refused_whole() {
         let o = merge(&s, "a", "b", &[]);
         assert_ne!(o.rc, 0, "{tag}: {}{}", o.out, o.err);
         let text = format!("{}{}", o.out, o.err);
-        assert!(text.contains("user pool `reading-list` of the source (1 record(s))") && text.contains("not built in this release"), "{tag}: {text}");
+        assert!(text.contains("user pool `reading-list` of the source (1 record(s))") && text.contains(why), "{tag}: {text}");
         assert!(files(&s.cauldron_dir("a")) == a0 && files(&s.cauldron_dir("b")) == b0, "{tag}: nothing was written");
     }
     // An empty source pool: the merge lands; the pool is not carried.
@@ -3036,4 +3038,1358 @@ fn mu1_a_merge_with_user_grammars_lands_whole_or_is_refused_whole() {
     let o = s.import_with("b", &json!([{"id": "n", "type": "book", "handle": "After the undo"}]), &["--remint"]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     assert!(grammar_list(&s, "b").get("refused").is_none());
+}
+
+/// Version 2 of the reading list for the merge tests: `isbn` added, or
+/// (`retire_year`) `year` renamed `published`, mapped.
+fn add_reading_list_v2(s: &Scratch, c: &str, retire_year: bool) {
+    let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
+    g["version"] = json!(2);
+    g["node_types"]["book"]["fields"]["isbn"] = json!({"required": false, "kind": "text", "max_chars": 20});
+    if retire_year {
+        g["format"] = json!("cauldron-grammar/2");
+        g["node_types"]["book"]["fields"].as_object_mut().unwrap().remove("year");
+        g["node_types"]["book"]["fields"]["published"] = json!({"required": false, "kind": "integer"});
+        g["retired"] = json!({"fields": {"book.year": {"renamed_to": "book.published"}}});
+    }
+    let f = s.file(&format!("rl-{c}-2-{retire_year}.json"), &g.to_string());
+    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", "--yes", f.to_str().unwrap(), "--env", "dev", "--cauldron", c], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    assert_eq!(o.json()["outcome"], "version-added", "{}", o.out);
+}
+
+/// **What versions let a merge carry** (issue #28 × merging): a source's
+/// user records are carried when the target holds the same grammar at the
+/// source's version (the same pin) or at a later version that only added to
+/// it. Each lands as a new record of the target, written under the target's
+/// current version, and its `meta.merged_from` names the version it was
+/// written under in the source. Refused whole, with the way out: a target
+/// at an OLDER version than the source; and a source record that uses a
+/// name the target's later version retired.
+// RED: the 0.1.20 merge refusing every source whose user pool holds
+// records ("not built in this release"), even into the same grammar.
+#[test]
+fn mu2_a_merge_carries_user_records_into_the_same_grammar_or_a_later_version_of_it() {
+    // The same grammar, and a target one additive version ahead.
+    for (tag, target_v2) in [("same", false), ("target-ahead", true)] {
+        let s = Scratch::new(&format!("mu2-{tag}"), &["a", "b"]);
+        add_reading_list(&s, "a", 1);
+        add_reading_list(&s, "b", 1);
+        if target_v2 {
+            add_reading_list_v2(&s, "b", false);
+        }
+        assert_eq!(s.import_with("a", &json!([{"id": "b", "type": "book", "handle": "A source book", "year": 1999}]), &["--remint"]).rc, 0);
+        assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+        let plan = merge(&s, "a", "b", &["--dry-run"]);
+        assert_eq!(plan.rc, 0, "{tag}: {}{}", plan.out, plan.err);
+        let o = merge(&s, "a", "b", &[]);
+        assert_eq!(o.rc, 0, "{tag}: {}{}", o.out, o.err);
+        let got = s.get("b", "BK-1");
+        assert_eq!((got["handle"].clone(), got["year"].clone()), (json!("A source book"), json!(1999)), "{tag}: {got}");
+        // Written under v1 in the source; the copy is stamped with the
+        // target's current version (both are said).
+        assert_eq!(got["schema_version"], json!(1), "{tag}: the version it was written under: {got}");
+        assert_eq!(got["merged"]["stamped_version"], json!(if target_v2 { 2 } else { 1 }), "{tag}: {got}");
+        assert_eq!(got["meta"]["merged_from"]["schema"], "reading-list@1", "{tag}: where it came from names its version: {got}");
+        assert_eq!(got["meta"]["merged_from"]["id"], "BK-1", "{tag}: {got}");
+        // Merged again: nothing new.
+        let again = merge(&s, "a", "b", &[]);
+        assert_ne!(again.rc, 0, "{tag}: {}{}", again.out, again.err);
+    }
+    // A target older than the source: refused, naming the versions to add.
+    let s = Scratch::new("mu2-target-behind", &["a", "b"]);
+    add_reading_list(&s, "a", 1);
+    add_reading_list_v2(&s, "a", false);
+    add_reading_list(&s, "b", 1);
+    assert_eq!(s.import_with("a", &json!([{"id": "b", "type": "book", "handle": "A source book", "isbn": "123"}]), &["--remint"]).rc, 0);
+    let (a0, b0) = (files(&s.cauldron_dir("a")), files(&s.cauldron_dir("b")));
+    let o = merge(&s, "a", "b", &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(text.contains("older than the source's `reading-list@2`") && text.contains("add the source's versions 2 to 2"), "{text}");
+    assert!(files(&s.cauldron_dir("a")) == a0 && files(&s.cauldron_dir("b")) == b0, "nothing was written");
+    // A source record using a name the target's version 2 retired: refused,
+    // and the way out the refusal prints is walked to the end.
+    let s = Scratch::new("mu2-retired", &["a", "b"]);
+    add_reading_list(&s, "a", 1);
+    add_reading_list(&s, "b", 1);
+    add_reading_list_v2(&s, "b", true);
+    assert_eq!(s.import_with("a", &json!([{"id": "b", "type": "book", "handle": "A source book", "year": 1999}]), &["--remint"]).rc, 0);
+    let b0 = files(&s.cauldron_dir("b"));
+    let o = merge(&s, "a", "b", &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(text.contains("record BK-1") && text.contains("`book.year`") && text.contains("retired"), "{text}");
+    assert!(text.contains("supersede it in the source"), "the way out is printed: {text}");
+    assert!(files(&s.cauldron_dir("b")) == b0, "nothing was written");
+    // 1. The source takes the same version 2 (the same history as the target):
+    //    BK-1 still uses `year`, so still refused, and nothing written.
+    add_reading_list_v2(&s, "a", true);
+    let o = merge(&s, "a", "b", &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    assert!(files(&s.cauldron_dir("b")) == b0, "nothing was written");
+    // 2. Supersede BK-1 in the source with a version-2 record using `published`.
+    let o = s.import_with("a", &json!([{"id": "n", "type": "book", "handle": "A source book", "published": 1999, "edges": [{"kind": "supersedes", "to": "BK-1", "note": "under version 2"}]}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    // 3. Now the merge lands: BK-1 arrives as written (history, superseded),
+    //    BK-2 as the current record.
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "the printed way out works: {}{}", o.out, o.err);
+    let old = s.get("b", "BK-1");
+    let new = s.get("b", "BK-2");
+    assert_eq!((old["year"].clone(), old["superseded_by"].clone()), (json!(1999), json!(["BK-2"])), "{old}");
+    assert_eq!(old["meta"]["merged_from"]["schema"], "reading-list@1", "{old}");
+    assert_eq!((new["published"].clone(), new["meta"]["merged_from"]["schema"].clone()), (json!(1999), json!("reading-list@2")), "{new}");
+    // The carried history reports the version it was written
+    // under, the version the copy was stamped with, and the names it holds
+    // that the pool's current version retired.
+    assert_eq!(old["schema_version"], json!(1), "BK-1 was written under v1: {old}");
+    assert_eq!(old["merged"]["stamped_version"], json!(2), "{old}");
+    let held: Vec<String> = old["retired_names"].as_array().unwrap_or(&vec![]).iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(held.iter().any(|n| n.contains("`book.year`") && n.contains("published")), "{old}");
+    assert_eq!(new["schema_version"], json!(2), "{new}");
+    assert!(new.get("retired_names").is_none(), "{new}");
+    let list = grammar_list(&s, "b");
+    let pool = list["pools"].as_array().unwrap().iter().find(|p| p["pool"] == "reading-list").unwrap().clone();
+    let vs = pool["versions"].as_array().unwrap();
+    assert_eq!((vs[0]["records"].clone(), vs[0]["stamped"].clone()), (json!(1), json!(0)), "written under v1: BK-1; stamped v1: none: {pool}");
+    assert_eq!((vs[1]["records"].clone(), vs[1]["stamped"].clone()), (json!(1), json!(2)), "{pool}");
+    // The source's own v1 record names its retired names too.
+    let src = s.get("a", "BK-1");
+    assert_eq!(src["schema_version"], json!(1), "{src}");
+    assert!(src["retired_names"].as_array().is_some_and(|a| !a.is_empty()), "{src}");
+    // 4. The target still refuses a NEW write of the retired name.
+    let o = s.import_with("b", &json!([{"id": "x", "type": "book", "handle": "Old habits", "year": 2001}]), &["--remint"]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    assert!(o.err.contains("retired"), "{}{}", o.out, o.err);
+}
+
+/// Version 2 renaming `author` → `writer` (prefix `WR`), with `writer` among
+/// `supersedes`'s sources and `to` still `same_as_source`, as the shipped
+/// example declares it; version 3 (`cross`) adds `author` to its `to`.
+fn writer_version(s: &Scratch, c: &str, v: u32, cross: bool) -> PathBuf {
+    let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
+    g["format"] = json!("cauldron-grammar/2");
+    g["version"] = json!(v);
+    let mut w = g["node_types"]["author"].clone();
+    w["id_prefix"] = json!("WR");
+    g["node_types"]["writer"] = w;
+    g["node_types"].as_object_mut().unwrap().remove("author");
+    g["edge_kinds"]["written_by"]["to"] = json!([{"at": "local", "node_type": "author"}, {"at": "local", "node_type": "writer"}]);
+    g["edge_kinds"]["supersedes"]["from"] = json!([{"at": "local", "node_type": "book"}, {"at": "local", "node_type": "writer"}]);
+    if cross {
+        g["edge_kinds"]["supersedes"]["to"] = json!([{"at": "same_as_source"}, {"at": "local", "node_type": "author"}]);
+    }
+    g["retired"] = if v == 2 { json!({"node_types": {"author": {"renamed_to": "writer"}}}) } else { json!(null) };
+    if v != 2 {
+        g.as_object_mut().unwrap().remove("retired");
+    }
+    s.file(&format!("rl-{c}-writer-{v}.json"), &g.to_string())
+}
+
+fn add_file(s: &Scratch, c: &str, f: &Path) -> Out {
+    s.run_with(CAULDRON, &["soup", "grammar", "add", "--yes", f.to_str().unwrap(), "--env", "dev", "--cauldron", c], &[], &[("CAULDRON_OWNER_ACTS", "grammar")])
+}
+
+/// **a record of a renamed type, and the merge's way out followed
+/// literally.** Both cauldrons rename `author` → `writer` at v2 with the
+/// shipped example's `same_as_source` supersedes, so a `writer` cannot
+/// supersede an `author`: v2's add says so. The merge refusal names the
+/// edge endpoint the grammar must gain and the version to add to both
+/// cauldrons. Followed step by step, the merge lands.
+// RED: the refusal said only "supersede it in the source", which the
+// grammar refused (`wrong_endpoint_type`); the merge could never land.
+#[test]
+fn mu3_a_record_of_a_renamed_type_merges_once_the_printed_way_out_is_followed() {
+    let s = Scratch::new("mu3", &["a", "b"]);
+    add_reading_list(&s, "a", 1);
+    add_reading_list(&s, "b", 1);
+    assert_eq!(s.import_with("a", &json!([{"id": "a", "type": "author", "handle": "A. Writer"}]), &["--remint"]).rc, 0);
+    for c in ["a", "b"] {
+        let o = add_file(&s, c, &writer_version(&s, c, 2, false));
+        assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+        assert!(o.out.contains("no edge lets a `writer` point at an `author`"), "v2's add warns: {}", o.out);
+    }
+    let b0 = files(&s.cauldron_dir("b"));
+    let o = merge(&s, "a", "b", &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(files(&s.cauldron_dir("b")) == b0, "nothing was written");
+    // The printed way out, literally: the endpoint, the version, both cauldrons.
+    assert!(text.contains(r#"add {\"at\": \"local\", \"node_type\": \"author\"} to the `to` of edge kind `supersedes`"#), "{text}");
+    assert!(text.contains("reading-list@3") && text.contains("to both cauldrons"), "{text}");
+    for c in ["a", "b"] {
+        let o = add_file(&s, c, &writer_version(&s, c, 3, true));
+        assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    }
+    let o = s.import_with("a", &json!([{"id": "w", "type": "writer", "handle": "A. Writer", "edges": [{"kind": "supersedes", "to": "AU-1", "note": "renamed"}]}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "the supersede the refusal asks for is taken: {}{}", o.out, o.err);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "the printed way out works: {}{}", o.out, o.err);
+    let au = s.get("b", "AU-1");
+    assert_eq!((au["type"].clone(), au["superseded_by"].clone()), (json!("author"), json!(["WR-1"])), "{au}");
+}
+
+/// The first `cauldron soup grammar show …` command a refusal prints
+/// (between backticks), and the whole printed text.
+fn printed_show(o: &Out) -> (String, String) {
+    let text = format!("{}{}", o.out, o.err);
+    let cmd = text.split('`').find(|p| p.starts_with("cauldron soup grammar show")).unwrap_or_default().to_string();
+    (cmd, text)
+}
+
+/// **every command a merge refusal prints, run as printed**. A target that registers no reading list, and
+/// one a version behind: the refusal prints `cauldron soup grammar show
+/// <pool> --version <n> --env <env> --cauldron <source>` and `cauldron soup
+/// grammar add`; run with only the placeholders filled, version by version,
+/// the merge lands. The retired-name refusal's `cauldron soup grammar show
+/// <pool>` prints the live name it names.
+#[test]
+fn mu4_every_command_a_merge_refusal_prints_works_as_printed() {
+    for (tag, target_has) in [("none", 0u32), ("behind", 1)] {
+        let s = Scratch::new(&format!("mu4-{tag}"), &["a", "b"]);
+        add_reading_list(&s, "a", 1);
+        add_reading_list_v2(&s, "a", false);
+        for v in 0..target_has {
+            if v == 0 {
+                add_reading_list(&s, "b", 1);
+            }
+        }
+        assert_eq!(s.import_with("a", &json!([{"id": "b", "type": "book", "handle": "A source book", "isbn": "1"}]), &["--remint"]).rc, 0);
+        let o = merge(&s, "a", "b", &[]);
+        assert_ne!(o.rc, 0, "{tag}: {}{}", o.out, o.err);
+        let (show, fix) = printed_show(&o);
+        assert!(!show.is_empty(), "{tag}: no command printed: {fix}");
+        assert!(fix.contains("cauldron soup grammar add"), "{tag}: {fix}");
+        for n in (target_has + 1)..=2 {
+            // Literally: the printed command, its placeholders filled, its
+            // output written to the file as it is (`> <file>`).
+            let file = s.0.join(format!("shown-{tag}-{n}.json"));
+            let cmd = show.replace("<n>", &n.to_string()).replace("<env>", "dev");
+            let (cmd, redirect) = cmd.split_once(" > ").map(|(c, r)| (c.to_string(), Some(r.to_string()))).unwrap_or((cmd.clone(), None));
+            assert_eq!(redirect.as_deref(), Some("<file>"), "{tag}: the printed command says where its output goes: `{show}`");
+            let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+            let shown = s.run(&args, &[]);
+            assert_eq!(shown.rc, 0, "{tag}: `{cmd}`: {}{}", shown.out, shown.err);
+            std::fs::write(&file, &shown.out).unwrap();
+            let added = s.run_with(CAULDRON, &["soup", "grammar", "add", "--yes", file.to_str().unwrap(), "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+            assert_eq!(added.rc, 0, "{tag}: the printed add of version {n}: {}{}", added.out, added.err);
+        }
+        let o = merge(&s, "a", "b", &[]);
+        assert_eq!(o.rc, 0, "{tag}: the printed way out works: {}{}", o.out, o.err);
+        assert_eq!(s.get("b", "BK-1")["isbn"], "1");
+    }
+    // M1: the retired-name refusal's `grammar show` names the live name.
+    let s = Scratch::new("mu4-show", &["a"]);
+    add_reading_list(&s, "a", 1);
+    add_reading_list_v2(&s, "a", true);
+    let o = s.import_with("a", &json!([{"id": "x", "type": "book", "handle": "Old habits", "year": 2001}]), &["--remint"]);
+    assert_ne!(o.rc, 0);
+    let cmd = o.err.split('`').find(|p| p.starts_with("cauldron soup grammar show")).unwrap_or_else(|| panic!("{}", o.err)).to_string();
+    let args: Vec<&str> = cmd.split_whitespace().skip(1).chain(["--env", "dev", "--cauldron", "a"]).collect();
+    let shown = s.run(&args, &[]);
+    assert_eq!(shown.rc, 0, "`{cmd}`: {}{}", shown.out, shown.err);
+    assert!(shown.json()["grammar"]["node_types"]["book"]["fields"].get("published").is_some(), "{}", shown.out);
+}
+
+/// **An undo never removes a grammar, or a version of one, registered after
+/// the merge.** The snapshot holds the soup as it was before the merge; a
+/// `grammar add` after it (a new user pool, or a pool's next version) holds
+/// no record yet, so the record compare did not see it, and putting the
+/// snapshot back removed it. Now the undo compares the registry and every
+/// user pool's pins too, and refuses `changed_since`, naming what was
+/// registered; the grammar stays. An undo with nothing after the merge
+/// still undoes.
+// RED: both undos answered `undone`; `grammar list` then lacked the pool
+// (or the version), its file moved into the `…-undone-…` directory. The
+// published 0.1.20 does the same to a whole user pool.
+#[test]
+fn mu5_an_undo_never_removes_a_grammar_or_version_registered_after_the_merge() {
+    let undo = |s: &Scratch| s.run_with(CAULDRON, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+    // A new user pool after the merge.
+    let s = Scratch::new("mu5-pool", &["a", "b"]);
+    assert_eq!(s.import_with("a", &ws_only(), &["--remint"]).rc, 0);
+    assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    add_reading_list(&s, "b", 1);
+    let o = undo(&s);
+    assert_ne!(o.rc, 0, "the undo would remove the grammar: {}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(text.contains("changed_since") || text.contains("not merge MG-1's"), "{text}");
+    assert!(text.contains("reading-list"), "names the pool: {text}");
+    assert!(grammar_list(&s, "b")["pools"].as_array().unwrap().iter().any(|p| p["pool"] == "reading-list"), "the grammar stays");
+    // A version after the merge.
+    let s = Scratch::new("mu5-version", &["a", "b"]);
+    add_reading_list(&s, "b", 1);
+    assert_eq!(s.import_with("a", &ws_only(), &["--remint"]).rc, 0);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    add_reading_list_v2(&s, "b", false);
+    let o = undo(&s);
+    assert_ne!(o.rc, 0, "the undo would remove version 2: {}{}", o.out, o.err);
+    assert!(format!("{}{}", o.out, o.err).contains("reading-list@2"), "names the version: {}{}", o.out, o.err);
+    assert!(!format!("{}{}", o.out, o.err).contains("version 1"), "version 1 was registered before the merge, and is not named as added since: {}{}", o.out, o.err);
+    let list = grammar_list(&s, "b");
+    assert!(list["pools"].as_array().unwrap().iter().any(|p| p["pool"] == "reading-list" && p["schema"] == "reading-list@2"), "{list}");
+    // Nothing after the merge: the undo undoes.
+    let s = Scratch::new("mu5-clean", &["a", "b"]);
+    add_reading_list(&s, "b", 1);
+    assert_eq!(s.import_with("a", &ws_only(), &["--remint"]).rc, 0);
+    assert_eq!(merge(&s, "a", "b", &[]).rc, 0);
+    let o = undo(&s);
+    assert_eq!((o.rc, o.json()["outcome"].clone()), (0, json!("undone")), "{}{}", o.out, o.err);
+}
+
+/// **An older release's `merge --undo` on a versioned soup writes nothing,
+/// and this build never acts on a marker one left.** With
+/// `CAULDRON_OLD_CLI` naming a published release (0.1.20, 0.1.19):
+/// (a) a merge this build made into a soup that already has a second
+/// version records its snapshot where only this release reads it, so the
+/// older release's undo is refused before it writes anything: every file of
+/// the target byte-identical; (b) a merge made before the soup's second
+/// version keeps the older record, so the older release's refused undo does
+/// leave its marker. This build's next write is then refused, saying what
+/// the marker is and naming the one command that clears it; nothing of the
+/// undo is done; after that command, the write lands and the merge's
+/// records are all still there.
+// RED: (a) the older release wrote `merge-undoing.json`; (b) this build's
+// next ordinary import finished that undo silently, and the merge's
+// records left the cauldron.
+#[test]
+fn mu6_an_older_release_s_undo_on_a_versioned_soup_writes_nothing_and_its_marker_is_never_acted_on() {
+    let Some(old) = std::env::var_os("CAULDRON_OLD_CLI") else {
+        eprintln!("mu6: CAULDRON_OLD_CLI names no published `cauldron`; skipped");
+        return;
+    };
+    let old = old.to_string_lossy().to_string();
+    let old_undo = |s: &Scratch| s.run_with(&old, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+    let author = json!([{"id": "a", "type": "author", "handle": "A. Writer"}]);
+    // (a) Merged into a soup already at its second version.
+    let s = Scratch::new("mu6-fence", &["a", "b"]);
+    for c in ["a", "b"] {
+        add_reading_list(&s, c, 1);
+        add_reading_list_v2(&s, c, false);
+    }
+    assert_eq!(s.import_with("a", &author, &["--remint"]).rc, 0);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let before = files(&s.cauldron_dir("b"));
+    let o = old_undo(&s);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let after = files(&s.cauldron_dir("b"));
+    // The one file an older release still writes, before it reads anything:
+    // the dumps store's writer lock (it records who holds the lock; no data).
+    let changed: Vec<&String> = after.keys().chain(before.keys()).filter(|k| after.get(*k) != before.get(*k) && !k.ends_with("writer.lock")).collect();
+    assert!(changed.is_empty(), "(a) the older release wrote into the versioned soup: {changed:?}: {}{}", o.out, o.err);
+    assert!(!s.cauldron_dir("b").join("merge-undoing.json").exists(), "(a) no marker");
+    // (b) Merged before the second version: the older record form.
+    let s = Scratch::new("mu6-marker", &["a", "b"]);
+    for c in ["a", "b"] {
+        add_reading_list(&s, c, 1);
+    }
+    assert_eq!(s.import_with("a", &author, &["--remint"]).rc, 0);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    add_reading_list_v2(&s, "b", false);
+    let o = old_undo(&s);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    assert!(s.cauldron_dir("b").join("merge-undoing.json").exists(), "(b) this case needs the older release's marker (else it tests nothing)");
+    let o = s.import_with("b", &json!([{"id": "t", "type": "author", "handle": "Written after"}]), &["--remint"]);
+    assert_ne!(o.rc, 0, "this build acted on (or ignored) the older release's marker: {}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(text.contains("older release") && text.contains("--abandon-undo"), "{text}");
+    assert_eq!(s.get("b", "AU-1")["handle"], "A. Writer", "the merge's record is still there");
+    let o = s.run_with(CAULDRON, &["soup", "recover", "--abandon-undo", "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+    assert_eq!(o.rc, 0, "the one command clears it: {}{}", o.out, o.err);
+    assert!(!s.cauldron_dir("b").join("merge-undoing.json").exists());
+    // W3: every undo the marker's refusal or the abandon printed is one this
+    // build takes, run verbatim; else none is printed.
+    // RED: both printed `cauldron merge --undo MG-1 …`, refused `changed_since`.
+    let said = format!("{}{}{text}", o.out, o.err);
+    assert!(!said.contains("can still be undone"), "{said}");
+    for c in printed_commands(&said).into_iter().filter(|c| c.first().is_some_and(|v| v == "merge") && c.contains(&"--undo".to_string())) {
+        panic!("printed an undo that is refused here: {c:?}\n{said}");
+    }
+    let o = s.import_with("b", &json!([{"id": "t", "type": "author", "handle": "Written after"}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    assert_eq!(s.get("b", "AU-1")["handle"], "A. Writer", "the merge stays");
+}
+
+/// **V2: the merge's way out for a record of a type no `supersedes`
+/// leaves.** v1 is the example plus `author.born`; v2 renames it
+/// `birth_year`. An author holding `born` blocks the merge. The example's
+/// `supersedes` leaves `book` only, so "supersede it" alone cannot be done:
+/// the refusal prints the grammar edit (`grammar_fix`: the operations and
+/// the version), which, applied literally to the version's file (`grammar
+/// show --file`) and added to both cauldrons, lets an author supersede the
+/// stored one; the merge then lands. A version like v2 says so in `notes`.
+// RED: the refusal said only "supersede it in the source", which was
+// refused `wrong_endpoint_type` (supersedes leaves book, not author).
+#[test]
+fn mu7_the_way_out_for_a_type_no_supersedes_leaves_is_printed_as_an_edit_and_works() {
+    let s = Scratch::new("mu7", &["a", "b"]);
+    let mut v1: Value = serde_json::from_str(READING_LIST).unwrap();
+    v1["node_types"]["author"]["fields"]["born"] = json!({"required": false, "kind": "integer"});
+    let mut v2 = v1.clone();
+    v2["format"] = json!("cauldron-grammar/2");
+    v2["version"] = json!(2);
+    v2["node_types"]["author"]["fields"].as_object_mut().unwrap().remove("born");
+    v2["node_types"]["author"]["fields"]["birth_year"] = json!({"required": false, "kind": "integer"});
+    v2["retired"] = json!({"fields": {"author.born": {"renamed_to": "author.birth_year"}}});
+    let (f1, f2) = (s.file("mu7-v1.json", &v1.to_string()), s.file("mu7-v2.json", &v2.to_string()));
+    for c in ["a", "b"] {
+        assert_eq!(add_file(&s, c, &f1).rc, 0);
+        let o = add_file(&s, c, &f2);
+        assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+        assert!(o.out.contains("no edge kind lets an `author` supersede an `author`"), "v2's add notes it: {}", o.out);
+    }
+    // The merge itself, on a pair whose stored author holds `born` (v1 era).
+    let s = Scratch::new("mu7b", &["a", "b"]);
+    for c in ["a", "b"] {
+        assert_eq!(add_file(&s, c, &f1).rc, 0);
+    }
+    assert_eq!(s.import_with("a", &json!([{"id": "a", "type": "author", "handle": "A", "born": 1900, "meta": {}}]), &["--remint"]).rc, 0);
+    for c in ["a", "b"] {
+        assert_eq!(add_file(&s, c, &f2).rc, 0);
+    }
+    let o = merge(&s, "a", "b", &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let blocked = o.json();
+    let item = blocked["blocking"].as_array().or_else(|| blocked["detail"]["blocking"].as_array()).unwrap_or_else(|| panic!("{blocked}"))
+        .iter().find(|b| b.get("grammar_fix").is_some()).cloned().unwrap_or_else(|| panic!("no grammar_fix printed: {blocked}"));
+    let gf = &item["grammar_fix"];
+    // Literally, and nothing else: the `show` command the text prints, run
+    // verbatim, and the printed operations applied to its output.
+    // RED (W4): the ops left the shown `retired` block and the version to
+    // the reader; applied as printed, the add was refused `retired_unknown`.
+    let text = item["how"].as_str().or(item["fix"].as_str()).map(str::to_string).unwrap_or_else(|| item.to_string());
+    let show = printed_commands(&text).into_iter().find(|c| c.get(2).is_some_and(|v| v == "show")).unwrap_or_else(|| panic!("no runnable `show` printed: {text}"));
+    let shown = s.run(&show.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+    assert_eq!(shown.rc, 0, "the printed show runs as printed: {}{}", shown.out, shown.err);
+    let mut v3: Value = serde_json::from_str(&shown.out).unwrap();
+    spine::user_grammar::apply_fix(&mut v3, gf["ops"].as_array().unwrap());
+    assert_eq!(v3["version"], gf["version"], "the ops set the version");
+    let f3 = s.file("mu7-v3.json", &v3.to_string());
+    for c in ["a", "b"] {
+        let o = add_file(&s, c, &f3);
+        assert_eq!(o.rc, 0, "the printed edit is a version both take: {}{}", o.out, o.err);
+    }
+    let o = s.import_with("a", &json!([{"id": "n", "type": "author", "handle": "A", "birth_year": 1900, "meta": {}, "edges": [{"kind": "supersedes", "to": "AU-1"}]}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "the supersede the refusal asks for is taken: {}{}", o.out, o.err);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    assert_eq!(s.get("b", "AU-1")["superseded_by"], json!(["AU-2"]));
+}
+
+/// **Axis "every release that may open the soup", generated from the
+/// release itself.** With `CAULDRON_OLD_CLI` naming a published release: its
+/// `soup` verbs and its `soup grammar` verbs are read from its own usage
+/// text (`cauldron soup`, `cauldron soup grammar`), and with `merge` and
+/// `merge --undo` each is run against a soup this build versioned and
+/// merged into. Afterwards every file of both cauldrons is byte-identical,
+/// except the stores' writer-lock files (who holds the lock; no data),
+/// SQLite's side files with no frame in them (opening a database makes
+/// them), and what `soup dump` writes into the dumps store (outside the
+/// soup, as documented); and no undo marker exists.
+#[test]
+fn mu8_generated_every_verb_of_an_older_release_writes_nothing_to_a_versioned_soup() {
+    let Some(old) = std::env::var_os("CAULDRON_OLD_CLI") else {
+        eprintln!("mu8: CAULDRON_OLD_CLI names no published `cauldron`; skipped");
+        return;
+    };
+    let old = old.to_string_lossy().to_string();
+    let s = Scratch::new("mu8", &["a", "b"]);
+    for c in ["a", "b"] {
+        add_reading_list(&s, c, 1);
+        add_reading_list_v2(&s, c, false);
+    }
+    assert_eq!(s.import_with("a", &json!([{"id": "a", "type": "author", "handle": "A. Writer"}]), &["--remint"]).rc, 0);
+    assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+    assert_eq!(merge(&s, "a", "b", &[]).rc, 0);
+    let usage = |args: &[&str], prefix: &str| -> Vec<String> {
+        let o = s.run_with(&old, args, &[], &[]);
+        let text = format!("{}{}", o.out, o.err);
+        let mut verbs: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix(prefix))
+            .filter_map(|rest| rest.split_whitespace().next().map(str::to_string))
+            .filter(|v| v.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-') && !v.is_empty())
+            .collect();
+        verbs.sort();
+        verbs.dedup();
+        verbs
+    };
+    let soup_verbs = usage(&["soup"], "cauldron soup ");
+    assert!(soup_verbs.len() >= 8, "the release's usage names its verbs: {soup_verbs:?}");
+    let grammar_verbs = usage(&["soup", "grammar"], "cauldron soup grammar ");
+    let records = s.file("mu8-records.json", &json!([{"id": "t", "type": "author", "handle": "From an older release"}]).to_string());
+    let rec = records.to_str().unwrap().to_string();
+    let cite = r#"{"kind": "url", "url": "https://example.com/x"}"#.to_string();
+    let mut runs: Vec<Vec<String>> = Vec::new();
+    for v in &soup_verbs {
+        if v == "grammar" {
+            continue;
+        }
+        let extra: Vec<String> = match v.as_str() {
+            "import" => vec![rec.clone(), "--remint".into()],
+            "import-corpus" => vec![s.0.display().to_string()],
+            "link" | "unlink" => vec!["AU-1".into(), "supersedes".into(), "AU-1".into()],
+            "cite" => vec!["AU-1".into(), "--add".into(), cite.clone()],
+            "claim" => vec!["CL-1".into(), "R-1".into()],
+            "approve" => vec!["AU-1".into(), "--yes".into()],
+            "dump-remove" => vec!["DM-1".into(), "--yes".into()],
+            "recover" => vec![],
+            "dump" => vec!["--text".into(), "a note".into()],
+            _ => vec!["AU-1".into()],
+        };
+        let mut a = vec!["soup".to_string(), v.clone()];
+        a.extend(extra);
+        a.extend(["--env", "dev", "--cauldron", "b"].map(String::from));
+        runs.push(a);
+    }
+    for v in &grammar_verbs {
+        let mut a = vec!["soup".to_string(), "grammar".into(), v.clone()];
+        match v.as_str() {
+            "add" | "check" => a.push(s.file("mu8-g.json", READING_LIST).display().to_string()),
+            "rebind" | "remove" | "show" => {
+                a.push("reading-list".into());
+                if v != "show" {
+                    a.push("--yes".into());
+                }
+            }
+            _ => {}
+        }
+        a.extend(["--env", "dev", "--cauldron", "b"].map(String::from));
+        runs.push(a);
+    }
+    runs.push(["merge", "a", "--into", "b", "--env", "dev"].map(String::from).to_vec());
+    runs.push(["merge", "b", "--into", "a", "--env", "dev"].map(String::from).to_vec());
+    runs.push(["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"].map(String::from).to_vec());
+    let snap = |c: &str| -> BTreeMap<String, Vec<u8>> {
+        // SQLite's side files: `-shm` is shared memory and an empty `-wal` holds
+        // no frame, so opening a database creates them without writing it.
+        files(&s.cauldron_dir(c))
+            .into_iter()
+            .filter(|(k, v)| !k.ends_with("writer.lock") && !k.starts_with("dumps/") && !k.ends_with("-shm") && !(k.ends_with("-wal") && v.is_empty()))
+            .collect()
+    };
+    let (a0, b0) = (snap("a"), snap("b"));
+    let mut wrote = Vec::new();
+    for a in &runs {
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        let o = s.run_with(&old, &args, &[], &[("CAULDRON_OWNER_ACTS", "grant,approve,ripples,merge,grammar")]);
+        let (a1, b1) = (snap("a"), snap("b"));
+        let changed: Vec<String> = b1.keys().chain(b0.keys()).filter(|k| b1.get(*k) != b0.get(*k)).map(|k| format!("b/{k}"))
+            .chain(a1.keys().chain(a0.keys()).filter(|k| a1.get(*k) != a0.get(*k)).map(|k| format!("a/{k}"))).collect();
+        if !changed.is_empty() {
+            wrote.push(format!("`{}` (rc {}) changed {changed:?}", a.join(" "), o.rc));
+            break;
+        }
+    }
+    assert!(wrote.is_empty(), "{} verbs ran; an older release wrote:\n{}", runs.len(), wrote.join("\n"));
+    assert!(!s.cauldron_dir("b").join("merge-undoing.json").exists() && !s.cauldron_dir("a").join("merge-undoing.json").exists());
+    eprintln!("mu8: {} verbs of {old} ran, none wrote: {:?}", runs.len(), runs.iter().map(|r| r[..2.min(r.len())].join(" ")).collect::<Vec<_>>());
+}
+
+/// Every `cauldron …` command a text prints between backticks, with `<env>`
+/// filled; the leading `cauldron` dropped.
+fn printed_commands(text: &str) -> Vec<Vec<String>> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|p| p.starts_with("cauldron ") && !p.contains('<') && !p.contains(" > "))
+        .map(|p| p.split_whitespace().skip(1).map(str::to_string).collect())
+        .collect()
+}
+
+/// The files of a cauldron that hold data: lock files and SQLite's side
+/// files with no frame in them left out.
+fn data_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    files(dir)
+        .into_iter()
+        .filter(|(k, v)| !k.ends_with("writer.lock") && !k.ends_with("-shm") && !(k.ends_with("-wal") && v.is_empty()) && !k.contains(".tmp-"))
+        .collect()
+}
+
+/// **Every multi-step operation, killed after each step** (generated over
+/// the merge's and the undo's own step lists), on a soup with a versioned
+/// grammar:
+/// (b) with `CAULDRON_OLD_CLI` (0.1.20, 0.1.19), every verb of that release,
+///     read from its own usage text, writes nothing to the cut-short soup:
+///     every data file byte-identical after each (its `soup dump` and
+///     `dump-remove` write the dumps store, outside the soup: run last and
+///     not compared);
+/// (c) two processes of this build at once (`soup recover` and a `grammar
+///     add`), then every `cauldron …` command any of their outputs prints,
+///     run verbatim;
+/// (a) the soup ends at rest and consistent: an undo's kill point ends as
+///     before the merge, a merge's either merged or as before.
+// RED (W1): at the undo's `recorded`, `file:<n>` and `restored`, the real
+// 0.1.20 and 0.1.19 `soup import` and `soup recover` answered REFUSED and
+// finished the undo, rewriting the soup's files.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn mk1_every_step_of_a_merge_and_its_undo_killed_then_old_releases_then_two_processes_then_every_printed_command() {
+    let old = std::env::var_os("CAULDRON_OLD_CLI").map(|o| o.to_string_lossy().to_string());
+    let mut points: Vec<(&str, String)> = Vec::new();
+    for st in ["snapshot", "staged", "journal", "held", "soup", "ripple", "record"] {
+        points.push(("merge", st.to_string()));
+    }
+    for st in ["marked", "held", "recorded", "file:1", "file:2", "file:3", "file:5", "restored"] {
+        points.push(("undo", st.to_string()));
+    }
+    let mut wrong: Vec<String> = Vec::new();
+    for (i, (op, step)) in points.iter().enumerate() {
+        let s = Scratch::new(&format!("mk1-{i}"), &["a", "b"]);
+        for c in ["a", "b"] {
+            add_reading_list(&s, c, 1);
+            add_reading_list_v2(&s, c, false);
+        }
+        assert_eq!(s.import_with("a", &json!([{"id": "a", "type": "author", "handle": "A. Writer"}]), &["--remint"]).rc, 0);
+        assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+        if *op == "merge" {
+            let _ = s.run_with(CAULDRON, &["merge", "a", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_MERGE_FAULT", step.as_str()), ("CAULDRON_OWNER_ACTS", "merge")]);
+        } else {
+            assert_eq!(merge(&s, "a", "b", &[]).rc, 0);
+            let _ = s.run_with(CAULDRON, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_UNDO_FAULT", step.as_str()), ("CAULDRON_OWNER_ACTS", "merge")]);
+        }
+        let label = format!("{op} killed after `{step}`");
+        // (b) the older release, every verb.
+        if let Some(old) = &old {
+            let usage = |args: &[&str], prefix: &str| -> Vec<String> {
+                let o = s.run_with(old, args, &[], &[]);
+                let mut v: Vec<String> = format!("{}{}", o.out, o.err)
+                    .lines()
+                    .filter_map(|l| l.trim_start().strip_prefix(prefix))
+                    .filter_map(|r| r.split_whitespace().next().map(str::to_string))
+                    .filter(|w| !w.is_empty() && w.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-'))
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            };
+            let rec = s.file(&format!("mk1-{i}-rec.json"), &json!([{"id": "t", "type": "author", "handle": "From an older release"}]).to_string()).display().to_string();
+            let mut runs: Vec<Vec<String>> = Vec::new();
+            let mut last: Vec<Vec<String>> = Vec::new();
+            for v in usage(&["soup"], "cauldron soup ") {
+                if v == "grammar" {
+                    continue;
+                }
+                let extra: Vec<String> = match v.as_str() {
+                    "import" => vec![rec.clone(), "--remint".into()],
+                    "link" | "unlink" => vec!["AU-1".into(), "supersedes".into(), "AU-1".into()],
+                    "cite" => vec!["AU-1".into(), "--add".into(), r#"{"kind": "url", "url": "https://example.com/x"}"#.into()],
+                    "approve" | "dump-remove" => vec!["AU-1".into(), "--yes".into()],
+                    "dump" => vec!["--text".into(), "a note".into()],
+                    "recover" => vec![],
+                    _ => vec!["AU-1".into()],
+                };
+                let mut a = vec!["soup".to_string(), v.clone()];
+                a.extend(extra);
+                a.extend(["--env", "dev", "--cauldron", "b"].map(String::from));
+                if v == "dump" || v == "dump-remove" { last.push(a) } else { runs.push(a) }
+            }
+            for v in usage(&["soup", "grammar"], "cauldron soup grammar ") {
+                let mut a = vec!["soup".to_string(), "grammar".into(), v.clone()];
+                if v == "add" || v == "check" {
+                    a.push(s.file(&format!("mk1-{i}-g.json"), READING_LIST).display().to_string());
+                } else if v != "list" {
+                    a.push("reading-list".into());
+                    a.push("--yes".into());
+                }
+                a.extend(["--env", "dev", "--cauldron", "b"].map(String::from));
+                runs.push(a);
+            }
+            runs.push(["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"].map(String::from).to_vec());
+            runs.push(["merge", "a", "--into", "b", "--env", "dev"].map(String::from).to_vec());
+            let before = data_files(&s.cauldron_dir("b"));
+            for a in &runs {
+                let args: Vec<&str> = a.iter().map(String::as_str).collect();
+                let o = s.run_with(old, &args, &[], &[("CAULDRON_OWNER_ACTS", "grant,approve,ripples,merge,grammar")]);
+                let now = data_files(&s.cauldron_dir("b"));
+                let changed: Vec<&String> = now.keys().chain(before.keys()).filter(|k| now.get(*k) != before.get(*k)).collect();
+                if !changed.is_empty() {
+                    wrong.push(format!("{label}: the older release's `{}` (rc {}) wrote {changed:?}", a.join(" "), o.rc));
+                    break;
+                }
+            }
+            for a in &last {
+                let args: Vec<&str> = a.iter().map(String::as_str).collect();
+                let _ = s.run_with(old, &args, &[], &[("CAULDRON_OWNER_ACTS", "grant,approve,ripples,merge,grammar")]);
+            }
+        }
+        // (c) two processes of this build at once, then every printed command, verbatim.
+        let v3 = {
+            let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
+            g["version"] = json!(3);
+            g["node_types"]["book"]["fields"]["isbn"] = json!({"required": false, "kind": "text", "max_chars": 20});
+            g["node_types"]["book"]["fields"]["pages"] = json!({"required": false, "kind": "integer"});
+            s.file(&format!("mk1-{i}-v3.json"), &g.to_string())
+        };
+        let spawn = |args: Vec<String>| {
+            let mut c = s.command(CAULDRON, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[], &[("CAULDRON_OWNER_ACTS", "merge,grammar")]);
+            c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        };
+        let p1 = spawn(["soup", "recover", "--env", "dev", "--cauldron", "b"].map(String::from).to_vec());
+        let p2 = spawn(vec!["soup".into(), "grammar".into(), "add".into(), v3.display().to_string(), "--env".into(), "dev".into(), "--cauldron".into(), "b".into()]);
+        let mut printed = String::new();
+        for p in [p1, p2] {
+            let o = p.wait_with_output().unwrap();
+            printed.push_str(&String::from_utf8_lossy(&o.stdout));
+            printed.push_str(&String::from_utf8_lossy(&o.stderr));
+        }
+        let cmds = printed_commands(&printed);
+        if cmds.iter().any(|c| c.contains(&"rebind".to_string()) && c.contains(&"--yes".to_string())) {
+            wrong.push(format!("{label}: a process printed `rebind --yes` while the soup was being put back: {printed}"));
+        }
+        for c in cmds.iter().filter(|c| !c.contains(&"--lose-undo".to_string())) {
+            let args: Vec<&str> = c.iter().map(String::as_str).collect();
+            let _ = s.run_with(CAULDRON, &args, &[], &[("CAULDRON_OWNER_ACTS", "merge,grammar")]);
+        }
+        // (a) at rest and consistent.
+        let o = s.run_with(CAULDRON, &["soup", "recover", "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+        let rest = s.run_with(CAULDRON, &["soup", "recover", "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+        if rest.rc != 0 {
+            wrong.push(format!("{label}: not at rest after the printed commands and a recover: {}{} / {}{}", o.out, o.err, rest.out, rest.err));
+            continue;
+        }
+        let au = s.run_with(CAULDRON, &["soup", "get", "AU-1", "--env", "dev", "--cauldron", "b"], &[], &[]);
+        let has = au.out.contains("\"A. Writer\"");
+        if *op == "undo" && has {
+            wrong.push(format!("{label}: the undo did not end as before the merge"));
+        }
+        let land = s.import_with("b", &json!([{"id": "z", "type": "author", "handle": "After"}]), &["--remint"]);
+        if land.rc != 0 {
+            wrong.push(format!("{label}: a write after all that is refused: {}{}", land.out, land.err));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} kill points:\n{}", wrong.len(), points.len(), wrong.join("\n"));
+}
+
+/// Every soup and soup-grammar verb of the published `cauldron` at `old`,
+/// read from its usage text, run against cauldron `c`; the first that changed
+/// a data file of `c`, if any.
+#[cfg(feature = "fault-injection")]
+fn an_old_verb_that_writes(s: &Scratch, old: &str, c: &str, tag: &str) -> Option<String> {
+    let usage = |args: &[&str], prefix: &str| -> Vec<String> {
+        let o = s.run_with(old, args, &[], &[]);
+        let mut v: Vec<String> = format!("{}{}", o.out, o.err)
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix(prefix))
+            .filter_map(|r| r.split_whitespace().next().map(str::to_string))
+            .filter(|w| !w.is_empty() && w.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-'))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let rec = s.file(&format!("{tag}-rec.json"), &json!([{"id": "t", "type": "author", "handle": "From an older release"}]).to_string()).display().to_string();
+    let mut runs: Vec<Vec<String>> = Vec::new();
+    for v in usage(&["soup"], "cauldron soup ") {
+        if ["grammar", "dump", "dump-remove"].contains(&v.as_str()) {
+            continue;
+        }
+        let extra: Vec<String> = match v.as_str() {
+            "import" => vec![rec.clone(), "--remint".into()],
+            "link" | "unlink" => vec!["AU-1".into(), "supersedes".into(), "AU-1".into()],
+            "cite" => vec!["AU-1".into(), "--add".into(), r#"{"kind": "url", "url": "https://example.com/x"}"#.into()],
+            "approve" => vec!["AU-1".into(), "--yes".into()],
+            "recover" => vec![],
+            _ => vec!["AU-1".into()],
+        };
+        let mut a = vec!["soup".to_string(), v.clone()];
+        a.extend(extra);
+        a.extend(["--env".to_string(), "dev".into(), "--cauldron".into(), c.to_string()]);
+        runs.push(a);
+    }
+    for v in usage(&["soup", "grammar"], "cauldron soup grammar ") {
+        let mut a = vec!["soup".to_string(), "grammar".into(), v.clone()];
+        if v == "add" || v == "check" {
+            a.push(s.file(&format!("{tag}-g.json"), READING_LIST).display().to_string());
+        } else if v != "list" {
+            a.push("film-list".into());
+            a.push("--yes".into());
+        }
+        a.extend(["--env".to_string(), "dev".into(), "--cauldron".into(), c.to_string()]);
+        runs.push(a);
+    }
+    let before = data_files(&s.cauldron_dir(c));
+    for a in &runs {
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        let o = s.run_with(old, &args, &[], &[("CAULDRON_OWNER_ACTS", "grant,approve,ripples,merge,grammar")]);
+        let now = data_files(&s.cauldron_dir(c));
+        let changed: Vec<&String> = now.keys().chain(before.keys()).filter(|k| now.get(*k) != before.get(*k)).collect();
+        if !changed.is_empty() {
+            return Some(format!("the older release's `{}` (rc {}) wrote {changed:?}", a.join(" "), o.rc));
+        }
+    }
+    None
+}
+
+/// **Every grammar operation, killed after each step** (the grammar seam's
+/// step list: a first pool registered but its file not yet linked, then
+/// linked but the add not answered, a version's
+/// spine record without its pin, a removed pool's file moved out but still
+/// registered), on a soup with a versioned grammar: (b) every verb of the
+/// published release writes nothing; (c) two processes of this build at
+/// once, then every command any output prints, verbatim; (a) the soup ends
+/// at rest, a write lands, and `grammar list` refuses nothing.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn mk2_every_step_of_a_grammar_operation_killed_then_old_releases_then_two_processes_then_every_printed_command() {
+    let old = std::env::var_os("CAULDRON_OLD_CLI").map(|o| o.to_string_lossy().to_string());
+    let films = r#"{"format": "cauldron-grammar/1", "kind": "film-list", "version": 1,
+      "node_types": {"film": {"id_prefix": "FM", "fields": {"handle": {"required": true, "kind": "text", "min_chars": 1, "max_chars": 235}}}}}"#;
+    let mut wrong = Vec::new();
+    for step in ["pool-registered", "pool-linked", "version-recorded", "remove-moved"] {
+        let s = Scratch::new(&format!("mk2-{step}"), &["b"]);
+        add_reading_list(&s, "b", 1);
+        assert_eq!(s.import_with("b", &json!([{"id": "a", "type": "author", "handle": "A. Writer"}]), &["--remint"]).rc, 0);
+        let fv = s.file("mk2-films.json", films);
+        let add = |s: &Scratch, f: &Path, fault: &str| s.run_with(CAULDRON, &["soup", "grammar", "add", "--yes", f.to_str().unwrap(), "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "grammar"), ("SPINE_GRAMMAR_FAULT", fault)]);
+        let v2 = {
+            let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
+            g["version"] = json!(2);
+            g["node_types"]["book"]["fields"]["isbn"] = json!({"required": false, "kind": "text", "max_chars": 20});
+            s.file("mk2-v2.json", &g.to_string())
+        };
+        match step {
+            "pool-registered" | "pool-linked" => {
+                assert_eq!(add(&s, &v2, "").rc, 0);
+                let _ = add(&s, &fv, step);
+            }
+            "version-recorded" => {
+                let _ = add(&s, &v2, step);
+            }
+            _ => {
+                assert_eq!(add(&s, &v2, "").rc, 0);
+                assert_eq!(add(&s, &fv, "").rc, 0);
+                let _ = s.run_with(CAULDRON, &["soup", "grammar", "remove", "film-list", "--yes", "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "grammar"), ("SPINE_GRAMMAR_FAULT", step)]);
+            }
+        }
+        let label = format!("grammar operation killed after `{step}`");
+        if let Some(old) = &old {
+            if let Some(w) = an_old_verb_that_writes(&s, old, "b", &format!("mk2-{step}")) {
+                wrong.push(format!("{label}: {w}"));
+            }
+        }
+        let spawn = |args: &[&str]| {
+            let mut c = s.command(CAULDRON, args, &[], &[("CAULDRON_OWNER_ACTS", "merge,grammar")]);
+            c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        };
+        let rec = s.file("mk2-w.json", &json!([{"id": "w", "type": "author", "handle": "Written"}]).to_string());
+        let p1 = spawn(&["soup", "import", rec.to_str().unwrap(), "--remint", "--env", "dev", "--cauldron", "b"]);
+        let p2 = spawn(&["soup", "grammar", "list", "--env", "dev", "--cauldron", "b"]);
+        let mut printed = String::new();
+        for p in [p1, p2] {
+            let o = p.wait_with_output().unwrap();
+            printed.push_str(&String::from_utf8_lossy(&o.stdout));
+            printed.push_str(&String::from_utf8_lossy(&o.stderr));
+        }
+        for c in printed_commands(&printed) {
+            let args: Vec<&str> = c.iter().map(String::as_str).collect();
+            let o = s.run_with(CAULDRON, &args, &[], &[("CAULDRON_OWNER_ACTS", "merge,grammar")]);
+            printed.push_str(&format!("\n[ran `cauldron {}`: rc {}] {}{}", c.join(" "), o.rc, o.out, o.err));
+        }
+        if step.starts_with("pool-") {
+            // The same add again finishes it: the pool is there, with its file.
+            let o = add(&s, &fv, "");
+            let film = s.import_with("b", &json!([{"id": "f", "type": "film", "handle": "A film"}]), &["--remint"]);
+            if o.rc != 0 || film.rc != 0 {
+                wrong.push(format!("{label}: the same `grammar add` again does not finish it: {}{} | {}{}", o.out, o.err, film.out, film.err));
+            }
+        }
+        let land = s.import_with("b", &json!([{"id": "z", "type": "author", "handle": "After"}]), &["--remint"]);
+        let list = s.run(&["soup", "grammar", "list", "--env", "dev", "--cauldron", "b"], &[]);
+        if land.rc != 0 || list.out.contains("\"refused\"") {
+            wrong.push(format!("{label}: after every printed command, a write is refused or the soup is refused: {}{} | {} | printed: {printed}", land.out, land.err, list.out));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The reading list with `book` requiring one `written_by` at mint
+/// (at most one per book), and its v2 renaming `written_by` to `by` with
+/// the rule renamed with it.
+fn renamed_edge_files(s: &Scratch, tag: &str) -> (PathBuf, PathBuf) {
+    let mut v1: Value = serde_json::from_str(READING_LIST).unwrap();
+    v1["edge_kinds"]["written_by"]["at_most_one_per_from"] = json!(true);
+    v1["node_types"]["book"]["required_edges_at_mint"] = json!({"written_by": 1});
+    let mut v2 = v1.clone();
+    v2["format"] = json!("cauldron-grammar/2");
+    v2["version"] = json!(2);
+    let def = v2["edge_kinds"].as_object_mut().unwrap().remove("written_by").unwrap();
+    v2["edge_kinds"]["by"] = def;
+    v2["node_types"]["book"]["required_edges_at_mint"] = json!({"by": 1});
+    v2["retired"] = json!({"edge_kinds": {"written_by": {"renamed_to": "by"}}});
+    (s.file(&format!("{tag}-v1.json"), &v1.to_string()), s.file(&format!("{tag}-v2.json"), &v2.to_string()))
+}
+
+/// `c` holds v1, AU-1 and AU-2, and BK-1 written under v1 with
+/// `written_by` AU-1; then v2.
+fn a_book_written_before_the_rename(s: &Scratch, c: &str, f1: &Path, f2: &Path) {
+    assert_eq!(add_file(s, c, f1).rc, 0);
+    let o = s.import_with(c, &json!([{"id": "a", "type": "author", "handle": "A"}, {"id": "b", "type": "author", "handle": "B"}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let o = s.import_with(c, &json!([{"id": "k", "type": "book", "handle": "K", "edges": [{"kind": "written_by", "to": "AU-1"}]}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let o = add_file(s, c, f2);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+}
+
+/// **W6: a rule follows its edge kind's rename.** v1's `book` requires one
+/// `written_by`; v2 renames it `by` with the rule. BK-1 (written under v1)
+/// meets the rule with its `written_by` edge, so removing it is the removal
+/// of the edge that meets `by: 1`, and is refused as under v1.
+// RED: under v2, `soup unlink BK-1 written_by AU-1` answered `unlinked`
+// (BK-1 was counted as already lacking `by`, so exempt).
+#[test]
+fn mr1_unlink_still_guards_a_required_edge_after_its_kind_is_renamed() {
+    let s = Scratch::new("mr1", &["a"]);
+    let (f1, f2) = renamed_edge_files(&s, "mr1");
+    a_book_written_before_the_rename(&s, "a", &f1, &f2);
+    let o = s.run(&["soup", "unlink", "BK-1", "written_by", "AU-1", "--env", "dev", "--cauldron", "a"], &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    assert!(format!("{}{}", o.out, o.err).contains("required-edge"), "{}{}", o.out, o.err);
+    assert_eq!(s.get("a", "BK-1")["edges"].as_array().map(Vec::len), Some(1), "the edge stays");
+    // The slot is one: a `by` edge beside the `written_by` one is a second author.
+    let o = s.run(&["soup", "link", "BK-1", "by", "AU-1", "--env", "dev", "--cauldron", "a"], &[]);
+    assert_ne!(o.rc, 0, "a second edge to the same author under the new name fills the same at-most-one slot: {}{}", o.out, o.err);
+}
+
+/// **W7: at-most-one follows the rename.** `written_by` (at most one per
+/// book) renamed `by` (at most one): BK-1, holding `written_by` AU-1, may
+/// not take `by` AU-2 as well.
+// RED: under v2, `soup link BK-1 by AU-2` answered `linked`; BK-1 then held
+// two authors.
+#[test]
+fn mr2_at_most_one_holds_across_a_renamed_edge_kind() {
+    let s = Scratch::new("mr2", &["a"]);
+    let (f1, f2) = renamed_edge_files(&s, "mr2");
+    a_book_written_before_the_rename(&s, "a", &f1, &f2);
+    let o = s.run(&["soup", "link", "BK-1", "by", "AU-2", "--env", "dev", "--cauldron", "a"], &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    assert!(format!("{}{}", o.out, o.err).contains("at_most_one"), "{}{}", o.out, o.err);
+    assert_eq!(s.get("a", "BK-1")["edges"].as_array().map(Vec::len), Some(1));
+    // A new book under v2 is held to one `by`, as before.
+    let o = s.import_with("a", &json!([{"id": "n", "type": "book", "handle": "N", "edges": [{"kind": "by", "to": "AU-1"}, {"kind": "by", "to": "AU-2"}]}]), &["--remint"]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+}
+
+/// **W5: the merge's way out, followed as printed, for a type whose mint
+/// rule names a renamed edge kind.** Both cauldrons hold v1 and v2; the
+/// source's BK-1 was written under v1 with `written_by`. The merge refuses
+/// it and prints the way out (supersede it with a book that uses `by`).
+/// Done as printed, the merge lands: the carried history copy of BK-1
+/// meets `by: 1` with its `written_by` edge.
+// RED: the second merge was refused "the target's door refused 2 of the
+// source's records": `from:BK-1` `required_edge_missing` (`by`, found 0).
+#[test]
+fn mr3_a_merge_carries_a_record_whose_mint_rule_names_a_renamed_edge_kind() {
+    let s = Scratch::new("mr3", &["a", "b"]);
+    let (f1, f2) = renamed_edge_files(&s, "mr3");
+    a_book_written_before_the_rename(&s, "a", &f1, &f2);
+    for f in [&f1, &f2] {
+        assert_eq!(add_file(&s, "b", f).rc, 0);
+    }
+    let o = merge(&s, "a", "b", &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(text.contains("supersede it in the source"), "the way out is printed: {text}");
+    let o = s.import_with("a", &json!([{"id": "n", "type": "book", "handle": "K", "edges": [{"kind": "by", "to": "AU-1"}, {"kind": "supersedes", "to": "BK-1"}]}]), &["--remint"]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let o = merge(&s, "a", "b", &[]);
+    assert_eq!(o.rc, 0, "the way out, done, lets the merge land: {}{}", o.out, o.err);
+    assert_eq!(s.get("b", "BK-1")["superseded_by"], json!(["BK-2"]));
+}
+
+/// **W2: a grammar judged while an undo moves the soup's files.** The undo
+/// (slowed at each step by the seam) runs while `grammar check` and
+/// `grammar add` are asked again and again. Each answers the judgement of
+/// a soup at rest or "not at rest"; none prints a remedy for a half-restored
+/// soup (`rebind`, a `.restoring-` file taken for a pool, "an older copy").
+/// The undo ends as before the merge, and the add then lands.
+// RED: `grammar add` judged the soup unlocked, mid-restore, and printed
+// "accept this copy, losing those writes: `cauldron soup grammar rebind
+// reading-list …` … with `--yes` records them as lost", or took
+// `.restoring-<pid>-ws.db` for a user pool.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn mk3_grammar_check_and_add_during_an_undo_print_no_false_remedy() {
+    let s = Scratch::new("mk3", &["a", "b"]);
+    for c in ["a", "b"] {
+        add_reading_list(&s, c, 1);
+        add_reading_list_v2(&s, c, false);
+    }
+    assert_eq!(s.import_with("a", &json!([{"id": "a", "type": "author", "handle": "A. Writer"}]), &["--remint"]).rc, 0);
+    assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+    assert_eq!(merge(&s, "a", "b", &[]).rc, 0);
+    let mut g: Value = serde_json::from_str(READING_LIST).unwrap();
+    g["version"] = json!(3);
+    g["format"] = json!("cauldron-grammar/2");
+    g["node_types"]["book"]["fields"]["isbn"] = json!({"required": false, "kind": "text", "max_chars": 20});
+    g["node_types"]["author"]["fields"]["born"] = json!({"required": false, "kind": "integer"});
+    let v3 = s.file("mk3-v3.json", &g.to_string());
+    let mut undo = s.command(CAULDRON, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_UNDO_DELAY_MS", "150"), ("CAULDRON_OWNER_ACTS", "merge")]);
+    let mut undo = undo.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let (mut answers, mut not_at_rest) = (0, 0);
+    let mut false_remedy = Vec::new();
+    loop {
+        let running = undo.try_wait().unwrap().is_none();
+        for verb in ["check", "add"] {
+            let o = s.run_with(CAULDRON, &["soup", "grammar", verb, v3.to_str().unwrap(), "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+            let text = format!("{}{}", o.out, o.err);
+            answers += 1;
+            if text.contains("not at rest") {
+                not_at_rest += 1;
+            }
+            if text.contains("rebind") || text.contains(".restoring-") || text.contains("older copy") {
+                false_remedy.push(format!("`grammar {verb}` (undo running: {running}): {text}"));
+            }
+            if verb == "add" && o.rc == 0 {
+                // It landed after the undo let go of the soup: the undo
+                // then refuses `changed_since`, or it is over.
+                break;
+            }
+        }
+        if !running {
+            break;
+        }
+    }
+    let _ = undo.wait_with_output().unwrap();
+    assert!(false_remedy.is_empty(), "{answers} answers; false remedies:\n{}", false_remedy.join("\n"));
+    assert!(not_at_rest > 0, "the race was run ({answers} answers, none while the undo ran)");
+    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", "--yes", v3.to_str().unwrap(), "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let text = format!("{}{}", o.out, o.err);
+    assert!(o.rc == 0 || text.contains("already holds"), "at rest, the add lands: {text}");
+}
+
+/// **W10: the retired-name refusal's command runs as printed.** A new book
+/// using `written_by` (retired by v2, renamed `by`) is refused, naming the
+/// live name and the command that prints the grammar; every `cauldron …`
+/// command the refusal prints, run verbatim, answers.
+// RED: it printed `cauldron soup grammar show reading-list` with no
+// `--env`/`--cauldron`, refused "needs --env <name>" outside a linked project.
+#[test]
+fn mr4_the_retired_name_refusal_prints_a_command_that_runs() {
+    let s = Scratch::new("mr4", &["a"]);
+    let (f1, f2) = renamed_edge_files(&s, "mr4");
+    a_book_written_before_the_rename(&s, "a", &f1, &f2);
+    let o = s.import_with("a", &json!([{"id": "n", "type": "book", "handle": "N", "edges": [{"kind": "written_by", "to": "AU-1"}]}]), &["--remint"]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    let cmds = printed_commands(&text);
+    assert!(cmds.iter().any(|c| c.get(2).is_some_and(|v| v == "show")), "it prints the show command, filled: {text}");
+    for c in cmds {
+        let o = s.run(&c.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        assert_eq!(o.rc, 0, "`cauldron {}` as printed: {}{}", c.join(" "), o.out, o.err);
+    }
+}
+
+/// **X1: an older release's recover, in every form it offers, against this
+/// build's merge or undo cut short on a versioned soup, writes nothing.**
+/// With `CAULDRON_OLD_CLI` (0.1.21, 0.1.20, 0.1.19): the merge is cut at
+/// `journal`, `soup`, `ripple` and `record`, the undo at every one of its
+/// steps (fault seams, in place). Then every write verb of the release
+/// runs against the target: each `soup` and `soup grammar` verb read from
+/// its usage, `soup recover` in every form its usage offers (each flag of
+/// it, with the flag it needs), `merge` both ways and `merge --undo`. After
+/// each, every data file of the cauldron is byte-identical (its `soup dump`
+/// and `dump-remove` write the dumps store, as documented: run last, and
+/// for them the soup and the merges are compared). Then this build's
+/// `soup recover` settles it as if no older release had been there: the
+/// merge finished and undoable (or put back, cut at `journal`), the undo
+/// finished.
+// RED (U12i X1): the older `recover --abandon-merge --keep-partial-merge`
+// answered REFUSED but first rewrote the journal to `abandoned`; this build
+// then said "at-rest", and at `soup`/`ripple` the merge was torn and could
+// not be undone.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn mk4_every_write_verb_of_an_older_release_against_a_cut_short_merge_or_undo_writes_nothing() {
+    let Some(old) = std::env::var_os("CAULDRON_OLD_CLI") else {
+        eprintln!("mk4: CAULDRON_OLD_CLI names no published `cauldron`; skipped");
+        return;
+    };
+    let old = old.to_string_lossy().to_string();
+    let mut points: Vec<(&str, &str)> = ["journal", "soup", "ripple", "record"].iter().map(|s| ("merge", *s)).collect();
+    points.extend(["marked", "held", "recorded", "file:1", "file:3", "restored"].iter().map(|s| ("undo", *s)));
+    let mut wrong = Vec::new();
+    let mut ran = 0usize;
+    for (i, (op, step)) in points.iter().enumerate() {
+        let s = Scratch::new(&format!("mk4-{i}"), &["a", "b"]);
+        for c in ["a", "b"] {
+            add_reading_list(&s, c, 1);
+            add_reading_list_v2(&s, c, false);
+        }
+        assert_eq!(s.import_with("a", &json!([{"id": "a", "type": "author", "handle": "A. Writer"}]), &["--remint"]).rc, 0);
+        assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+        if *op == "merge" {
+            let _ = s.run_with(CAULDRON, &["merge", "a", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_MERGE_FAULT", step), ("CAULDRON_OWNER_ACTS", "merge")]);
+        } else {
+            assert_eq!(merge(&s, "a", "b", &[]).rc, 0);
+            let _ = s.run_with(CAULDRON, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_UNDO_FAULT", step), ("CAULDRON_OWNER_ACTS", "merge")]);
+        }
+        let label = format!("{op} cut after `{step}`");
+        let usage = |args: &[&str], prefix: &str| -> (Vec<String>, String) {
+            let o = s.run_with(&old, args, &[], &[]);
+            let text = format!("{}{}", o.out, o.err);
+            let mut v: Vec<String> = text
+                .lines()
+                .filter_map(|l| l.trim_start().strip_prefix(prefix))
+                .filter_map(|r| r.split_whitespace().next().map(str::to_string))
+                .filter(|w| !w.is_empty() && w.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-'))
+                .collect();
+            v.sort();
+            v.dedup();
+            (v, text)
+        };
+        let (soup_verbs, soup_usage) = usage(&["soup"], "cauldron soup ");
+        // `soup recover`'s flags, from the release's own usage of it.
+        let recover_usage: String = soup_usage
+            .split("cauldron soup recover")
+            .nth(1)
+            .map(|t| t.split("\n    cauldron soup ").next().unwrap_or(t).to_string())
+            .unwrap_or_default();
+        let mut flags: Vec<String> = recover_usage
+            .split(|c: char| c.is_whitespace() || c == '[' || c == ']' || c == '`' || c == ',' || c == '(' || c == ')')
+            .filter(|w| w.starts_with("--") && w.len() > 2 && w[2..].chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+            .filter(|w| !["--env", "--cauldron", "--help"].contains(w))
+            .map(str::to_string)
+            .collect();
+        flags.sort();
+        flags.dedup();
+        assert!(flags.contains(&"--abandon-merge".to_string()) && flags.contains(&"--keep-partial-merge".to_string()), "{label}: recover's flags read from the usage: {flags:?}");
+        let mut runs: Vec<Vec<String>> = vec![vec!["soup".into(), "recover".into()]];
+        for f in &flags {
+            let mut a = vec!["soup".to_string(), "recover".into()];
+            match f.as_str() {
+                "--keep-partial-merge" => a.extend(["--abandon-merge".to_string(), f.clone()]),
+                "--lose-undo" | "--set-aside-later-writes" => a.extend(["--abandon-undo".to_string(), f.clone()]),
+                "--settle-merge" => a.extend([f.clone(), "MG-1".into()]),
+                _ => a.push(f.clone()),
+            }
+            runs.push(a);
+        }
+        let rec = s.file(&format!("mk4-{i}-rec.json"), &json!([{"id": "t", "type": "author", "handle": "From an older release"}]).to_string()).display().to_string();
+        let mut last: Vec<Vec<String>> = Vec::new();
+        for v in &soup_verbs {
+            if v == "grammar" || v == "recover" {
+                continue;
+            }
+            let extra: Vec<String> = match v.as_str() {
+                "import" => vec![rec.clone(), "--remint".into()],
+                "link" | "unlink" => vec!["AU-1".into(), "supersedes".into(), "AU-1".into()],
+                "cite" => vec!["AU-1".into(), "--add".into(), r#"{"kind": "url", "url": "https://example.com/x"}"#.into()],
+                "approve" | "dump-remove" => vec!["AU-1".into(), "--yes".into()],
+                "dump" => vec!["--text".into(), "a note".into()],
+                _ => vec!["AU-1".into()],
+            };
+            let mut a = vec!["soup".to_string(), v.clone()];
+            a.extend(extra);
+            if v == "dump" || v == "dump-remove" { last.push(a) } else { runs.push(a) }
+        }
+        for v in usage(&["soup", "grammar"], "cauldron soup grammar ").0 {
+            let mut a = vec!["soup".to_string(), "grammar".into(), v.clone()];
+            if v == "add" || v == "check" {
+                a.push(s.file(&format!("mk4-{i}-g.json"), READING_LIST).display().to_string());
+            } else if v != "list" {
+                a.push("reading-list".into());
+                a.push("--yes".into());
+            }
+            runs.push(a);
+        }
+        for r in runs.iter_mut().chain(last.iter_mut()) {
+            r.extend(["--env".to_string(), "dev".into(), "--cauldron".into(), "b".into()]);
+        }
+        runs.push(["merge", "a", "--into", "b", "--env", "dev"].map(String::from).to_vec());
+        runs.push(["merge", "b", "--into", "a", "--env", "dev"].map(String::from).to_vec());
+        runs.push(["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"].map(String::from).to_vec());
+        let n_main = runs.len();
+        runs.extend(last);
+        // The whole `cauldrons/` directory: both cauldrons, and the
+        // snapshots and undone directories beside them.
+        let all = s.cauldron_dir("b").parent().unwrap().to_path_buf();
+        let before = data_files(&all);
+        for (k, a) in runs.iter().enumerate() {
+            let args: Vec<&str> = a.iter().map(String::as_str).collect();
+            let o = s.run_with(&old, &args, &[], &[("CAULDRON_OWNER_ACTS", "grant,approve,ripples,merge,grammar")]);
+            ran += 1;
+            let now = data_files(&all);
+            let counted = |key: &String| k < n_main || !key.contains("/dumps/");
+            let changed: Vec<&String> = now.keys().chain(before.keys()).filter(|key| counted(key) && now.get(*key) != before.get(*key)).collect();
+            if !changed.is_empty() {
+                wrong.push(format!("{label}: the older release's `{}` (rc {}) changed {changed:?}: {}{}", a.join(" "), o.rc, o.out.chars().take(300).collect::<String>(), o.err.chars().take(300).collect::<String>()));
+                break;
+            }
+        }
+        // This build settles it as if no older release had been there.
+        let r = s.run_with(CAULDRON, &["soup", "recover", "--env", "dev", "--cauldron", "b"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+        let st = s.run(&["merge", "--status", "MG-1", "--into", "b", "--env", "dev"], &[]);
+        let said = format!("{}{} | {}{}", r.out, r.err, st.out, st.err);
+        // Cut after `journal` the merge held nothing and landed nothing:
+        // this build's own recover abandons it, as it does with no older
+        // release in between. At every other point it must finish it.
+        let own_abandon = *op == "merge" && *step == "journal";
+        if said.contains("torn") || (said.contains("\"abandoned") && !own_abandon) {
+            wrong.push(format!("{label}: after the older release, this build finds the merge abandoned or torn: {said}"));
+            continue;
+        }
+        let merged = s.run(&["soup", "get", "AU-1", "--env", "dev", "--cauldron", "b"], &[]).rc == 0;
+        let expect_merged = *op == "merge" && *step != "journal";
+        if merged != expect_merged {
+            wrong.push(format!("{label}: after this build's recover the merge is {} (expected {}): {said}", if merged { "there" } else { "not there" }, if expect_merged { "finished" } else { "put back" }));
+            continue;
+        }
+        if expect_merged {
+            let u = s.run_with(CAULDRON, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+            if u.rc != 0 {
+                wrong.push(format!("{label}: the finished merge cannot be undone: {}{}", u.out, u.err));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{old}: {ran} older-release runs; {} of {} cut points failed:\n{}", wrong.len(), points.len(), wrong.join("\n"));
+    eprintln!("mk4: {ran} runs of {old}, none wrote");
+}
+
+/// **U12i X4: the one-way fence is said BEFORE the add, and asked.** The
+/// first second version in a soup is permanent (older releases can no
+/// longer write to it, and there is no way back). `grammar check` says so;
+/// `grammar add` says so before it writes, asks [y/N] at a terminal, and
+/// without one is refused unless --yes, printing the command that adds it
+/// (run here as printed). A soup already past the fence is not asked again.
+// RED: `add` said "Releases before this one refuse…" only after the act,
+// took no --yes, and nothing said it was permanent.
+#[test]
+fn x4_the_one_way_fence_is_said_and_asked_before_the_add() {
+    let s = Scratch::new("x4", &["a"]);
+    add_reading_list(&s, "a", 1);
+    let v2 = writer_version(&s, "a", 2, false);
+    let all = s.cauldron_dir("a").parent().unwrap().to_path_buf();
+    let version = |s: &Scratch| grammar_list(s, "a")["pools"].as_array().unwrap().iter().find(|p| p["pool"] == "reading-list").unwrap()["version"].clone();
+    // check: says it, writing nothing.
+    let o = s.run(&["soup", "grammar", "check", v2.to_str().unwrap(), "--env", "dev", "--cauldron", "a"], &[]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    let said = o.json()["permanent"].as_str().unwrap_or_default().to_string();
+    assert!(said.contains("PERMANENT") && said.contains("0.1.23") && said.contains("no way back"), "{}", o.out);
+    // add without a terminal and without --yes: refused, nothing written.
+    let before = data_files(&all);
+    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", v2.to_str().unwrap(), "--env", "dev", "--cauldron", "a"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    assert_eq!(o.rc, 1, "{}{}", o.out, o.err);
+    assert!(o.err.contains("PERMANENT") && o.err.contains("no way back") && o.err.contains("Nothing was written"), "{}", o.err);
+    assert_eq!(data_files(&all), before, "a refused add wrote");
+    assert_eq!(version(&s), json!(1));
+    // At a terminal: said before the question; `n` stops, writing nothing.
+    let o = s.on_tty(&["soup", "grammar", "add", v2.to_str().unwrap(), "--env", "dev", "--cauldron", "a"], &[], Some("n"));
+    assert_eq!(o.rc, 1, "{}", o.out);
+    let (fence, asked) = (o.out.find("PERMANENT").unwrap_or(usize::MAX), o.out.find("[y/N]").unwrap_or(0));
+    assert!(fence < asked, "the fence is said before it asks: {}", o.out);
+    assert_eq!(data_files(&all), before, "a declined add wrote");
+    // The printed command, run as printed (a script's way).
+    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", v2.to_str().unwrap(), "--env", "dev", "--cauldron", "a"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let printed = o.err.split("To add it:\n").nth(1).unwrap_or_else(|| panic!("{}", o.err)).lines().next().unwrap().trim().to_string();
+    assert!(printed.ends_with("--yes"), "{printed}");
+    let args: Vec<&str> = printed.split_whitespace().skip(1).collect();
+    let o = s.run_with(CAULDRON, &args, &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    assert_eq!(o.rc, 0, "`{printed}`: {}{}", o.out, o.err);
+    assert_eq!(o.json()["outcome"], "version-added", "{}", o.out);
+    assert!(o.err.contains("PERMANENT"), "{}", o.err);
+    assert_eq!(version(&s), json!(2));
+    // Past the fence, it is not asked again (and check no longer says it).
+    let o = s.run_with(CAULDRON, &["soup", "grammar", "add", v2.to_str().unwrap(), "--env", "dev", "--cauldron", "a"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
+    assert!(!o.err.contains("PERMANENT"), "{}", o.err);
+    // At a terminal, `y` adds: a second scratch.
+    let s = Scratch::new("x4-tty", &["a"]);
+    add_reading_list(&s, "a", 1);
+    let v2 = writer_version(&s, "a", 2, false);
+    let o = s.on_tty(&["soup", "grammar", "add", v2.to_str().unwrap(), "--env", "dev", "--cauldron", "a"], &[], Some("y"));
+    assert_eq!(o.rc, 0, "{}", o.out);
+    assert!(o.out.contains("version-added"), "{}", o.out);
+    assert_eq!(version(&s), json!(2));
+}
+
+/// **U12i X6: an undo refused for writes since names a command that shows
+/// them.** When the only change since the merge is a grammar registration,
+/// `soup changes` lists none; the refusal (as printed after `--abandon-undo`
+/// too) names `grammar list`, which shows the pool. Every command after
+/// "See them first:" is run as printed and must show what it names.
+// RED: it named only `cauldron soup changes …`, which answered `changes: []`.
+#[test]
+fn x6_an_undo_refused_for_a_grammar_since_names_a_command_that_shows_it() {
+    let s = Scratch::new("x6", &["a", "b"]);
+    assert_eq!(s.import_with("a", &ws_only(), &["--remint"]).rc, 0);
+    assert_eq!(s.import_with("b", &ws_only(), &["--remint"]).rc, 0);
+    assert_eq!(merge(&s, "a", "b", &[]).rc, 0);
+    add_reading_list(&s, "b", 1);
+    let o = s.run_with(CAULDRON, &["merge", "--undo", "MG-1", "--into", "b", "--env", "dev"], &[], &[("CAULDRON_OWNER_ACTS", "merge")]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let text = format!("{}{}", o.out, o.err);
+    let after = text.split("See them first: ").nth(1).unwrap_or_else(|| panic!("{text}"));
+    let after = &after[..after.find(". What can be done").unwrap_or(after.len())];
+    let cmds: Vec<&str> = after.split('`').skip(1).step_by(2).collect();
+    assert!(!cmds.is_empty(), "{after}");
+    let mut shown = String::new();
+    for cmd in cmds {
+        let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+        let r = s.run(&args, &[]);
+        assert_eq!(r.rc, 0, "`{cmd}`: {}{}", r.out, r.err);
+        shown.push_str(&r.out);
+    }
+    assert!(shown.contains("reading-list"), "the printed commands do not show the grammar registered since: {after}\n{shown}");
+}
+
+/// **U12i X3: the unlink refusal on an at-most-one required kind prints a
+/// way out that works, run here as printed.** `book` requires one `by`
+/// (renamed from `written_by`, at most one, counted together): "add the
+/// replacement edge first" is refused (`at_most_one_violated`). The
+/// refusal now prints a new book that supersedes BK-1, as an import; with
+/// `<to>` and `<file>` filled it lands, and the current book is by AU-2.
+// RED: the refusal said "Add the replacement edge first (soup_link)", and
+// `soup link BK-1 by AU-2` was refused `at_most_one_violated`.
+#[test]
+fn x3_the_unlink_refusal_prints_a_way_out_that_works() {
+    let s = Scratch::new("x3", &["a"]);
+    let (f1, f2) = renamed_edge_files(&s, "x3");
+    a_book_written_before_the_rename(&s, "a", &f1, &f2);
+    let o = s.run(&["soup", "unlink", "BK-1", "written_by", "AU-1", "--env", "dev", "--cauldron", "a"], &[]);
+    assert_ne!(o.rc, 0, "{}{}", o.out, o.err);
+    let raw = format!("{}{}", o.out, o.err);
+    assert!(!raw.contains("Add the replacement edge first"), "that way is refused here: {raw}");
+    // The refusal is JSON: its `detail`, as a reader sees it.
+    fn details(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, x)| if let (true, Some(t)) = (k == "detail", x.as_str()) { out.push(t.to_string()) } else { details(x, out) }),
+            Value::Array(a) => a.iter().for_each(|x| details(x, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for part in [&o.out, &o.err] {
+        if let Some(i) = part.find('{') {
+            if let Some(Ok(v)) = serde_json::Deserializer::from_str(&part[i..]).into_iter::<Value>().next() {
+                details(&v, &mut found);
+            }
+        }
+    }
+    let text = found.into_iter().find(|d| d.contains("soup import")).unwrap_or_else(|| panic!("no way out printed: {raw}"));
+    let at = text.find("cauldron soup import <file>").unwrap_or_else(|| panic!("no command printed: {text}"));
+    let cmd = text[at..].split('`').next().unwrap().to_string();
+    let rest = &text[at + cmd.len()..];
+    let json_at = rest.find('[').unwrap_or_else(|| panic!("no record printed: {rest}"));
+    let mut de = serde_json::Deserializer::from_str(&rest[json_at..]).into_iter::<Value>();
+    let printed = de.next().unwrap().unwrap_or_else(|e| panic!("the printed record is not JSON: {e}: {rest}")).to_string();
+    let file = s.file("x3-new.json", &printed.replace("<to>", "AU-2"));
+    let args: Vec<String> = cmd.replace("<file>", file.to_str().unwrap()).split_whitespace().skip(1).map(String::from).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = s.run(&args, &[]);
+    assert_eq!(o.rc, 0, "the printed way out, run as printed: `{}`: {}{}", args.join(" "), o.out, o.err);
+    let old = s.get("a", "BK-1");
+    assert_eq!(old["superseded_by"], json!(["BK-2"]), "{old}");
+    let new = s.get("a", "BK-2");
+    let edges = new["edges"].to_string();
+    assert!(edges.contains("AU-2") && edges.contains("\"by\""), "{new}");
+    // The new record keeps the old one's state (U12i Y2: it dropped it).
+    assert_eq!(new["state"], old["state"], "{old} {new}");
 }

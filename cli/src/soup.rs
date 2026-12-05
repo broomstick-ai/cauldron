@@ -298,7 +298,8 @@ cauldron soup — a cauldron's soup, offline
         no wrong edge (`get` stops showing it) and the change feed records an `unlink`.
         Idempotent: an edge that is not there prints `not-linked` and writes nothing. Refused
         by name: a record's last `in_region` (or the last edges its type requires: add the
-        replacement first), a `supersedes` edge (history: write a new record instead), a
+        replacement first; for a kind that holds at most one edge per record, the refusal
+        prints a new record that supersedes it, as an import), a `supersedes` edge (history: write a new record instead), a
         cluster's `claims` (use `soup claim --release`), and while a ripple holds a region it
         touches (`region_locked`). Written directly, or sent to the `mcp` service.
     cauldron soup cite <id> --add <json> | --remove <index-or-json> [--cauldron <name>]

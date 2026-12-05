@@ -27,7 +27,7 @@ pub(super) fn books(tag: &str) -> Scratch {
     let s = Scratch::new(tag, &["kb"]);
     let file = s.0.join("reading-list.grammar.json");
     std::fs::write(&file, READING_LIST).unwrap();
-    let o = s.run_with(&["soup", "grammar", "add", file.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", file.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let batch = s.write(
         "books.json",
@@ -205,12 +205,12 @@ fn u2_a_grammar_added_while_the_service_holds_the_soup_changes_no_grant() {
     let r = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [task("t", "Opens the writer")]}));
     assert_ne!(r["isError"], json!(true), "{r}");
     // An agent, with only the variable: the service holds to the persisted setting.
-    let o = s.run_with(&["soup", "grammar", "add", f, "--env", "dev", "--cauldron", "kb"], &pids, &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", f, "--env", "dev", "--cauldron", "kb"], &pids, &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(o.err.contains("owner_act_closed") && o.err.contains("owner-acts open --only grammar"), "{}", o.err);
     assert!(!s.soup("kb").join("film-list.db").exists(), "nothing was added");
     // At a terminal: sent to the service, which adds it through its own handle.
-    let o = s.on_tty(&["soup", "grammar", "add", f, "--env", "dev", "--cauldron", "kb"], &pids, &[], None);
+    let o = s.on_tty(&["soup", "grammar", "add", "--yes", f, "--env", "dev", "--cauldron", "kb"], &pids, &[], None);
     assert_eq!(o.rc, 0, "{}", o.out);
     let v = printed(&o);
     assert_eq!((v["outcome"].clone(), v["by"].clone(), v["forwarded_to"]["pid"].clone()), (json!("added"), json!("tty"), json!(svc.pid())), "{v}");
@@ -221,11 +221,11 @@ fn u2_a_grammar_added_while_the_service_holds_the_soup_changes_no_grant() {
     let st = text(&svc.call(&s, "soup_status", json!({"cauldron": "kb"})));
     assert!(st["pools"].as_array().unwrap().iter().any(|p| p["pool"] == "film-list"), "{st}");
     // The same add again: already there.
-    let o = s.on_tty(&["soup", "grammar", "add", f, "--env", "dev", "--cauldron", "kb"], &pids, &[], None);
+    let o = s.on_tty(&["soup", "grammar", "add", "--yes", f, "--env", "dev", "--cauldron", "kb"], &pids, &[], None);
     assert_eq!(printed(&o)["outcome"], "already-added", "{}", o.out);
     // A read-only grant: the service never holds that soup; the add is direct.
     let rl = s.0.join("reading-list.grammar.json");
-    let o = s.on_tty(&["soup", "grammar", "add", rl.to_str().unwrap(), "--env", "dev", "--cauldron", "ro"], &pids, &[], None);
+    let o = s.on_tty(&["soup", "grammar", "add", "--yes", rl.to_str().unwrap(), "--env", "dev", "--cauldron", "ro"], &pids, &[], None);
     assert_eq!(o.rc, 0, "{}", o.out);
     assert!(printed(&o).get("forwarded_to").is_none(), "{}", o.out);
     let audit: Vec<Value> = s.calls().into_iter().filter(|c| c["tool"] == "soup_grammar_add").collect();
@@ -247,14 +247,23 @@ fn u2_a_grammar_added_while_the_service_holds_the_soup_changes_no_grant() {
     let pids = [svc.pid()];
     let r = svc.call(&s, "soup_put", json!({"cauldron": "kb", "remint": true, "records": [task("t2", "Opens the older writer")]}));
     assert_ne!(r["isError"], json!(true), "{r}");
-    let o = s.on_tty(&["soup", "grammar", "add", sf.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &pids, &[], None);
+    let o = s.on_tty(&["soup", "grammar", "add", "--yes", sf.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &pids, &[], None);
+    // 0.1.20 and later take a forwarded add (the `GRAMMAR` seam verb); an
+    // earlier service does not know it, and the command says what to do.
+    if super::routes_user_grammars(&svc.server_version(&s)) {
+        assert_eq!((o.rc, printed(&o)["outcome"].clone()), (0, json!("added")), "{}", o.out);
+        assert!(printed(&o).get("forwarded_to").is_some(), "{}", o.out);
+        svc.stop();
+        assert_eq!(grants(), before, "the grants file is byte-identical");
+        return;
+    }
     assert_ne!(o.rc, 0, "{}", o.out);
     assert!(o.out.contains("cauldron --env dev stop mcp") && o.out.contains("cauldron --env dev start mcp"), "{}", o.out);
     assert!(!o.out.contains("mcp revoke") && o.out.contains("do NOT revoke"), "{}", o.out);
     assert!(!s.soup("kb").join("song-list.db").exists());
     // Followed: stop, add, start; the grants are as they were.
     svc.stop();
-    let o = s.on_tty(&["soup", "grammar", "add", sf.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[], None);
+    let o = s.on_tty(&["soup", "grammar", "add", "--yes", sf.to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[], None);
     assert_eq!(printed(&o)["outcome"], "added", "{}", o.out);
     let svc = Service::start_bin(&s, Path::new(&old));
     let st = text(&svc.call(&s, "soup_status", json!({"cauldron": "kb"})));
@@ -279,7 +288,7 @@ fn u2_a_grammar_added_while_the_service_holds_the_soup_changes_no_grant() {
 fn u2_links_citations_and_region_filters_reach_user_records_or_say_why_not() {
     let s = books("u2link");
     std::fs::write(s.0.join("film.grammar.json"), FILMS).unwrap();
-    let o = s.run_with(&["soup", "grammar", "add", s.0.join("film.grammar.json").to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", s.0.join("film.grammar.json").to_str().unwrap(), "--env", "dev", "--cauldron", "kb"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let fm = s.write("film.json", &json!([{"id": "FM-1", "type": "film", "handle": "The film", "edges": [{"kind": "based_on", "to": "BK-1"}]}]));
     assert_eq!(s.import("kb", &fm, &[], &[]).rc, 0);
@@ -354,7 +363,7 @@ fn u2_a_pool_file_from_another_cauldron_is_refused_with_the_way_out() {
     let o = s.run(&["create", "other", "--env", "dev"], &[]);
     assert_eq!(o.rc, 0, "{}", o.err);
     let file = s.0.join("reading-list.grammar.json");
-    let o = s.run_with(&["soup", "grammar", "add", file.to_str().unwrap(), "--env", "dev", "--cauldron", "other"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
+    let o = s.run_with(&["soup", "grammar", "add", "--yes", file.to_str().unwrap(), "--env", "dev", "--cauldron", "other"], &[], &[("CAULDRON_OWNER_ACTS", "grammar")]);
     assert_eq!(o.rc, 0, "{}{}", o.out, o.err);
     let theirs = s.write("theirs.json", &json!([{"id": "b", "type": "book", "handle": "Another cauldron's book"}]));
     assert_eq!(s.import("other", &theirs, &["--remint"], &[]).rc, 0);

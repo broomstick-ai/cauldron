@@ -187,17 +187,19 @@ fn read_marker(c: &env::Cauldron) -> (Option<Value>, String, Option<String>) {
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().to_string();
             let (merge, stamp) = n.strip_prefix(&format!("{name}."))?.split_once("-before-")?;
-            (merge_serial(merge).is_some() && e.path().join(UNDOING).is_file()).then(|| (stamp.to_string(), merge.to_string()))
+            (merge_serial(merge).is_some() && (e.path().join(UNDOING).is_file() || e.path().join(super::UNDOING_V2).is_file())).then(|| (stamp.to_string(), merge.to_string()))
         })
         .collect();
     others.sort();
     merges.extend(others.into_iter().rev().map(|(_, m)| m));
     for merge in merges {
         for snap in snapshots_of(c, &merge).into_iter().rev() {
-            let p = snap.join(UNDOING);
-            if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-                if v["merge"] == json!(merge) {
-                    return (Some(v), p.display().to_string(), damaged);
+            for name in [super::UNDOING_V2, UNDOING] {
+                let p = snap.join(name);
+                if let Some(v) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+                    if v["merge"] == json!(merge) {
+                        return (Some(v), p.display().to_string(), damaged);
+                    }
                 }
             }
         }
@@ -287,8 +289,8 @@ fn holding(c: &env::Cauldron, merge: &str) -> Holding {
     let soup_here: BTreeSet<String> =
         provenance::merge_txs(&c.soup()).map(|m| m.into_values().filter(|x| x.merge == merge).map(|x| x.part).collect()).unwrap_or_default();
     let dumps_here = super::landed_dumps(c, merge).map(|m| m.len()).unwrap_or(0);
-    let record = read(dir(c).join(merge).join(super::RECORD));
-    let journal = read(dir(c).join(merge).join(JOURNAL));
+    let record = read(super::record_in(&dir(c).join(merge)));
+    let journal = read(super::journal_in(&dir(c).join(merge)));
     let map = |v: &Value| -> Option<BTreeMap<String, String>> { serde_json::from_value(v.clone()).ok() };
     let (soup_carried, dumps_carried, records) = match (&record, &journal) {
         (Some(r), _) => {
@@ -422,7 +424,7 @@ pub fn end_state(c: &env::Cauldron, merge: &str) -> Value {
     if state == "torn" {
         let dangling = dangling_cites(c);
         let by_target: BTreeMap<String, String> = h.dumps_carried.clone().unwrap_or_default().into_iter().map(|(s, t)| (t, s)).collect();
-        let source = std::fs::read_to_string(dir(c).join(merge).join(super::RECORD))
+        let source = std::fs::read_to_string(super::record_in(&dir(c).join(merge)))
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|r| r["source"]["cauldron"].as_str().map(str::to_string));
@@ -567,7 +569,7 @@ fn keep_dump_ids_ahead(c: &env::Cauldron) -> Result<Value> {
 /// **Can this undo still be finished?** Its marker readable, recorded
 /// where it began (or nothing moved yet), and its snapshot whole.
 fn finishable(c: &env::Cauldron, m: &Value) -> bool {
-    if super::marker_unsound(c, m).is_some() {
+    if super::marker_unsound(c, m).is_some() || super::foreign_marker(c, m).is_some() {
         return false;
     }
     let snap = PathBuf::from(m["snapshot"].as_str().unwrap_or(""));
@@ -812,17 +814,32 @@ pub fn abandon_undo(c: &env::Cauldron, o: AbandonUndo) -> Result<Value> {
     // Whatever came of it, no dump id a record cites is minted again.
     let ids = keep_dump_ids_ahead(c)?;
     if undoing_path(c).exists() {
-        move_into(&undoing_path(c), &out_dir, UNDOING)?;
+        let name = super::undoing_name(c);
+        move_into(&undoing_path(c), &out_dir, name)?;
     }
     if let Some(snap) = marker.as_ref().and_then(|m| m["snapshot"].as_str()).map(PathBuf::from) {
-        if snap.join(UNDOING).is_file() {
-            move_into(&snap.join(UNDOING), &out_dir, "snapshot-copy-of-merge-undoing.json")?;
+        for name in [super::UNDOING_V2, UNDOING] {
+            if snap.join(name).is_file() {
+                move_into(&snap.join(name), &out_dir, &format!("snapshot-copy-of-{name}"))?;
+            }
         }
     }
     let end = end_state(c, &merge);
     let snap_ok = marker.as_ref().and_then(|m| m["snapshot"].as_str()).is_some_and(|s| crate::snapshot::verify(Path::new(s)).is_ok());
     let again = match end["state"].as_str() {
-        Some("merged") if snap_ok => format!("The merge can still be undone: `cauldron merge --undo {merge} --into {} --env {}`.", c.name, c.env),
+        // Said only when the undo would be taken now: asked of the same
+        // check the undo makes (a later write, or a grammar version added
+        // since the merge, refuses it).
+        Some("merged") if snap_ok => {
+            let snap = marker.as_ref().and_then(|m| m["snapshot"].as_str()).map(PathBuf::from).unwrap_or_default();
+            match super::refuse_changed(c, &merge, &Value::Null, &snap) {
+                Ok(()) => format!("The merge can still be undone: `cauldron merge --undo {merge} --into {} --env {}`.", c.name, c.env),
+                Err(e) => format!(
+                    "The merge stays, and cannot be undone as the cauldron is now: {}",
+                    e.message.trim_start_matches("REFUSED: ")
+                ),
+            }
+        }
         Some("merged") => format!(
             "The merge can be undone again only once its snapshot is back exactly as it was ({}).",
             marker.as_ref().and_then(|m| m["snapshot"].as_str()).unwrap_or("?")
@@ -882,7 +899,7 @@ pub fn abandon_orphans(c: &env::Cauldron) -> Result<Option<Value>> {
         if merge_serial(&name).is_none() {
             continue;
         }
-        let j = e.path().join(JOURNAL);
+        let j = super::journal_in(&e.path());
         let Ok(text) = std::fs::read_to_string(&j) else { continue };
         if serde_json::from_str::<Value>(&text).is_err() {
             let to = e.path().join(format!("{JOURNAL}.damaged-{stamp}"));
@@ -941,7 +958,7 @@ fn owners(c: &env::Cauldron, undo: bool) -> bool {
     if undo {
         let (m, _, _) = read_marker(c);
         let merge = m.as_ref().and_then(|m| m["merge"].as_str().map(str::to_string));
-        let record = merge.as_ref().and_then(|id| read(dir(c).join(id).join(super::RECORD)));
+        let record = merge.as_ref().and_then(|id| read(super::record_in(&dir(c).join(id))));
         let held = !undo_holds(c).unwrap_or_default().is_empty();
         match (&m, &record) {
             // Nothing to give up: not an act at all.
@@ -1033,7 +1050,7 @@ pub fn settle(c: &env::Cauldron, merge: &str) -> Result<Value> {
     }
     let h = holding(c, merge);
     let mdir = dir(c).join(merge);
-    if h.nothing_here() && mdir.join(super::RECORD).is_file() {
+    if h.nothing_here() && super::record_in(&mdir).is_file() {
         let _dumps = dumps::lock_for_merge(c, &format!("cli {} merge-settle", std::process::id()))?;
         let base = env::private::data_dir(c);
         let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("cauldron").to_string();
@@ -1065,7 +1082,7 @@ pub fn settle(c: &env::Cauldron, merge: &str) -> Result<Value> {
     let dangling = dangling_cites(c);
     if h.record && !h.nothing_here() && dangling.iter().all(|d| !d.editable) {
         let at = chrono::Utc::now();
-        let path = mdir.join(super::RECORD);
+        let path = super::record_in(&mdir);
         let text = std::fs::read_to_string(&path).map_err(|e| store(format!("reading {}: {e}", path.display())))?;
         let mut r: Value = serde_json::from_str(&text).map_err(|e| store(format!("{} will not parse: {e}", path.display())))?;
         let here = super::landed_dumps(c, merge)?;

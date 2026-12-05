@@ -1012,11 +1012,17 @@ impl Door {
         };
         // Every pool the soup holds, built-in and user (additive: `schema`,
         // `cluster_schema`, `counts` and `total` keep their meaning).
-        let pools: Vec<Value> = soup_door::grammars::pins(&t.cauldron)
-            .map_err(refusal)?
-            .iter()
-            .map(|g| soup_door::grammars::listed(g, None))
-            .collect();
+        // A user pool lists its grammar's `versions` too (each with how many
+        // records were written under it), so a session tells them apart.
+        let registry = soup_door::grammars::registry(&t.cauldron).map_err(refusal)?;
+        let mut pools: Vec<Value> = Vec::new();
+        for g in soup_door::grammars::pins(&t.cauldron).map_err(refusal)?.iter() {
+            let mut v = soup_door::grammars::listed(g, None);
+            if let Some(row) = registry.get(g.pool.as_str()) {
+                v["versions"] = soup_door::grammars::versions_listed(&t.cauldron, row).map_err(refusal)?;
+            }
+            pools.push(v);
+        }
         Ok(json!({
             "env": t.env.name,
             "cauldron": t.cauldron.name,

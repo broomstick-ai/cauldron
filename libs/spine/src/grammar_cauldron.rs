@@ -95,6 +95,7 @@ pub fn cauldron_v1(pool: &str) -> PoolGrammar {
         version: VERSION,
         node_types: BTreeMap::from([(CLUSTER.to_string(), cluster)]),
         edge_kinds: BTreeMap::from([(CLAIMS.to_string(), claims)]),
+        renamed: Default::default(),
     }
 }
 

@@ -244,6 +244,7 @@ pub fn submit(cauldron: &spine::Cauldron, t: &Target, records: &[Value], o: &Imp
     crate::notes::refuse_long_notes(records)?;
     crate::edges::refuse_edge_loops(records)?;
     crate::grammars::refuse_missing_or_lost(cauldron, &t.cauldron, records, o.remint)?;
+    crate::grammars::refuse_retired(cauldron, &t.cauldron, records, &o.pool_name())?;
     let (e, c) = (&t.env, &t.cauldron);
     let mut plan = MigrationPlan::new(spine::envelope::Initiator::Agent {
         thread: o.agent.clone(),

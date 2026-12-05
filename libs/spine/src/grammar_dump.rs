@@ -87,6 +87,7 @@ pub fn dumps_v1(pool: &str) -> PoolGrammar {
         version: VERSION,
         node_types: BTreeMap::from([(DUMP.to_string(), dump)]),
         edge_kinds: BTreeMap::new(),
+        renamed: Default::default(),
     }
 }
 

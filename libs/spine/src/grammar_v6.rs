@@ -571,5 +571,6 @@ pub fn workspace_v6(pool: &str) -> PoolGrammar {
         version: PIN,
         node_types,
         edge_kinds,
+        renamed: Default::default(),
     }
 }

@@ -21,8 +21,159 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 ### Not yet scheduled to a release
 
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.23, only an
+  the disable and trigger a fresh usage reading. Through 0.1.24, only an
   explicit enable clears it.
+
+## [0.1.24] — 2026-12-02
+
+Versions for a grammar you defined (issue #28, "version it, … a documented
+way to move to a new version"). A user grammar can now have a second
+version, and further ones: a version adds types, fields, edge kinds and
+states, and renames or retires them only through an explicit mapping. Records
+written under an older version stay readable as they were stored; new
+writes follow the newest version; merge and `merge --undo` work across
+versions. A name a version retires stays reserved in that grammar: it is
+never declared again. A copy a merge carries lands under the target's
+current version, with where it came from recorded (`merged`, and
+`meta.merged_from` naming the version it was written under in the source).
+
+Adding a second version is permanent for that soup: from then on 0.1.23
+and every release before it can no longer write to it, and there is no way
+back. `cauldron soup grammar add` says so and asks before it writes;
+`grammar check` says so too. A soup whose grammars have one version each
+stays as before, and older releases keep writing to it.
+
+### Added
+
+- **A user grammar's next version.** `cauldron soup grammar add` of a file of
+  a kind the cauldron already holds, with `version` one more than the pool's,
+  adds that grammar's next version to the same pool (an owner act, forwarded
+  to the `mcp` service when it holds the soup, as a first add is). `cauldron
+  soup grammar check --env --cauldron` judges such a file against the
+  version before it and prints `version_of`: what it adds, what it retires,
+  and the digest of the pin it makes.
+  - **No record is rewritten.** A record keeps the version it was written
+    under; a new write is judged by, and stamped with, the newest version;
+    a record moves to it only by being superseded. Every version's grammar
+    and mapping are kept in the soup's spine (`user_pool_versions`). No pin
+    is overwritten: the pool file keeps its first pin as written and each
+    version appends its pin (`pool_pins`, insert-only), the newest
+    version's grammar plus every retired name, so every stored record stays
+    valid under it.
+  - **Taken with no mapping:** new types, optional fields, edge kinds,
+    states and endpoints; a cap raised or a floor lowered; a field made
+    optional or widened to `any`; an at-most-one or mint rule dropped or
+    loosened.
+  - **Taken only with an explicit mapping:** a type, field, edge kind or
+    state the new version no longer declares, listed in a `retired` block
+    (file format `cauldron-grammar/2`) as removed or renamed to a name new
+    in the version. It stays readable on the records that have it; a new
+    write that uses it is refused (`retired-type`, `retired-field`,
+    `retired-state`, `retired-edge-kind`), naming the version and the new
+    name. A retired name is never declared again.
+  - **Refused:** a kept field made required, its kind changed (other than
+    to `any`), its cap lowered or its floor raised; a new required field on
+    a kept type; a changed id prefix; a removed endpoint; an at-most-one
+    rule added; a mint rule (all-of or one-of) added or tightened; a mint
+    rule that requires a retired edge kind or field; a version (or a first
+    grammar) under which a type can never be written (`type_unwritable`);
+    renaming or retiring a name the code gives a fixed meaning
+    (`name_has_fixed_meaning`);
+    a version number that is not the next.
+- **Telling versions apart.** A user grammar's records carry
+  `schema_version` (the version they were written under; for a copy a
+  merge carried, the version it was written under in the source, with
+  `merged.stamped_version` the version the target stamped it with) in
+  `soup get`, `soup nodes` and `soup search` and in `soup_get`,
+  `soup_nodes` and `soup_search`; `soup get` and `soup_get` also list
+  `retired_names` (the names the record holds that the pool's current
+  version retired, each with its live name). A write-back drops both. `cauldron soup grammar list` and
+  `soup_status.pools` list each user pool's `versions` (digest, when, by
+  whom, how many records were written under each, what each retired);
+  `cauldron soup grammar show <pool> [--version <n>] [--file]` prints a version's own
+  file with its `retired` block and every name retired so far; with
+  `--file`, the grammar file alone, which `grammar add` takes as it is.
+- **A merge carries user records** when the target registers the same
+  grammar at the source's version or at a later version of it (the target's
+  history holds the source's version, by digest). Each lands as a new record
+  of the target under the target's current version, its `meta.merged_from`
+  naming the version (`schema`) it was written under in the source. Still
+  refused whole, naming the pool and the way out: a target with no such
+  grammar, a target at an older version, two different grammars under one
+  `kind@version`, a source record that nothing in the source supersedes
+  and that uses a name the target's grammar retired (supersede it in the
+  source with a record that uses the new name, then merge: a superseded
+  record is carried as written, as history, beside its successor; for a
+  renamed type the refusal also names the `supersedes` endpoint the next
+  version must add, and `grammar check`/`add` note a type rename that no
+  edge lets the new type follow), and a
+  type with records but no `meta`.
+- **Docs.** README "Grammars and pools": "A new version of your grammar",
+  "Merging, and user grammars", and what older releases do; a worked
+  example, `schema/soup/examples/reading-list.v2.grammar.json`; the grammar
+  file's JSON Schema covers format 2.
+
+### Fixed
+
+- **`cauldron merge --undo` no longer removes a user grammar registered
+  after the merge.** Through 0.1.23 the undo compared records, edges,
+  dumps and files with its snapshot, but not the grammar registry: after
+  `cauldron merge A --into B`, a `cauldron soup grammar add` in B, and then
+  `cauldron merge --undo MG-n --into B` with no record yet written in that
+  grammar, the undo answered `undone` and B no longer had the grammar (its
+  pool file was moved into the `B.MG-n-undone-…` directory beside the
+  cauldron, not deleted; no record was lost, since a record written in the
+  pool made the undo refuse). The undo now also compares every user
+  grammar the soup registers, each version and pin, and the `rebind` and
+  `remove` records, and refuses `changed_since`, naming what was
+  registered since the merge. The same undo (0.1.20 to 0.1.23) also reverses a
+  `cauldron soup grammar remove` made after the merge: the grammar is
+  registered again but its file stays in the undone directory, so writes of
+  its types are refused until `cauldron soup grammar add <file>` is run
+  again (nothing is lost; the pool held no record). This release refuses
+  that undo too, naming the removal.
+
+### Changed
+
+- **A soup whose user grammar has a second version is at spine schema 2,
+  permanently.** There is no way back: a version is never removed, the
+  spine never returns to schema 1, and a pool with more than one version
+  cannot be removed. `cauldron soup grammar add` of the first second version
+  says so before it writes and asks `[y/N]` at a terminal (without one it
+  is refused unless `--yes`); `grammar check` says so (`permanent`).
+  Releases through 0.1.23 refuse every write to it, naming spine schema
+  version 2 (its pins declare retired names those releases would let a
+  write use); their reads still show each record as stored, without its
+  version. What they write: the dumps store's lock file
+  (`dumps/writer.lock`, no data) from `cauldron merge --undo`, and, for a
+  merge recorded before the soup's second version, an undo marker
+  (`merge-undoing.json`), before they are refused; this release never acts
+  on that marker (it refuses every write, naming `cauldron soup recover
+  --abandon-undo`, which clears it and keeps the merge). Their `soup dump`
+  and `dump-remove`, and their `mcp` service's `soup_dump`, write the dumps
+  store, which is beside the soup and not versioned; their `cauldron
+  rename` moves the cauldron and rewrites `cauldron.toml`, which works. A
+  merge this release makes into such a soup records its snapshot, its
+  journal and its record (`journal.v2.json`, `merge.v2.json`) where older
+  releases do not read them, so their `soup recover` writes nothing to a
+  merge of this release cut short there, and an undo this release
+  begins there keeps its marker as `merge-undoing.v2.json`, so an older
+  release neither leaves a marker for it nor finishes one cut short. A soup
+  with no second version stays at spine schema 1, as before.
+- **`cauldron soup grammar remove`** refuses a pool with more than one
+  version (its history is kept).
+
+### Corrected
+
+- **Threads do not run on local inference.** The 0.1.22 notes and the
+  README said a new thread could run on local inference on this Mac, and
+  that it was the default with no Claude account. No release does that. The
+  new-thread box offers local inference only when the threads daemon's
+  `local.toml` lists models, which no release writes; a thread made that way
+  is placed on a Claude account and fails, and with no Claude account it is
+  refused. Do not choose local inference in the new-thread box in 0.1.22 to
+  0.1.24. Threads run on the Claude accounts; threads on a local model are
+  planned for a later release. The README's Threads section now says so.
 
 ## [0.1.23] — 2026-12-02
 
@@ -106,6 +257,12 @@ daemon, and one that stops reading is held back as in 0.1.21.
   refusal reopens the box with the daemon's words in it. Until the daemon's
   account list has arrived, the box says so and leaves the choice to the
   daemon. An empty cauldron's list says how to start one.
+  - **Correction (0.1.24):** no release runs a thread on local inference. The
+    box offers it only when the daemon's `local.toml` lists models, which no
+    release writes; a thread made with it is placed on a Claude account (still
+    labelled `local inference`) and fails, and with no Claude account it is
+    refused. Do not choose local inference in the new-thread box in 0.1.22 to
+    0.1.24. Threads on a local model are planned for a later release.
 - **Permissions have a global value and a per-cauldron override.** The
   Permissions page shows the global values, which every cauldron reads, and
   then this cauldron's, which inherit the global ones and win where set
@@ -3362,7 +3519,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.23...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.24...HEAD
+[0.1.24]: https://github.com/broomstick-ai/cauldron/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/broomstick-ai/cauldron/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/broomstick-ai/cauldron/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/broomstick-ai/cauldron/compare/v0.1.20...v0.1.21

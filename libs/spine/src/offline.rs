@@ -13,7 +13,7 @@
 //! empty answer means they will find nothing.
 
 use crate::error::{Result, SpineError};
-use crate::spine_db::{SPINE_FILE, SPINE_SCHEMA_VERSION};
+use crate::spine_db::{SPINE_FILE, SPINE_SCHEMA_VERSION, SPINE_SCHEMA_VERSIONED};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
@@ -328,9 +328,9 @@ pub fn rest_check(dir: &Path) -> Result<Vec<String>> {
     } else {
         0
     };
-    if version != i64::from(SPINE_SCHEMA_VERSION) {
+    if version != i64::from(SPINE_SCHEMA_VERSION) && version != i64::from(SPINE_SCHEMA_VERSIONED) {
         why.push(format!(
-            "the spine is at schema version {version}, this binary's is {SPINE_SCHEMA_VERSION} (an open would \
+            "the spine is at schema version {version}, this binary's are {SPINE_SCHEMA_VERSION} and {SPINE_SCHEMA_VERSIONED} (an open would \
              upgrade or refuse it)"
         ));
     }

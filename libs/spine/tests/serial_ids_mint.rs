@@ -77,6 +77,7 @@ fn serial_grammar(pool: &str) -> PoolGrammar {
         version: 1,
         node_types,
         edge_kinds,
+        renamed: Default::default(),
     }
 }
 

@@ -1200,7 +1200,12 @@ fn check_pins_and_occupancy_over(
         }
 
         for (kind, end) in &ends {
-            let n = projected_occupancy(snap, part, kind, end)?;
+            // The kind's family (a retired kind renamed into it) holds the
+            // same slot: `pool::apply_part` counts the same way.
+            let mut n = 0;
+            for k in grammar.edge_family(kind) {
+                n += projected_occupancy(snap, part, &k, end)?;
+            }
             if n > 1 {
                 let which = match end {
                     ScalarEnd::From(s) => format!("leaving `{s}`"),

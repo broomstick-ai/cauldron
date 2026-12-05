@@ -57,6 +57,7 @@ fn board() -> PoolGrammar {
         version: 1,
         node_types,
         edge_kinds: BTreeMap::new(),
+        renamed: Default::default(),
     }
 }
 

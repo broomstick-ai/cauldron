@@ -54,6 +54,7 @@ pub mod spine_db;
 pub mod tranche;
 pub mod user_grammar;
 pub mod user_registry;
+pub mod user_versions;
 pub mod witness;
 
 use crate::config::SpineConfig;
@@ -316,6 +317,19 @@ impl Cauldron {
                 crate::user_grammar::POOL_HAS_HISTORY
             )));
         }
+        // A user pool is registered in the spine BEFORE its file is linked
+        // into the soup: an add cut short between the two leaves a
+        // registered pool whose file is not there yet (the state of a pool
+        // moved out, which blocks nothing and which no release adopts), not a
+        // pool file the spine does not know (which an older release's
+        // `grammar rebind --yes` would adopt, writing the spine of a soup it
+        // cannot open). The same `grammar add` again finishes it.
+        if crate::user_grammar::is_user_kind(grammar.kind.as_str()) && !target.exists() {
+            let spine = self.spine()?;
+            crate::user_registry::register(spine.conn(), grammar)?;
+            drop(spine);
+            crate::user_versions::grammar_fault("pool-registered");
+        }
         if !target.exists() {
             let staging = self.stage_pool(grammar)?;
             let built = Pool::path_in(&staging, &name);
@@ -338,6 +352,7 @@ impl Cauldron {
         } else {
             self.clear_staging(&name);
         }
+        crate::user_versions::grammar_fault("pool-linked");
         // The pool on disk, whoever put it there, must be this grammar's.
         let found = Pool::open(&target)?;
         if found.grammar() != grammar {
@@ -361,6 +376,111 @@ impl Cauldron {
         let added = !self.grammars.contains_key(&name);
         self.grammars.insert(name, grammar.clone());
         Ok(added)
+    }
+
+    /// **Add the next version of a user grammar to the pool that holds its
+    /// kind** (issue #28; `crate::user_versions`). `u` is the parsed file,
+    /// its `retired` block the mapping for each name it no longer declares.
+    /// Refused, changing nothing, unless the pool is live and registered,
+    /// the version is the next number, [`crate::user_versions::judge`] finds
+    /// nothing against it, the pin it makes meets every user-grammar rule
+    /// against the other pools ([`crate::user_grammar::check_user`]), and no
+    /// write touching the pool is in flight.
+    ///
+    /// What it writes, in this order: the version in the spine (its history,
+    /// the registry row, the spine's schema version: one transaction), then
+    /// the pool file's pin (one row). No record is rewritten. An add that
+    /// dies between the two is finished by the next open for writing (the
+    /// pin is then one registered version behind). Answers the outcome, the
+    /// versions, and what was added and retired.
+    pub fn add_version(&mut self, u: &crate::user_grammar::UserGrammar, by: &str) -> Result<serde_json::Value> {
+        let kind = u.grammar.kind.clone();
+        let spine = self.spine()?;
+        let reg = crate::user_registry::read(spine.conn())?.unwrap_or_default();
+        let Some(row) = reg.values().find(|r| r.is_live() && r.grammar.kind == kind).cloned() else {
+            return Err(SpineError::not_found(format!("this soup holds no user pool of kind `{kind}`, so `{kind}@{}` is not a new version of one", u.grammar.version)));
+        };
+        let pool = PoolName::new(row.pool.clone());
+        if u.pool_named && u.grammar.pool != pool {
+            return Err(SpineError::usage(format!(
+                "kind `{kind}` is pool `{pool}` in this soup; the file names pool `{}`. A new version goes to the pool that holds its kind",
+                u.grammar.pool
+            )));
+        }
+        let Some(held) = self.grammars.get(&pool).cloned() else {
+            return Err(SpineError::not_found(format!("user pool `{pool}`'s file is not in the soup; put it back before adding a version")));
+        };
+        let history = crate::user_versions::history(spine.conn(), &row)?;
+        let prev = history.last().cloned().expect("a history has a version");
+        if held != prev.pin {
+            return Err(SpineError::hard(format!("user pool `{pool}`'s file holds a pin other than its version {}'s; reopen the soup", prev.version)));
+        }
+        let mut file = u.grammar.clone();
+        file.pool = pool.clone();
+        if let Some(same) = history.iter().find(|v| v.version == file.version) {
+            if same.file == file && same.retired_here == u.retired && same.version < prev.version {
+                return Err(SpineError::usage(format!(
+                    "`older_version`: this file is `{kind}@{}`, a version pool `{pool}` took before; the pool is at `{kind}@{}`, and a \
+                     version is never taken back, so nothing changed",
+                    same.version, prev.version
+                )));
+            }
+            if same.file == file && same.retired_here == u.retired {
+                return Ok(serde_json::json!({"outcome": "already-added", "pool": pool.as_str(), "schema": format!("{kind}@{}", file.version), "digest": same.digest}));
+            }
+        }
+        let j = crate::user_versions::judge(&prev, &file, &u.retired);
+        let mut problems = u.file_problems();
+        problems.extend(j.problems.clone());
+        if problems.is_empty() {
+            let others: Vec<PoolGrammar> = self.held_and_registered()?.into_iter().filter(|g| g.pool != pool).collect();
+            let refs: Vec<&PoolGrammar> = others.iter().collect();
+            // The pin holds every retired type as declared; which types a
+            // new record can still be, or point at, is the version's to say.
+            problems.extend(
+                crate::user_grammar::check_user(&crate::user_grammar::UserGrammar::from_pin(&j.pin), &refs).into_iter().filter(|p| p.rule != "type_unwritable"),
+            );
+            problems.extend(crate::user_versions::unwritable_problems(&j, &self.root)?);
+            problems.extend(crate::user_grammar::history_problems(&self.root, &j.pin)?);
+        }
+        if !problems.is_empty() {
+            return Err(SpineError::usage(format!(
+                "`{kind}@{}` is not taken as the next version of pool `{pool}` (`{kind}@{}`): {} problem(s): {}",
+                file.version,
+                prev.version,
+                problems.len(),
+                problems.iter().map(|p| format!("`{}` at `{}`: {}", p.rule, p.at, p.detail)).collect::<Vec<_>>().join("; ")
+            )));
+        }
+        let in_flight: i64 = spine.conn().query_row(
+            "SELECT count(*) FROM transactions t JOIN tx_parts p ON p.seq = t.seq WHERE p.pool = ?1 AND t.cleared = 0",
+            [pool.as_str()],
+            |r| r.get(0),
+        )?;
+        if in_flight > 0 {
+            return Err(SpineError::usage(format!("{in_flight} write(s) touching pool `{pool}` are still in flight; a version is added to a pool at rest")));
+        }
+        drop(spine);
+        let mut conn = rusqlite::Connection::open(self.root.join(SPINE_FILE))?;
+        conn.busy_timeout(self.config.busy_timeout)?;
+        crate::user_versions::record(&mut conn, &row, &file, &u.retired, &j, by)?;
+        drop(conn);
+        crate::user_versions::grammar_fault("version-recorded");
+        let target = Pool::path_in(&self.root, &pool);
+        Pool::append_pin(&target, prev.version, &j.pin)?;
+        self.grammars.insert(pool.clone(), j.pin.clone());
+        Ok(serde_json::json!({
+            "outcome": "version-added",
+            "by": by,
+            "pool": pool.as_str(),
+            "from": format!("{kind}@{}", prev.version),
+            "to": format!("{kind}@{}", j.pin.version),
+            "digest": crate::user_grammar::digest(&j.pin),
+            "added": j.added,
+            "retired": j.retired,
+            "retired_in_force": j.retired_all.described(),
+            "notes": j.notes,
+        }))
     }
 
     /// The pins of the pool files this handle opened, and the grammars of
@@ -401,6 +521,12 @@ impl Cauldron {
                  naming it. A grammar with a mistake that has records stays; write a corrected grammar as a new kind with its \
                  own prefixes",
                 if file.exists() { format!("{records}") } else { format!("its file is out, and the spine records {landed} write(s) to it") }
+            )));
+        }
+        if crate::user_versions::versions(spine.conn(), pool.as_str())?.len() > 1 {
+            return Err(SpineError::usage(format!(
+                "user pool `{pool}` has more than one version, and the history of a grammar's versions is kept for good, so it is \
+                 not removed (`cauldron soup grammar list` shows its versions)"
             )));
         }
         let kind = row.grammar.kind.clone();
@@ -445,6 +571,7 @@ impl Cauldron {
             }
             moved = Some(to);
         }
+        crate::user_versions::grammar_fault("remove-moved");
         crate::user_registry::mark_removed(spine.conn(), pool.as_str())?;
         self.grammars.remove(pool);
         self.user_files.remove(pool);
@@ -531,7 +658,7 @@ impl Cauldron {
     /// the halt has; a handle on an un-recoverable record would only
     /// hand every door a `Busy` behind the stranded row.
     pub fn open(dir: &Path, config: SpineConfig) -> Result<Cauldron> {
-        let mut cauldron = Self::open_interior(dir, config, spine_db::SPINE_SCHEMA_VERSION)?;
+        let mut cauldron = Self::open_interior(dir, config, spine_db::SPINE_SCHEMA_VERSIONED)?;
         let report = recover::recover(&cauldron)?;
         // THE TRANCHE PASS, after the ordinary pass and
         // before the door: deadlines reset to boot + timeout, overlays
@@ -583,7 +710,7 @@ impl Cauldron {
     /// No production consumer can reach it; the only open they have heals.
     #[cfg(feature = "test-support")]
     pub fn open_unrecovered(dir: &Path, config: SpineConfig) -> Result<Cauldron> {
-        Self::open_interior(dir, config, spine_db::SPINE_SCHEMA_VERSION)
+        Self::open_interior(dir, config, spine_db::SPINE_SCHEMA_VERSIONED)
     }
 
     /// THE TRANCHE PASS BY HAND, `pub` ONLY
@@ -691,6 +818,24 @@ impl Cauldron {
             // matches, is rewritten to this release's form (a migration).
             let spine = SpineDb::open(&spine_path)?;
             user_registry::migrate_digests(spine.conn(), &pins)?;
+            // A pin one or more recorded versions behind its registry row (a
+            // version cut short, or a copy restored from before it) is moved
+            // forward: the newer pin only adds to it (`user_versions`).
+            let mut forward = Vec::new();
+            if let Some(reg) = user_registry::read(spine.conn())? {
+                for g in &pins {
+                    let Some(row) = reg.get(g.pool.as_str()).filter(|r| r.is_live()) else { continue };
+                    if let Some(v) = crate::user_versions::behind(spine.conn(), row, g)? {
+                        forward.push((g.pool.clone(), v, row.grammar.clone()));
+                    }
+                }
+            }
+            drop(spine);
+            for (pool, from, to) in forward {
+                Pool::append_pin(&Pool::path_in(dir, &pool), from, &to)?;
+                eprintln!("spine: pool `{pool}`'s pin moved from version {from} to {} at open (a version that was cut short)", to.version);
+                grammars.insert(pool, to);
+            }
         }
         let user_files = grammars
             .keys()

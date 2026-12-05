@@ -132,6 +132,16 @@ pub fn read(conn: &Connection) -> Result<Option<BTreeMap<String, Row>>> {
         })?;
         out.insert(pool.clone(), Row { pool, kind, version: u32::try_from(version).unwrap_or(0), digest, digest_input, grammar, state });
     }
+    // A pool with later versions answers its newest one: the row is never
+    // written by a version add (insert-only history, `user_versions`).
+    for row in out.values_mut() {
+        if let Some(v) = crate::user_versions::versions(conn, &row.pool)?.pop() {
+            row.version = v.version;
+            row.digest = v.digest;
+            row.digest_input = Some(crate::user_grammar::DIGEST_INPUT_VERSION);
+            row.grammar = v.pin;
+        }
+    }
     Ok(Some(out))
 }
 
@@ -385,7 +395,7 @@ pub fn rebind(dir: &std::path::Path, pool: &str, apply: bool, by: &str) -> Resul
         Some(r) if !r.is_live() => {
             return Err(SpineError::usage(format!("user pool `{pool}` was removed; its file is not taken back (`cauldron soup grammar add` makes it again, empty)")))
         }
-        Some(r) if matches!(pin_matches(r, &g), PinMatch::Differs(_) | PinMatch::NewerForm(_)) => {
+        Some(r) if matches!(pin_matches(r, &g), PinMatch::Differs(_) | PinMatch::NewerForm(_)) && crate::user_versions::behind(&spine, r, &g)?.is_none() => {
             let why = match pin_matches(r, &g) {
                 PinMatch::Differs(d) => d,
                 PinMatch::NewerForm(v) => format!("its record was written by a newer release (digest form {v}), which this one cannot judge"),
