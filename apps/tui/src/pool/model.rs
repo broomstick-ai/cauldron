@@ -677,6 +677,11 @@ impl Homed {
     }
 }
 
+/// The key the threads daemon gives local inference in its `accounts` shape
+/// (its wire and stored spelling). Local inference is where a thread runs,
+/// not an account: every reader of that shape drops this key.
+pub const LOCAL_LABEL: &str = "local";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
     pub label: String,

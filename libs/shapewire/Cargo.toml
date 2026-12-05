@@ -49,12 +49,17 @@ fold = []
 hub = ["dep:tokio", "fold", "ledger"]
 ledger = []
 command = []
+# The door key's challenge-response (`door`): the HMAC and the nonces. A
+# CLIENT links this beside the floor (a face proves it holds the key without
+# sending it); `server` requires it, because the door checks the proof.
+door = ["dep:sha2", "dep:uuid"]
 # The network door and the resource path. NO `env`, by construction.
 server = [
     "dep:axum",
     "dep:futures",
     "dep:uuid",
     "dep:sha2",
+    "door",
     "hub",
     "command",
 ]

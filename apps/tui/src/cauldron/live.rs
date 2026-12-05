@@ -470,11 +470,29 @@ pub struct Door {
     /// `TUI_THREADS_CHASSIS_PORT` as the launch set it, before anything here
     /// pointed it.
     explicit: Option<String>,
+    /// `TUI_THREADS_SECRET_FILE` as the launch set it (LM4 R3 F1).
+    explicit_key: Option<std::path::PathBuf>,
 }
 
 impl Door {
     pub(crate) fn of_launch(headless: bool, env: &env::Environment, explicit: Option<String>) -> Door {
-        Door { headless, launch_root: env.root.clone(), launch_env: env.name.clone(), explicit }
+        let explicit_key = std::env::var_os("TUI_THREADS_SECRET_FILE").filter(|v| !v.is_empty()).map(Into::into);
+        Door { headless, launch_root: env.root.clone(), launch_env: env.name.clone(), explicit, explicit_key }
+    }
+
+    /// **THE DOOR KEY THIS FACE PRESENTS WHILE IT SHOWS `env`** (LM4 R3 F1).
+    /// The threads daemon answers only a client that proves its key; the chat
+    /// face hands the seam the environment's key file in `main`, and this
+    /// face does the same, per environment, as it does the port: the launch's
+    /// own `TUI_THREADS_SECRET_FILE` for the launch's environment, else that
+    /// environment's key file (`env::door_keys::threads_key_path`). A path,
+    /// never the key.
+    pub fn key_file(&self, env: &env::Environment) -> std::path::PathBuf {
+        let launch = env.name == self.launch_env && env.root == self.launch_root;
+        match (&self.explicit_key, launch) {
+            (Some(k), true) => k.clone(),
+            _ => env::door_keys::threads_key_path(env),
+        }
     }
 
     /// [`isolation`] for this launch.
@@ -1228,7 +1246,14 @@ impl crate::cauldron::app::App {
         let live = match &self.live_door {
             None => Live::refused(home, NO_DOOR.to_string()),
             Some(door) => match door.endpoint(&self.env) {
-                Ok(ep) => Live::start(&ep, home, self.persist),
+                Ok(ep) => {
+                    // The door key, handed to the seam as the chat face's
+                    // `main` hands it (a path the seam reads at each
+                    // connection): this release's daemon answers no client
+                    // without it (LM4 R3, L17i F1).
+                    std::env::set_var("TUI_THREADS_SECRET_FILE", door.key_file(&self.env));
+                    Live::start(&ep, home, self.persist)
+                }
                 Err(why) => Live::refused(home, why),
             },
         };

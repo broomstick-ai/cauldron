@@ -517,6 +517,10 @@ fn passthrough_allowed() -> bool {
 /// — no reply, ever — so this returns what was SENT and by which route, the
 /// toast says which, and nothing anywhere claims the copy landed.
 pub fn copy_to_clipboard(text: &str) -> Result<Copied, String> {
+    // What is copied is what was shown: no control or bidi character rides
+    // into the clipboard (and from there into a shell).
+    let cleaned = tui_render::scrub::safe_text(text);
+    let text = cleaned.as_str();
     if text.is_empty() {
         return Err("nothing to copy".into());
     }

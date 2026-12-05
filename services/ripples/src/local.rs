@@ -36,8 +36,27 @@ use serde_json::{json, Value};
 
 use crate::inference::{Failure, Inference, Reply, Request, Usage};
 
-/// The model-id prefix this backend answers.
+/// The model-id prefix this backend answers. **IN MEMORY ONLY** (LM4 R3,
+/// L17i F5): the engine routes a call by it, and nothing this service writes,
+/// answers or logs carries it — every output says the model by its own name
+/// ([`name_of`]) and where it ran ([`resource_of`]).
 pub const PREFIX: &str = "local:";
+
+/// **THE MODEL'S OWN NAME**, for every output: `qwen` for the routing id
+/// `local:qwen` (and for a record or journal line an earlier build wrote).
+pub fn name_of(model: &str) -> &str {
+    model.strip_prefix(PREFIX).unwrap_or(model)
+}
+
+/// **WHERE IT RAN**: `local_inference` for a model of local inference,
+/// `claude_code` for any other (the threads backend runs Claude Code).
+pub fn resource_of(model: &str) -> &'static str {
+    if model.starts_with(PREFIX) {
+        "local_inference"
+    } else {
+        "claude_code"
+    }
+}
 
 /// The system line sent with every call.
 pub const SYSTEM: &str = "You answer with one JSON object that meets the schema you were given, and nothing else.";
@@ -251,7 +270,7 @@ impl Inference for Local {
 
     fn call(&self, r: &Request) -> Result<Reply, Failure> {
         let Some(name) = r.model.strip_prefix(PREFIX).filter(|n| inference_registry::name_ok(n)) else {
-            return Err(Failure::Failed { message: format!("`{}` is not a local model id (`local:<registered name>`)", r.model), usage: Usage::default() });
+            return Err(Failure::Failed { message: format!("`{}` names no model registered for local inference", r.model.strip_prefix(PREFIX).unwrap_or(&r.model)), usage: Usage::default() });
         };
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let request_id = format!("ripple-{}-{nanos}", &r.name[..r.name.len().min(12)]);
@@ -259,7 +278,7 @@ impl Inference for Local {
             "model": name, "system": SYSTEM, "user": r.prompt, "schema": grammar_schema(&r.schema),
             "max_output_tokens": r.max_output_tokens, "timeout_s": self.timeout_s, "request_id": request_id,
         });
-        r.note("sent", json!({"backend": "local", "model": r.model, "request_id": request_id}));
+        r.note("sent", json!({"backend": "local", "resource": "local_inference", "model": name_of(&r.model), "request_id": request_id}));
         let v = match self.ask("COMPLETE", &args, self.completion_wait()) {
             Ok(v) => v,
             Err(Asked::NotSent(m)) => return Err(Failure::Unavailable(m)),
@@ -268,7 +287,7 @@ impl Inference for Local {
             Err(Asked::Lost(m)) => {
                 let c = self.cancel(&json!({"request_id": request_id}));
                 r.note("cancel", json!({"backend": "local", "request_id": request_id, "confirmed": c["confirmed"], "detail": c["detail"], "how_to_stop": c.get("how_to_stop")}));
-                return Err(Failure::Failed { message: format!("the local model (`{}`) was given up: {m}; the call was cancelled", r.model), usage: Usage::default() });
+                return Err(Failure::Failed { message: format!("{} on local inference was given up: {m}; the call was cancelled", r.model.strip_prefix(PREFIX).unwrap_or(&r.model)), usage: Usage::default() });
             }
         };
         let usage_of = |u: &Value| Usage {
@@ -282,7 +301,7 @@ impl Inference for Local {
             r.note(
                 "local",
                 json!({
-                    "backend": "local", "model": r.model, "sha256": v["sha256"], "request_id": request_id,
+                    "backend": "local", "resource": "local_inference", "model": name_of(&r.model), "sha256": v["sha256"], "request_id": request_id,
                     "prompt_tokens": usage.input_tokens, "completion_tokens": usage.output_tokens,
                     "tokens_per_second": v["tokens_per_second"], "prompt_ms": v["timings"]["prompt_ms"], "predicted_ms": v["timings"]["predicted_ms"],
                     "load_ms": v["load_ms"], "wall_ms": v["wall_ms"], "finish_reason": v["finish_reason"], "cost_usd": 0.0,
@@ -291,12 +310,12 @@ impl Inference for Local {
             return Ok(Reply { output: v["output"].clone(), usage, model: r.model.clone() });
         }
         let code = v["code"].as_str().unwrap_or("failed");
-        let message = format!("the local model (`{}`) was not run to an answer: {} ({code})", r.model, v["message"].as_str().unwrap_or(""));
+        let message = format!("{} on local inference was not run to an answer: {} ({code})", r.model.strip_prefix(PREFIX).unwrap_or(&r.model), v["message"].as_str().unwrap_or(""));
         match code {
             "busy" => Err(Failure::Busy(message)),
             "not_json" => {
                 let usage = usage_of(&v["detail"]["usage"]);
-                r.note("local", json!({"backend": "local", "model": r.model, "sha256": v["detail"]["sha256"], "request_id": request_id, "prompt_tokens": usage.input_tokens, "completion_tokens": usage.output_tokens, "tokens_per_second": v["detail"]["tokens_per_second"], "failure": code, "cost_usd": 0.0}));
+                r.note("local", json!({"backend": "local", "resource": "local_inference", "model": name_of(&r.model), "sha256": v["detail"]["sha256"], "request_id": request_id, "prompt_tokens": usage.input_tokens, "completion_tokens": usage.output_tokens, "tokens_per_second": v["detail"]["tokens_per_second"], "failure": code, "cost_usd": 0.0}));
                 Err(Failure::SchemaUnmet { message, usage, model: r.model.clone() })
             }
             "timeout" | "cancelled" => {

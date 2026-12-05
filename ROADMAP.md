@@ -22,7 +22,7 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   schema for `--remint` batches (issue #17).
 - **0.1.10: the first ripple, run by hand**: one dump into unreviewed
   records.
-- **0.1.11: local inference**: the dump ripple on a model on this machine.
+- **0.1.11: local inference**: the dump ripple run on local inference, on this machine.
 - **0.1.12: automatic ripples behind a setting**, off by default and turned
   on per cauldron by its owner at a terminal, with a secret scrubber.
 - **0.1.13: the review queue**: the records a ripple wrote, grouped by dump,
@@ -100,7 +100,7 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   lists that cauldron's own threads, a page at a time from the threads
   daemon's `threads/cauldron-list`, with an Unassigned band for the rest,
   and starts new threads there on the Claude accounts, with their model
-  (no release runs a thread on local inference: see Next); one tab bar, the settings pages under Settings, permissions
+  (no release before 0.1.26 runs a thread on local inference); one tab bar, the settings pages under Settings, permissions
   global with a per-cauldron override; the Cauldron tab shows the
   environment's soups read-only; and the daemon catches a slow interface up
   with only the rows it missed, so a burst no longer stalls it.
@@ -121,15 +121,18 @@ recorded in [CHANGELOG.md](CHANGELOG.md).
   the records drawn from a removed dump; two corrections of earlier notes
   (a merged copy's `schema_version` is its source's; no release runs a
   thread on local inference).
+- **0.1.26: threads on local inference**: a thread runs on this Mac, on a
+  model the `inference` service registered, with no Claude account; where
+  it runs (its resource) and its model are two settings, chosen in the
+  Threads tab's new-thread box and the chat face. The threads daemon
+  leases the loaded model from the `inference` service for each turn, so
+  one memory budget covers both, and a local turn runs the Claude Code CLI
+  in a deny-by-default sandbox that reaches only the model's port. The
+  threads daemon's door needs a key, proved and never sent. Going back to
+  an older release leaves local threads refused there, never run on Claude.
 
 ## Next
 
-- **Threads on a local model**, in a later release: the `inference`
-  service stays the one owner of `llama-server`, the model registry and the
-  memory budget, and the threads daemon leases a loaded model from it for a
-  turn (load, renew, release), so one budget covers both. The chat face
-  then offers a local model at thread creation, and an install with no
-  Claude account can run threads.
 - **Ripples on by default in a fresh install**, once the conditions hold:
   enough real dumps processed and reviewed with a reject rate the owner
   accepts, tokens per dump measured with no cap ever passed silently, the
@@ -167,9 +170,8 @@ releases carry only the dump ripple.
 ## Further out
 
 - **Inference adapters** on the threads daemon: Codex first, then others.
-- **Local models** for the rest of cauldron's model work (0.1.11 runs only
-  the dump ripple and its evaluation on one; threads on a local model are
-  under Next).
+- **Local inference** for the rest of cauldron's model work (0.1.11 runs
+  the dump ripple and its evaluation on it, and threads from 0.1.26).
 - **Encrypted cauldrons**: local inference only, everything encrypted at
   rest.
 - **Cloud and remote cauldrons**, and **mesh setups** of several machines.

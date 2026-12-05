@@ -1185,11 +1185,32 @@ pub fn spawn(m: &ThreadManager, params: &Value) -> Result<Value> {
     if let Some(n) = notify {
         detail["notify"] = json!(n.word());
     }
-    for k in ["model", "cwd", "append_system_prompt", "name"] {
+    for k in ["cwd", "append_system_prompt", "name"] {
         if let Some(v) = opt_str(params, k) {
             detail[k] = json!(v);
         }
     }
+    // **WHERE THE CHILD RUNS IS DECIDED HERE, BEFORE ANYTHING IS WRITTEN**
+    // (LM4; LM3i F1 on the private line). A pair the door refuses is refused
+    // now, so no `child{started}` names it for any recovery to create; an
+    // accepted one is recorded resolved: `{model, resource}`, the model by its
+    // own name. Naming neither: the child takes its parent's pair.
+    let parent = psettings.placement();
+    let (named_model, named_resource) = (opt_str(params, "model"), opt_str(params, "resource"));
+    let child_placement = if named_model.is_some() || named_resource.is_some() {
+        let p = m.placement_for_request(named_model.as_deref(), named_resource.as_deref(), Some(&parent))?;
+        detail["model"] = json!(p.model);
+        detail["resource"] = json!(p.resource.word());
+        p
+    } else {
+        parent.clone()
+    };
+    // **A CHILD NO ACCOUNT CAN TAKE IS REFUSED HERE, BEFORE THE LEDGER**
+    // (LM4 R5, L18i B3). Refused only at materialize, the request stayed
+    // ledgered, and a restart with an account added materialized it on that
+    // account: a task the caller was told "nothing is sent anywhere" went to
+    // Anthropic.
+    m.refuse_claude_model_with_no_account(&child_placement)?;
     spawn_params(m, &caller, params, &mut detail)?;
     // Recorded in `child{started}`, from which [`materialize`] — at spawn time
     // or in recovery — puts it on the task message.
@@ -1235,7 +1256,21 @@ pub fn spawn(m: &ThreadManager, params: &Value) -> Result<Value> {
         }
         Spawned::Already { child_id } => (child_id.clone(), false),
     };
-    let acc = materialize(m, &caller, &child_id)?;
+    // A child the door accepted but whose thread is then REFUSED (an account
+    // gone in between, any typed refusal of the create): its run is SETTLED
+    // failed in its own ledger, so no restart ever materializes it (L18i B3).
+    // The caller has the refusal; the parent is not sent a second report.
+    // Any other error (the store, a kill point) is not a refusal: the child
+    // stays for recovery to materialize, as before.
+    let acc = match materialize(m, &caller, &child_id) {
+        Ok(a) => a,
+        Err(e) => {
+            if matches!(e, crate::Error::Refused { .. }) {
+                settle_refused(m, &child_id, &e);
+            }
+            return Err(e);
+        }
+    };
     let acc = match acc {
         Some(a) => a,
         None => {
@@ -1562,8 +1597,16 @@ fn materialize(m: &ThreadManager, parent_id: &str, child_id: &str) -> Result<Opt
             .get_thread(parent_id)?
             .ok_or_else(|| refused(codes::UNKNOWN, format!("no such thread: {parent_id}")))?;
         let mut s = ThreadSettings::from_stored(&prow.settings_json)?;
+        // The child's pair, resolved at the spawn door ([`spawn`]); none
+        // named: the parent's (its settings, copied above).
         if let Some(v) = detail.get("model").and_then(Value::as_str) {
             s.model = v.to_string();
+            s.resource = detail.get("resource").and_then(Value::as_str).map(str::to_string);
+        }
+        // A pin the child inherited is its parent's Claude account: a child on
+        // local inference has none (LM4).
+        if s.placement().resource == crate::local::Resource::LocalInference {
+            s.account = crate::settings::AccountChoice::Auto;
         }
         if let Some(v) = detail.get("cwd").and_then(Value::as_str) {
             s.cwd = v.to_string();
@@ -2119,6 +2162,15 @@ fn complete(m: &ThreadManager, id: &str, turn: TurnTerminal) -> Result<()> {
     report(m, id, &t)
 }
 
+/// **SETTLE A CHILD WHOSE THREAD WAS REFUSED** (L18i B3): its completion
+/// record, `failed`, with the refusal as its words, in its own ledger.
+fn settle_refused(m: &ThreadManager, child_id: &str, why: &crate::Error) {
+    let t = Terminal { outcome: Outcome::Failed, text: format!("refused before it ran: {why}"), structured: None };
+    if let Err(e) = write_record(m, child_id, &t) {
+        tracing::error!(child = %child_id, error = %e, "managed: settling a refused child failed; it may be materialized at the next start");
+    }
+}
+
 /// Append the completion record to the child's own ledger, `fsync`ed.
 fn write_record(m: &ThreadManager, id: &str, t: &Terminal) -> Result<()> {
     let mg = m.managed();
@@ -2569,6 +2621,16 @@ pub fn recover(m: &ThreadManager) {
             }
         }
     }
+    // A child settled before its thread was made (refused at the door's
+    // second check, L18i B3) is never materialized: it stays refused.
+    started.retain(|(_, cid)| {
+        let settled = mg.load(cid).ok().flatten().as_ref().and_then(record_of).is_some();
+        let made = m.store.get_thread(cid).ok().flatten().is_some();
+        if settled && !made {
+            tracing::info!(child = %cid, "managed recovery: a child refused before it was made stays refused");
+        }
+        !(settled && !made)
+    });
     rec.children(started.len() as u64);
     for (pid, cid) in &started {
         if let Err(err) = materialize(m, pid, cid) {

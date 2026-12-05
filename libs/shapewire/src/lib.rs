@@ -67,6 +67,12 @@ pub mod token;
 /// (R3.S2.0.finish).
 pub mod mcp;
 
+/// **THE DOOR KEY, PROVED AND NEVER SENT** — the challenge-response v2 the
+/// `welcome` / `auth` / `auth_ack` frames carry. The frame types are in the
+/// floor; the HMAC, the nonces and the client's [`door::respond`] are behind
+/// `door` (which `server` requires).
+pub mod door;
+
 #[cfg(feature = "fold")]
 pub mod fold;
 

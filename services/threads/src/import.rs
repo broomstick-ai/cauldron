@@ -353,6 +353,12 @@ impl Source {
     }
 }
 
+/// An id fit to be a path component and a thread id: 1 to 128 of
+/// `[A-Za-z0-9_-]`.
+pub fn safe_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Read one project's index into `(session_id, Source)` pairs.
 fn collect_sources(project_root: &Path) -> Result<Vec<(String, Source)>> {
     let index_path = project_root.join(".mind").join("threads.json");
@@ -386,6 +392,12 @@ fn collect_sources(project_root: &Path) -> Result<Vec<(String, Source)>> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        // An id becomes a path component and a thread id (SA1 C1): only the
+        // characters a thread id has, and nothing that walks the tree.
+        if !safe_id(session_id) || !(aui_thread_id.is_empty() || safe_id(&aui_thread_id)) {
+            tracing::warn!(project = %project, session_id, aui_thread_id = %aui_thread_id, "skipped a header whose id is not a plain id");
+            continue;
+        }
         let jsonl = project_root
             .join(".mind")
             .join("threads")
@@ -690,4 +702,19 @@ fn map_line(line: &str) -> (String, ThreadEvent) {
         },
     };
     (ts, event)
+}
+
+#[cfg(test)]
+mod safe_id_tests {
+    /// **SA1 C1**: an imported header's ids become path components and thread
+    /// ids, so only plain ids pass.
+    #[test]
+    fn only_plain_ids_are_imported() {
+        for ok in ["t_1", "x-0", "A-b"] {
+            assert!(super::safe_id(ok), "{ok}");
+        }
+        for bad in ["", "../x", "a/b", "..", "a b", "x\0", &"a".repeat(129), "é"] {
+            assert!(!super::safe_id(bad), "{bad:?}");
+        }
+    }
 }

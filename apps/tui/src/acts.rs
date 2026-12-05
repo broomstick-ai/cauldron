@@ -87,6 +87,11 @@ pub struct ThreadRef {
 pub enum ThreadAct {
     /// `None` clears the override back to the project/global default.
     SetModel(Option<Model>),
+    /// **A LOCAL MODEL** (`local:<name>`): the thread runs on the daemon's
+    /// local account, on this Mac. Its own variant rather than a fourth
+    /// `aui_wire::Model`, because that enum is the audio interface's wire too
+    /// and a local model is the daemon's alone.
+    SetLocalModel(String),
     Interrupt,
     Compact {
         instructions: Option<String>,
@@ -290,6 +295,12 @@ pub fn route(act: &ThreadAct, t: &ThreadRef, pinned_order: &[String]) -> Result<
             thread_id: uuid_of(t)?,
             model: *model,
         })),
+        // The id goes as written: the daemon's gate reads `local:` and places
+        // the thread on its local account, or fails the turn with the reason.
+        ThreadAct::SetLocalModel(id) => Ok(Wire::Daemon(Verb::Model {
+            thread: t.id.clone(),
+            model: id.clone(),
+        })),
 
         // ── 3651, direct, and it must work when the AUI is down ───────────
         //
@@ -433,8 +444,8 @@ pub fn route_daemon_model(act: &ThreadAct, t: &ThreadRef) -> Option<Wire> {
 /// Claude account can take it, a registered local model when none can.
 pub const DAEMON_DEFAULT_MODEL: &str = "auto";
 
-pub fn route_new_thread(id: &Uuid, cwd: &Path, model: Model, name: Option<&str>) -> Wire {
-    route_new_thread_plain(id, cwd, &model_alias(model), name)
+pub fn route_new_thread(id: &Uuid, cwd: &Path, model: &str, name: Option<&str>) -> Wire {
+    route_new_thread_with(id, cwd, model, name, &serde_json::Map::new())
 }
 
 /// [`route_new_thread`], with `extra` fields of the daemon's thread settings
@@ -464,9 +475,9 @@ fn route_new_thread_plain(id: &Uuid, cwd: &Path, model: &str, name: Option<&str>
         // parameter — because the act that mints a key is subjectless under its
         // family, so there is no path segment for it to be spelled twice in and
         // nothing to be refused for.
-        settings: json!({
+        settings: {
+            let mut s = json!({
             "cwd": cwd.display().to_string(),
-            "model": model,
             // **WHICH LOGIN IT RUNS ON IS THE DAEMON'S, ALWAYS** (DIR-24),
             // and `auto` is the daemon's own default — sent explicitly
             // because the AUI sends it explicitly, and a face that relied
@@ -476,8 +487,29 @@ fn route_new_thread_plain(id: &Uuid, cwd: &Path, model: &str, name: Option<&str>
             // **NOT `aui`.** `app_id` is what the daemon attributes a
             // declared header to, and this face is not that process.
             "app_id": "harness-tui",
-        }),
+            });
+            // Where it runs and its model, as the pair (LM4).
+            if let (Some(o), Value::Object(p)) = (s.as_object_mut(), model_patch(model)) {
+                o.extend(p);
+            }
+            s
+        },
     })
+}
+
+/// **THE ONE PLACE THIS FACE SPEAKS THE DAEMON'S `{resource, model}`** (LM4).
+/// Inside this face a thread on local inference is held by the daemon's
+/// internal id (`local:qwen`, made at intake from `settings.resource`); it
+/// goes out as `{"resource": "local_inference", "model": "qwen"}`. A Claude
+/// model goes as `{"resource": "claude_code", "model": …}`; the daemon's
+/// default ([`DAEMON_DEFAULT_MODEL`]) goes as `{"model": "auto"}`, the
+/// resource left to the daemon.
+pub fn model_patch(model: &str) -> Value {
+    match tui_render::local_model_name(model) {
+        Some(name) => json!({"resource": "local_inference", "model": name}),
+        None if model == DAEMON_DEFAULT_MODEL => json!({"model": model}),
+        None => json!({"resource": "claude_code", "model": model}),
+    }
 }
 
 /// The daemon's model alias, DERIVED from the one label rather than tabled a
@@ -486,7 +518,7 @@ fn route_new_thread_plain(id: &Uuid, cwd: &Path, model: &str, name: Option<&str>
 /// also spells. [`tests::the_new_thread_act_is_the_daemons_and_carries_his_id`]
 /// pins all three, so a label change that broke an alias goes red here rather
 /// than reaching the daemon as an unknown model.
-fn model_alias(m: Model) -> String {
+pub(crate) fn model_alias(m: Model) -> String {
     m.label().to_ascii_lowercase()
 }
 
@@ -781,7 +813,10 @@ fn bucket_guard(project: &str, verb: &str) -> Result<(), Refusal> {
 /// depend on the thread, the link state, or anything else that can change.
 pub fn owner_of(act: &ThreadAct) -> Owner {
     match act {
-        ThreadAct::Interrupt | ThreadAct::Compact { .. } | ThreadAct::Rename { .. } => Owner::Daemon,
+        ThreadAct::Interrupt
+        | ThreadAct::Compact { .. }
+        | ThreadAct::Rename { .. }
+        | ThreadAct::SetLocalModel(_) => Owner::Daemon,
         ThreadAct::SetModel(_)
         | ThreadAct::SetPinned(_)
         | ThreadAct::Move(_)
@@ -922,6 +957,17 @@ mod tests {
 
     fn route1(act: ThreadAct) -> Wire {
         route(&act, &thr(), &[]).expect("routed")
+    }
+
+    /// **A LOCAL MODEL IS THE DAEMON'S, AS WRITTEN.** The id rides
+    /// `Verb::Model` untouched: the daemon's gate is what reads `local:`.
+    #[test]
+    fn a_local_model_goes_to_the_daemon_as_its_id() {
+        assert_eq!(
+            route1(ThreadAct::SetLocalModel("local:qwen".into())),
+            Wire::Daemon(Verb::Model { thread: TID.into(), model: "local:qwen".into() })
+        );
+        assert_eq!(owner_of(&ThreadAct::SetLocalModel("local:qwen".into())), Owner::Daemon);
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -1246,7 +1292,7 @@ mod tests {
     fn the_new_thread_app_id_is_a_daemon_face_app() {
         let id = Uuid::new_v4();
         let Wire::Daemon(Verb::Create { settings, .. }) =
-            route_new_thread(&id, Path::new("/tmp"), Model::Sonnet, None)
+            route_new_thread(&id, Path::new("/tmp"), "sonnet", None)
         else {
             panic!("a new thread is the daemon's act");
         };
@@ -1266,7 +1312,7 @@ mod tests {
     #[test]
     fn the_new_thread_act_is_the_daemons_and_carries_his_id() {
         let id = Uuid::parse_str(TID).expect("TID is a uuid");
-        let w = route_new_thread(&id, Path::new("/Users/x/.aui/miscellaneous"), Model::Sonnet, None);
+        let w = route_new_thread(&id, Path::new("/Users/x/.aui/miscellaneous"), &model_alias(Model::Sonnet), None);
         assert_eq!(w.owner(), Owner::Daemon, "a create left by the wrong socket");
         assert_eq!(
             w,
@@ -1279,6 +1325,7 @@ mod tests {
                 settings: json!({
                     "cwd": "/Users/x/.aui/miscellaneous",
                     "model": "sonnet",
+                    "resource": "claude_code",
                     "account": "auto",
                     "app_id": "harness-tui",
                 }),

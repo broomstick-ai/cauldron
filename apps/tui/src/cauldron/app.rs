@@ -595,7 +595,7 @@ pub enum Modal {
     ThreadOptions { id: String, sel: usize },
     /// Renaming the open thread from its options.
     ThreadName { id: String, name: String, error: Option<String> },
-    NewThread { name: String, pick: crate::cauldron::threads::Pick, locals: Vec<crate::cauldron::threads::LocalModel>, error: Option<String> },
+    NewThread { name: String, pick: crate::cauldron::threads::Pick, locals: Vec<crate::cauldron::threads::LocalModel>, error: Option<String>, inference_down: bool },
 }
 
 /// A title the DEV rename can reach (msg 235): the words the face shows as
@@ -1437,8 +1437,17 @@ impl App {
             .into_iter()
             .filter(|n| *n != self.env.name)
             .filter_map(|n| self.env.for_name(&n).ok().map(|e| (n, Self::threads_dir_of(&e))))
-            .collect();
-        crate::cauldron::threads::Scope { name: self.env.name.clone(), dir: Self::threads_dir_of(&self.env), others }
+            .collect::<Vec<_>>();
+        // LM4 R5 (L18i B5): where each cauldron's threads on local inference
+        // work, when its own directory is one a local turn may never use.
+        let home = crate::cauldron::live::face_home().unwrap_or_default();
+        let local_of = |n: &str, d: &std::path::Path| crate::cauldron::threads::local_threads_dir(d, &home, n);
+        let mut others = others;
+        let more: Vec<(String, PathBuf)> = others.iter().filter_map(|(n, d)| local_of(n, d).map(|l| (n.clone(), l))).collect();
+        others.extend(more);
+        let dir = Self::threads_dir_of(&self.env);
+        let local_dir = local_of(&self.env.name, &dir);
+        crate::cauldron::threads::Scope { name: self.env.name.clone(), dir, local_dir, others }
     }
 
     /// Whether cauldron `name` is on: its own `cauldron.enabled`, read from
@@ -1626,7 +1635,49 @@ impl App {
     pub fn open_new_thread(&mut self) {
         let locals = crate::cauldron::threads::local_models_for(&self.env);
         self.threads.locals = locals.clone();
-        self.modal = Some(Modal::NewThread { name: String::new(), pick: Default::default(), locals, error: None });
+        // A thread on local inference needs the environment's `inference`
+        // service: read once, here (its seam row and whether its process is
+        // alive; no network), so the box can say it is down before Enter.
+        let inference_down = !locals.is_empty() && !inference_running(&self.env);
+        self.modal = Some(Modal::NewThread { name: String::new(), pick: Default::default(), locals, error: None, inference_down });
+    }
+
+    pub fn inference_down_words(&self) -> String {
+        format!("the inference service is not running in this environment, so a thread on local inference will fail: `cauldron --env {} start inference`", self.env.name)
+    }
+
+    /// The directory a thread started from the Threads tab runs in: the
+    /// cauldron's own (`threads::Scope`), else the bucket every face's new
+    /// threads run in.
+    pub fn new_thread_cwd(&self) -> PathBuf {
+        self.new_thread_cwd_for(false)
+    }
+
+    /// [`Self::new_thread_cwd`] for a thread that runs on local inference
+    /// when `local`: the cauldron's local threads' directory when its own is
+    /// one a local turn may never use (`threads::Scope::local_dir`; LM4 R5,
+    /// L18i B5).
+    pub fn new_thread_cwd_for(&self, local: bool) -> PathBuf {
+        if local {
+            if let Some(l) = self.threads.scope.as_ref().and_then(|s| s.local_dir.clone()) {
+                return l;
+            }
+        }
+        match &self.threads.root {
+            Some(r) => r.clone(),
+            None => {
+                let home = crate::cauldron::live::face_home().unwrap_or_default();
+                projects::bucket_root(&home)
+            }
+        }
+    }
+
+    /// What the box says, before Enter, when the thread would run on local
+    /// inference in a directory a local turn may never use (inside `~/.aui`);
+    /// `None` when a local turn may run there (the daemon decides).
+    pub fn local_cwd_words(&self) -> Option<String> {
+        let home = crate::cauldron::live::face_home()?;
+        crate::app::local_cwd_refusal(&self.new_thread_cwd_for(true), &home, "Start it from a cauldron: a cauldron's threads run in its own directory")
     }
 
     /// What the new-thread box's choice sends and says, against the pool
@@ -1688,13 +1739,8 @@ impl App {
         let name = crate::cauldron::look::one_line(name);
         // A thread started in a cauldron works in its directory, and so
         // belongs to it (`threads::Scope`).
-        let cwd = match &self.threads.root {
-            Some(r) => r.clone(),
-            None => {
-                let home = crate::cauldron::live::face_home().unwrap_or_default();
-                projects::bucket_root(&home)
-            }
-        };
+        let local = m.resource == Some(crate::cauldron::threads::Resource::Local);
+        let cwd = self.new_thread_cwd_for(local);
         // The directory is made when it is missing, unless this process may
         // not write there; then the daemon's turn says why.
         if !cwd.exists() && crate::cauldron::live::isolated_write_refusal("a new thread's directory", &cwd).is_none() {
@@ -6216,6 +6262,14 @@ mod seed_orphan_tests {
     }
 }
 
+/// Whether environment `e`'s `inference` service is running: its seam row is
+/// there and its process is alive (read from the seam table, no network).
+fn inference_running(e: &env::Environment) -> bool {
+    env::seams::Table::load(&e.name, &e.data_root, &e.seams())
+        .ok()
+        .and_then(|t| t.seams.get("inference").map(|row| env::seams::row_pid_alive(row) == Some(true)))
+        .unwrap_or(false)
+}
 /// The first of a thread's options when its work is a turn.
 pub const STOP_TURN: &str = "interrupt the turn";
 /// The first of a thread's options when its work is a queued message (DF3i F2).

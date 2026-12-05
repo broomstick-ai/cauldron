@@ -610,6 +610,10 @@ impl SpawnConfig {
         let config_dir = login.config_dir();
         let mut e: Vec<(String, Option<String>)> = vec![
             ("ANTHROPIC_API_KEY".into(), None), // remove
+            // a Claude turn never inherits an endpoint or a
+            // bearer token from the daemon's own environment.
+            ("ANTHROPIC_BASE_URL".into(), None),
+            ("ANTHROPIC_AUTH_TOKEN".into(), None),
             ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), Some("1".into())),
             ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), Some("0".into())),
             (

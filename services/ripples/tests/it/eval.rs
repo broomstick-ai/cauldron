@@ -115,7 +115,7 @@ fn ev1_backends_side_by_side_with_nothing_written() {
     let md = std::fs::read_to_string(out.join("summary.md")).unwrap();
     assert!(md.contains("| dump | backend | run | valid 1st try |") && md.contains("| a-cache | threads | 1 | no | yes | 2 | 1 | 1 / 2 |"), "{md}");
     let side = std::fs::read_to_string(out.join("a-cache/side-by-side.md")).unwrap();
-    assert!(side.contains("## threads `sonnet` (run 1)") && side.contains("## local `local:qwen` (run 2)") && side.contains("hash the whole tree for the cache key"), "{side}");
+    assert!(side.contains("## threads `sonnet` (run 1)") && side.contains("## local `qwen` (run 2)") && side.contains("hash the whole tree for the cache key"), "{side}");
     assert!(!side.contains("keep the old key for a week."), "the dump's text is not copied out");
     assert!(read("eval.json")["nothing_written"].as_str().unwrap().contains("no record landed"));
     assert!(std::fs::read_to_string(out.join("progress.jsonl")).unwrap().lines().count() >= 13);

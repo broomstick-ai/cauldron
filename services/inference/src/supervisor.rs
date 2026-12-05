@@ -29,6 +29,26 @@
 //!   removed when the child is unloaded or exits. llama-server itself
 //!   leaves `/health` open without a key (it says only that it is up);
 //!   `/v1/models` needs the key (build 12110).
+//! - **Leases.** A caller that runs its own requests against the child (the
+//!   threads daemon, whose local turns run the `claude` CLI against the
+//!   child's Anthropic-style endpoint) takes a LEASE: the model is loaded for
+//!   it (with the same checks as a completion: registry, identity, budget,
+//!   backoff), and it is handed the child's loopback address and per-load key.
+//!   While any lease is live the model is never unloaded for idleness and never
+//!   swapped for another: a request for another model, or for the same model
+//!   loaded for the other purpose, is answered `busy` naming the holders, and
+//!   the holders are told at their next renewal that someone is waiting
+//!   (`release_requested`). A lease not renewed within its time to live
+//!   expires, so a holder that died cannot pin a model. A lease ends when it
+//!   is released, when it expires, when the owner unloads the model with
+//!   `force`, when the child exits, or when the service stops; a holder's next
+//!   renewal is then answered `lease_lost` with the reason.
+//! - **Two purposes, one child.** A completion loads the child with
+//!   `--reasoning off` and `--cache-ram 0` (when the build has them): a
+//!   structured answer with no thinking section and no host-memory prompt
+//!   cache. A lease loads it without them (the server's own defaults), as
+//!   the CLI's tool use was measured. A request for the other purpose reloads
+//!   the child when nothing holds it.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -52,6 +72,43 @@ pub const CHILD_FILE: &str = "child.json";
 pub const LLAMA_KEY_FILE: &str = "llama.key";
 /// The longest backoff after crashes.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A lease's time to live when the request names none, and its bounds.
+pub const LEASE_TTL_DEFAULT: Duration = Duration::from_secs(120);
+pub const LEASE_TTL_MIN: Duration = Duration::from_secs(10);
+pub const LEASE_TTL_MAX: Duration = Duration::from_secs(600);
+/// How many ended leases are remembered, so a late renewal is told why.
+const LOST_KEPT: usize = 64;
+
+/// What a load serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One structured completion at a time (`COMPLETE`): no thinking section,
+    /// no host-memory prompt cache.
+    Complete,
+    /// A leaseholder's own requests (`LEASE`): the server's defaults.
+    Agent,
+}
+
+impl Mode {
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Complete => "complete",
+            Mode::Agent => "lease",
+        }
+    }
+}
+
+/// One live lease.
+#[derive(Debug, Clone)]
+struct Lease {
+    id: String,
+    holder: String,
+    model: String,
+    gen: u64,
+    granted_at: String,
+    ttl: Duration,
+    expires: Instant,
+}
 
 /// Why a request was not answered.
 #[derive(Debug, Clone)]
@@ -118,6 +175,7 @@ struct Loaded {
     stopping: bool,
     exit: Exit,
     argv: Vec<String>,
+    mode: Mode,
 }
 
 /// What a request needs of the loaded child.
@@ -165,6 +223,68 @@ struct Inner {
     /// `last_unload` is written: status reads `unloading`, never `idle`
     /// without an unload record.
     unloading: Option<Value>,
+    /// The live leases, by id.
+    leases: std::collections::BTreeMap<String, Lease>,
+    /// Leases that ended without a release, newest last, with why: what a
+    /// late renewal is told.
+    lost: std::collections::VecDeque<(String, String)>,
+    /// Someone was refused because of a lease: who, for what, when. Said to
+    /// the holders at their renewals until the model is next loaded.
+    wanted: Option<Value>,
+}
+
+impl Inner {
+    /// End every lease past its time to live.
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        let gone: Vec<String> = self.leases.values().filter(|l| l.expires <= now).map(|l| l.id.clone()).collect();
+        for id in gone {
+            if let Some(l) = self.leases.remove(&id) {
+                tracing::warn!(lease = %l.id, holder = %l.holder, model = %l.model, "a lease expired: it was not renewed within its time to live");
+                self.lose(&l.id, format!("it expired: it was not renewed within {} s", l.ttl.as_secs()));
+            }
+        }
+    }
+
+    fn lose(&mut self, id: &str, why: String) {
+        self.lost.push_back((id.to_string(), why));
+        while self.lost.len() > LOST_KEPT {
+            self.lost.pop_front();
+        }
+    }
+
+    /// End every lease on load `gen`, with why.
+    fn lose_gen(&mut self, gen: u64, why: &str) {
+        let gone: Vec<String> = self.leases.values().filter(|l| l.gen == gen).map(|l| l.id.clone()).collect();
+        for id in gone {
+            self.leases.remove(&id);
+            self.lose(&id, why.to_string());
+        }
+    }
+
+    /// The live leases on the loaded model, after a sweep.
+    fn held(&mut self) -> Vec<Lease> {
+        self.sweep();
+        let gen = self.loaded.as_ref().map(|l| l.gen);
+        self.leases.values().filter(|l| Some(l.gen) == gen).cloned().collect()
+    }
+}
+
+/// `busy`, because the loaded model is leased.
+fn leased_refusal(loaded: &str, held: &[Lease], asked: &str) -> Refusal {
+    let holders: Vec<String> = held.iter().map(|l| format!("{} (lease {})", l.holder, short(&l.id))).collect();
+    Refusal::with(
+        "busy",
+        format!(
+            "model `{loaded}` is leased by {}; one model is loaded at a time and a leased one is never swapped or reloaded for {asked}. Try again when it is released (the holders are told someone is waiting)",
+            holders.join(", ")
+        ),
+        json!({"leased_by": held.iter().map(|l| json!({"holder": l.holder, "lease_id": short(&l.id), "model": l.model})).collect::<Vec<_>>(), "retry_after_s": 5}),
+    )
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(8)]
 }
 
 pub struct Supervisor {
@@ -200,6 +320,9 @@ impl Supervisor {
                 runtime: None,
                 unloaded: None,
                 unloading: None,
+                leases: Default::default(),
+                lost: Default::default(),
+                wanted: None,
             }),
             request: Mutex::new(()),
         })
@@ -266,7 +389,9 @@ impl Supervisor {
             l.stopping = true;
             drop(l.stdin.take());
             let out = (l.exit.clone(), l.child_pid, l.guard_pid, l.model.name.clone());
-            g.unloaded = Some((l.gen, reason.to_string()));
+            let gen = l.gen;
+            g.unloaded = Some((gen, reason.to_string()));
+            g.lose_gen(gen, &format!("the model was unloaded ({reason})"));
             g.unloading = Some(json!({"model": out.3, "reason": reason, "since": now(), "child_pid": out.1}));
             g.loaded = None;
             out
@@ -307,26 +432,58 @@ impl Supervisor {
             Err(_) => return,
         };
         let due = {
-            let g = self.lock();
-            g.loaded.as_ref().is_some_and(|l| l.ready) && g.in_flight.is_none() && g.last_used.elapsed() >= idle
+            let mut g = self.lock();
+            // A leased model is in use however long ago its last request
+            // came: it is never unloaded for idleness.
+            let held = !g.held().is_empty();
+            !held && g.loaded.as_ref().is_some_and(|l| l.ready) && g.in_flight.is_none() && g.last_used.elapsed() >= idle
         };
         if due {
             self.unload("idle");
         }
     }
 
-    /// **The endpoint of `name`, loading it if needed.** Called with the
-    /// request lock held.
-    fn ensure(&self, name: &str) -> Result<Endpoint, Refusal> {
+    /// The loaded child, when it serves `name` for `mode` with at least
+    /// `context` tokens and is alive.
+    fn serving(g: &Inner, name: &str, mode: Mode, context: Option<u32>) -> Option<Endpoint> {
+        let l = g.loaded.as_ref()?;
+        let fits = context.map_or(true, |c| l.context >= c);
+        (l.model.name == name && l.mode == mode && fits && l.ready && l.exit.0.lock().unwrap_or_else(|p| p.into_inner()).is_none())
+            .then(|| Endpoint { addr: SocketAddr::from(([127, 0, 0, 1], l.port)), api_key: l.api_key.clone(), model: l.model.clone(), gen: l.gen, load_ms: None, exit: l.exit.clone() })
+    }
+
+    /// **The endpoint of `name` for `mode`, loading it if needed**, with
+    /// `context` tokens (absent: the registration's). Called with the request
+    /// lock held. A leased model is never unloaded here: another model, or the
+    /// same one for the other purpose, is answered `busy` while a lease holds.
+    fn ensure(&self, name: &str, mode: Mode, context: Option<u32>) -> Result<Endpoint, Refusal> {
         {
-            let g = self.lock();
-            if let Some(l) = g.loaded.as_ref() {
-                if l.model.name == name && l.ready && l.exit.0.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
-                    return Ok(Endpoint { addr: SocketAddr::from(([127, 0, 0, 1], l.port)), api_key: l.api_key.clone(), model: l.model.clone(), gen: l.gen, load_ms: None, exit: l.exit.clone() });
-                }
+            let mut g = self.lock();
+            if let Some(ep) = Self::serving(&g, name, mode, context) {
+                return Ok(ep);
+            }
+            let held = g.held();
+            if !held.is_empty() {
+                let loaded = g.loaded.as_ref().map(|l| l.model.name.clone()).unwrap_or_default();
+                let asked = if loaded == name { format!("a {} request", mode.word()) } else { format!("another model (`{name}`)") };
+                g.wanted = Some(json!({"model": name, "for": mode.word(), "at": now()}));
+                return Err(leased_refusal(&loaded, &held, &asked));
             }
         }
-        // Another model, or a child that exited: never two at once.
+        // An unregistered name is refused BEFORE anything is unloaded: a typo
+        // must not cost the loaded model's next user a reload.
+        {
+            let reg = Registry::load(&self.data_root).map_err(|e| Refusal::new("settings", format!("{e:#}")))?;
+            if reg.get(name).is_none() {
+                let known: Vec<&str> = reg.models.iter().map(|m| m.name.as_str()).collect();
+                return Err(Refusal::new(
+                    "unknown_model",
+                    format!("no model named `{name}` is registered (registered: {}); `cauldron inference models add <name> <path>` registers one", if known.is_empty() { "none".into() } else { known.join(", ") }),
+                ));
+            }
+        }
+        // Another model, the other purpose, or a child that exited: never two
+        // at once.
         self.unload("another model was asked for");
         if let Some((until, at)) = self.lock().backoff_until.clone() {
             if Instant::now() < until {
@@ -362,15 +519,17 @@ impl Supervisor {
         // The registry's header facts are bounded at registration; one
         // written by hand or by another version is checked again here.
         model.facts.check().map_err(|e| Refusal::new("model_header", format!("model `{name}`: {e:#}; remove it and register it again")))?;
-        let context = model.context_under(&cfg);
+        let context = context.unwrap_or_else(|| model.context_under(&cfg));
+        inference_registry::check_context(context).map_err(|e| Refusal::new("usage", format!("{e:#}")))?;
         let est = memory::estimate(model.size_bytes, &model.facts, context, cfg.memory_budget_bytes);
         if !est.fits {
             return Err(Refusal::with("over_budget", format!("model `{name}` was not loaded: {}", est.how), json!(est)));
         }
-        self.start_child(&rt, &model, &verified.file, context, est, &cfg)
+        self.start_child(&rt, &model, &verified.file, context, est, &cfg, mode)
     }
 
-    fn start_child(&self, rt: &Runtime, model: &Model, file: &FileId, context: u32, est: Estimate, cfg: &Config) -> Result<Endpoint, Refusal> {
+    #[allow(clippy::too_many_arguments)]
+    fn start_child(&self, rt: &Runtime, model: &Model, file: &FileId, context: u32, est: Estimate, cfg: &Config, mode: Mode) -> Result<Endpoint, Refusal> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let started = Instant::now();
@@ -389,7 +548,7 @@ impl Supervisor {
             f.write_all(format!("{key}\n").as_bytes()).map_err(|e| fail(e.to_string()))?;
             std::fs::rename(&tmp, &key_path).map_err(|e| fail(e.to_string()))?;
         }
-        let argv = argv(rt, model, &file.real_path, context, port, &key_path);
+        let argv = argv(rt, model, &file.real_path, context, port, &key_path, mode);
         let log_path = self.dir.join(LOG_FILE);
         let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&log_path).map_err(|e| fail(format!("{}: {e}", log_path.display())))?;
         let _ = writeln!(&log, "\n=== {} load of `{}`: {}", now(), model.name, argv.join(" "));
@@ -441,7 +600,9 @@ impl Supervisor {
                 stopping: false,
                 exit: exit.clone(),
                 argv: argv.clone(),
+                mode,
             });
+            g.wanted = None;
             gen
         };
         let _ = std::fs::write(
@@ -533,6 +694,7 @@ impl Supervisor {
         let was_ready = l.ready;
         let child = l.child_pid;
         g.loaded = None;
+        g.lose_gen(gen, &format!("llama-server exited unasked (exit {code})"));
         g.crashes += 1;
         let wait = backoff(g.crashes);
         let until = chrono::Utc::now() + chrono::Duration::milliseconds(wait.as_millis() as i64);
@@ -569,7 +731,7 @@ impl Supervisor {
             return Err(Refusal::new("busy", format!("another request is in progress{who}; one at a time")));
         };
         let started = Instant::now();
-        let ep = self.ensure(&req.model)?;
+        let ep = self.ensure(&req.model, Mode::Complete, None)?;
         let addr = ep.addr;
         let stream = crate::http::connect(&addr, Duration::from_secs(req.timeout_s)).map_err(|e| Refusal::new("failed", format!("cannot reach llama-server at {addr}: {e}")))?;
         {
@@ -619,6 +781,150 @@ impl Supervisor {
         out
     }
 
+    /// **Unload because the owner asked** (`UNLOAD`). A leased model is
+    /// unloaded only with `force`, and its holders are then told, at their
+    /// next renewal, that it was taken back.
+    pub fn unload_asked(&self, force: bool) -> Result<Option<Value>, Refusal> {
+        {
+            let mut g = self.lock();
+            let held = g.held();
+            if !held.is_empty() && !force {
+                let loaded = g.loaded.as_ref().map(|l| l.model.name.clone()).unwrap_or_default();
+                return Err(Refusal::with(
+                    "leased",
+                    format!(
+                        "model `{loaded}` is leased by {}; it was not unloaded. Wait for the lease to end, or unload it anyway with `force` (the holder's turn then fails, saying why)",
+                        held.iter().map(|l| l.holder.clone()).collect::<Vec<_>>().join(", ")
+                    ),
+                    json!({"leased_by": held.iter().map(|l| json!({"holder": l.holder, "lease_id": short(&l.id)})).collect::<Vec<_>>()}),
+                ));
+            }
+        }
+        Ok(self.unload(if force { "asked, with force, while leased" } else { "asked" }))
+    }
+
+    /// **LEASE**: `model` loaded for `holder`'s own requests, with `context`
+    /// tokens (absent: the registration's), for `ttl` unless renewed. The
+    /// answer hands over the child's loopback address and its per-load key.
+    pub fn lease(&self, model: &str, holder: &str, ttl: Duration, context: Option<u32>) -> Result<Value, Refusal> {
+        let ttl = ttl.clamp(LEASE_TTL_MIN, LEASE_TTL_MAX);
+        // Already serving it for leases: granted at once, with no wait behind
+        // a completion or a load.
+        let fast = {
+            let g = self.lock();
+            Self::serving(&g, model, Mode::Agent, context)
+        };
+        let ep = match fast {
+            Some(ep) => ep,
+            None => {
+                let Ok(_req) = self.request.try_lock() else {
+                    let g = self.lock();
+                    let who = g.in_flight.as_ref().map(|f| format!(" (request {} since {})", f.request_id, f.started_at)).unwrap_or_else(|| " (a load)".into());
+                    return Err(Refusal::with("busy", format!("another request is in progress{who}; try again shortly"), json!({"retry_after_s": 2})));
+                };
+                match self.ensure(model, Mode::Agent, context) {
+                    Ok(ep) => ep,
+                    Err(r) => {
+                        // Who is waiting, so the holders' renewals can say so
+                        // and a WITHDRAW can take it back.
+                        let mut g = self.lock();
+                        if let Some(w) = g.wanted.as_mut().filter(|w| w["model"] == model) {
+                            w["holder"] = json!(holder);
+                        }
+                        return Err(r);
+                    }
+                }
+            }
+        };
+        let mut g = self.lock();
+        let Some(l) = g.loaded.as_ref().filter(|l| l.gen == ep.gen && l.ready) else {
+            return Err(Refusal::with("busy", "the model was unloaded as the lease was granted; try again", json!({"retry_after_s": 1})));
+        };
+        let (context, sha256) = (l.context, l.model.sha256.clone());
+        let id = crate::key::random_hex()[..32].to_string();
+        let lease = Lease {
+            id: id.clone(),
+            holder: holder.to_string(),
+            model: model.to_string(),
+            gen: ep.gen,
+            granted_at: now(),
+            ttl,
+            expires: Instant::now() + ttl,
+        };
+        g.leases.insert(id.clone(), lease);
+        g.last_used = Instant::now();
+        drop(g);
+        tracing::info!(lease = %short(&id), holder, model, ttl_s = ttl.as_secs(), "lease granted");
+        Ok(json!({
+            "ok": true, "lease_id": id, "holder": holder, "model": model, "alias": ep.model.name,
+            "addr": ep.addr.to_string(), "api_key": ep.api_key, "context": context, "sha256": sha256,
+            "gen": ep.gen, "ttl_s": ttl.as_secs(), "load_ms": ep.load_ms,
+        }))
+    }
+
+    /// **RENEW** lease `id` for another of its time to live; `lease_lost`
+    /// (with why) when it has ended. The answer carries `release_requested`
+    /// when someone was refused because of it.
+    pub fn renew(&self, id: &str, holder: &str) -> Result<Value, Refusal> {
+        let mut g = self.lock();
+        g.sweep();
+        if g.leases.get(id).is_some_and(|l| l.holder != holder) {
+            return Err(Refusal::new("not_holder", "this lease was taken by another holder; only it may renew it"));
+        }
+        let gen = g.loaded.as_ref().filter(|l| l.ready && l.exit.0.lock().unwrap_or_else(|p| p.into_inner()).is_none()).map(|l| l.gen);
+        let wanted = g.wanted.clone();
+        match g.leases.get_mut(id) {
+            Some(l) if Some(l.gen) == gen => {
+                l.expires = Instant::now() + l.ttl;
+                let ttl = l.ttl.as_secs();
+                g.last_used = Instant::now();
+                Ok(json!({"ok": true, "lease_id": id, "expires_in_s": ttl, "release_requested": wanted}))
+            }
+            Some(_) => {
+                g.leases.remove(id);
+                g.lose(id, "the model it leased is no longer loaded".into());
+                Err(Refusal::new("lease_lost", "lease ended: the model it leased is no longer loaded"))
+            }
+            None => match g.lost.iter().rev().find(|(i, _)| i == id) {
+                Some((_, why)) => Err(Refusal::new("lease_lost", format!("lease ended: {why}"))),
+                None => Err(Refusal::new("lease_lost", "no such lease: it was released, or the service restarted since it was granted")),
+            },
+        }
+    }
+
+    /// **RELEASE** lease `id`. Releasing one that has already ended is not an
+    /// error.
+    pub fn release(&self, id: &str, holder: &str) -> Value {
+        let mut g = self.lock();
+        if g.leases.get(id).is_some_and(|l| l.holder != holder) {
+            return Refusal::new("not_holder", "this lease was taken by another holder; only it may release it").json();
+        }
+        let gone = g.leases.remove(id);
+        g.last_used = Instant::now();
+        let left = g.leases.len();
+        drop(g);
+        match gone {
+            Some(l) => {
+                tracing::info!(lease = %short(id), holder = %l.holder, model = %l.model, left, "lease released");
+                json!({"ok": true, "released": true, "leases_left": left})
+            }
+            None => json!({"ok": true, "released": false, "detail": "no such live lease (it had ended, or was released already)"}),
+        }
+    }
+
+    /// **WITHDRAW**: `holder` no longer wants what it was refused. The waiting
+    /// request it left (`release_requested` at the holders' renewals) is
+    /// forgotten, so a holder is not asked to give its model up for a
+    /// requester that is gone.
+    pub fn withdraw(&self, holder: &str) -> Value {
+        let mut g = self.lock();
+        let mine = g.wanted.as_ref().is_some_and(|w| w["holder"] == holder);
+        if mine {
+            g.wanted = None;
+        }
+        json!({"ok": true, "withdrawn": mine})
+    }
+
     /// **Cancel** request `id` if it is the one in flight.
     pub fn cancel(&self, id: &str) -> Value {
         let mut g = self.lock();
@@ -637,7 +943,14 @@ impl Supervisor {
     pub fn status(&self) -> Value {
         let cfg = Config::load(&self.data_root);
         let reg = Registry::load(&self.data_root);
-        let g = self.lock();
+        let mut g = self.lock();
+        g.sweep();
+        let leases: Vec<Value> = g
+            .leases
+            .values()
+            .map(|l| json!({"lease_id": short(&l.id), "holder": l.holder, "model": l.model, "granted_at": l.granted_at, "expires_in_s": l.expires.saturating_duration_since(Instant::now()).as_secs()}))
+            .collect();
+        let leased = !leases.is_empty();
         let idle = cfg.as_ref().map(|c| c.idle_seconds).unwrap_or(inference_registry::DEFAULT_IDLE_MINUTES * 60);
         let model = g.loaded.as_ref().map(|l| {
             let idle_for = g.last_used.elapsed().as_secs();
@@ -645,8 +958,8 @@ impl Supervisor {
                 "name": l.model.name, "path": l.model.path, "sha256": l.model.sha256, "size_bytes": l.model.size_bytes,
                 "state": if l.ready { "ready" } else { "loading" }, "context": l.context,
                 "memory_estimate": l.estimate, "child_pid": l.child_pid, "guard_pid": l.guard_pid, "port": l.port,
-                "loaded_at": l.loaded_at, "load_ms": l.load_ms, "argv": l.argv,
-                "idle_s": idle_for, "unloads_in_s": if g.in_flight.is_some() { None } else { Some(idle.saturating_sub(idle_for)) },
+                "loaded_at": l.loaded_at, "load_ms": l.load_ms, "argv": l.argv, "for": l.mode.word(),
+                "idle_s": idle_for, "unloads_in_s": if g.in_flight.is_some() || leased { None } else { Some(idle.saturating_sub(idle_for)) },
             })
         });
         let runtime = match &g.runtime {
@@ -676,6 +989,8 @@ impl Supervisor {
             "last_crash": g.last_crash,
             "backoff_until": g.backoff_until.as_ref().filter(|(i, _)| Instant::now() < *i).map(|(_, at)| at.clone()),
             "last_unload": g.last_unload,
+            "leases": leases,
+            "release_requested": if leased { g.wanted.clone() } else { None },
         })
     }
 }
@@ -687,7 +1002,7 @@ fn cfg_load_timeout(_c: &Config) -> u64 {
 /// **The child's argv** for `model` (the program first).
 /// `real` is the model file's canonical path, as verified: the child opens
 /// that file, not whatever a symlink points at by then.
-pub fn argv(rt: &Runtime, model: &Model, real: &Path, context: u32, port: u16, key: &Path) -> Vec<String> {
+pub fn argv(rt: &Runtime, model: &Model, real: &Path, context: u32, port: u16, key: &Path, mode: Mode) -> Vec<String> {
     let mut a: Vec<String> = vec![rt.path.display().to_string()];
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
     push(&["--model", &real.display().to_string(), "--alias", &model.name]);
@@ -697,10 +1012,12 @@ pub fn argv(rt: &Runtime, model: &Model, real: &Path, context: u32, port: u16, k
     if rt.has("--no-agent") {
         push(&["--no-agent"]);
     }
-    if rt.has("--reasoning") {
+    // A leaseholder's requests run on the server's defaults for both: the
+    // CLI's tool use was measured that way.
+    if mode == Mode::Complete && rt.has("--reasoning") {
         push(&["--reasoning", "off"]);
     }
-    if rt.has("--cache-ram") {
+    if mode == Mode::Complete && rt.has("--cache-ram") {
         push(&["--cache-ram", "0"]);
     }
     a
@@ -720,7 +1037,23 @@ pub fn tail(p: &Path, n: u64) -> String {
     let _ = f.seek(std::io::SeekFrom::Start(len.saturating_sub(n)));
     let mut s = String::new();
     let _ = f.read_to_string(&mut s);
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Control characters dropped (SA1 F4): a logged request can carry a
+    // turn's escapes, and this tail is shown in a terminal.
+    s.split_whitespace().map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tail_tests {
+    /// **SA1 F4**: a crash-log tail never carries an escape to the terminal.
+    #[test]
+    fn a_crash_tail_carries_no_control_characters() {
+        let p = std::env::temp_dir().join(format!("inference-tail-{}.log", std::process::id()));
+        std::fs::write(&p, "ok line\n\u{1b}]52;c;Y3VybA==\u{7} boom \u{9b}2J\u{1b}[31mred\n").unwrap();
+        let t = super::tail(&p, 4096);
+        let _ = std::fs::remove_file(&p);
+        assert!(!t.chars().any(char::is_control), "{t:?}");
+        assert!(t.contains("boom") && t.contains("red"), "{t:?}");
+    }
 }
 
 /// The command of process `pid`, from `ps`.

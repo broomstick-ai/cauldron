@@ -14,7 +14,10 @@
 //! The key is a compact JSON object the consumer writes ([`ListKey`]):
 //! `{"v":1,"under":"/…/data/alpha/workspace","apps":["tui"],"from":0,"count":100}`
 //! or, for the threads of no cauldron, `"outside":[…every cauldron's
-//! directory…]` with `"except_under":[…scratch roots…]`. A key that does not
+//! directory…]` with `"except_under":[…scratch roots…]`. An `under` key may
+//! name more directories of the same scope in `"also_under":[…]` (a
+//! cauldron's threads on local inference, when its own directory is inside
+//! `~/.cauldron`, which a local turn may never read). A key that does not
 //! parse, or names neither `under` nor `outside`, is refused (`hydrates_key`
 //! answers `false`). The consumer owns its span: it holds the pages it draws
 //! and lets go of the rest.
@@ -89,6 +92,12 @@ pub struct ListKey {
     pub outside: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub except_under: Vec<String>,
+    /// More directories of an `under` scope (LM4 R5, L18i B5): a cauldron
+    /// whose own directory is inside `~/.cauldron` runs its threads on local
+    /// inference in a directory outside it, and they are still its threads.
+    /// Only with `under`. A daemon that does not know it ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_under: Vec<String>,
     #[serde(default)]
     pub apps: Vec<String>,
     pub from: usize,
@@ -100,7 +109,8 @@ impl ListKey {
     pub fn parse(key: &str) -> Option<ListKey> {
         let k: ListKey = serde_json::from_str(key).ok()?;
         let one = k.under.is_some() != k.outside.is_some();
-        (k.v == 1 && one && k.count >= 1 && k.count <= MAX_PAGE).then_some(k)
+        let also = k.also_under.is_empty() || k.under.is_some();
+        (k.v == 1 && one && also && k.count >= 1 && k.count <= MAX_PAGE).then_some(k)
     }
 
     /// The scope the page is of — the key without its span — as the string
@@ -131,7 +141,7 @@ impl ListKey {
             return false;
         }
         match (&self.under, &self.outside) {
-            (Some(d), _) => p.starts_with(d),
+            (Some(d), _) => p.starts_with(d) || self.also_under.iter().any(|x| p.starts_with(x)),
             (None, Some(ds)) => !ds.iter().any(|d| p.starts_with(d)),
             (None, None) => false,
         }
@@ -655,6 +665,21 @@ mod tests {
         assert!(u.holds(&l("/Users/x/repo", "tui", None, "2026-01-01T00:00:00Z")));
         assert!(!u.holds(&l("/r/data/b/workspace", "tui", None, "2026-01-01T00:00:00Z")));
         assert!(!u.holds(&l("/tmp/proof", "tui", None, "2026-01-01T00:00:00Z")));
+    }
+
+    /// **LM4 R5 (L18i B5): A CAULDRON'S LOCAL THREADS ARE ITS OWN.** On a
+    /// default root (`~/.cauldron`), a thread on local inference started from
+    /// a cauldron works outside `~/.cauldron` (a local turn may never read
+    /// it); the cauldron's key names that directory in `also_under`, and the
+    /// thread is listed in the cauldron, not in Unassigned.
+    #[test]
+    fn lm4_r5_b5_a_scope_also_holds_its_local_threads_directory() {
+        let k = ListKey::parse(r#"{"v":1,"under":"/h/.cauldron/data/a/workspace","also_under":["/h/cauldron-local-threads/a"],"apps":["tui"],"from":0,"count":10}"#).unwrap();
+        assert!(k.holds(&l("/h/.cauldron/data/a/workspace", "tui", None, "2026-01-01T00:00:00Z")));
+        assert!(k.holds(&l("/h/cauldron-local-threads/a", "tui", None, "2026-01-01T00:00:00Z")), "a local thread of the cauldron is not listed in it");
+        assert!(!k.holds(&l("/h/cauldron-local-threads/b", "tui", None, "2026-01-01T00:00:00Z")));
+        assert!(ListKey::parse(r#"{"v":1,"also_under":["/w"],"from":0,"count":10}"#).is_none(), "also_under alone is no scope");
+        assert!(ListKey::parse(r#"{"v":1,"outside":["/w"],"also_under":["/w"],"from":0,"count":10}"#).is_none(), "also_under goes with under only");
     }
 
     #[test]

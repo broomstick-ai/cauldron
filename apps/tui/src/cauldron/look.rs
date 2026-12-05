@@ -34,38 +34,22 @@ use tui_render::palette;
 
 use crate::cauldron::view::{crop, display_width};
 
-/// Whether `c` may reach the terminal as text: never a C0 control (newline
-/// and tab included: a cell holds one glyph), `DEL`, a C1 control, a byte
-/// order mark, or a bidirectional override, embedding or isolate (a line
-/// that reorders itself can make a record read as another, CVE-2021-42574).
+/// Whether `c` may reach the terminal as text: the one rule every face
+/// uses ([`tui_render::scrub::shown_char`]).
 pub fn shown_char(c: char) -> bool {
-    let u = c as u32;
-    !(u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u) || c == '\u{feff}' || BIDI.contains(&c))
+    tui_render::scrub::shown_char(c)
 }
 
-/// The bidirectional formatting characters: LRE RLE PDF LRO RLO, LRI RLI FSI
-/// PDI, LRM RLM, ALM.
-const BIDI: [char; 12] = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}'];
-
-/// **The frame's choke point** ([`crate::cauldron::view::draw`]): every cell
-/// whose symbol holds a character the terminal must not see loses it (a
-/// cell left empty becomes a space). The cell's place and style stay.
+/// **The frame's choke point** ([`crate::cauldron::view::draw`]):
+/// [`tui_render::scrub::scrub`].
 pub fn scrub(buf: &mut Buffer) {
-    for cell in buf.content.iter_mut() {
-        let sym = cell.symbol();
-        if sym.chars().all(shown_char) {
-            continue;
-        }
-        let clean: String = sym.chars().filter(|&c| shown_char(c)).collect();
-        cell.set_symbol(if clean.is_empty() { " " } else { &clean });
-    }
+    tui_render::scrub::scrub(buf)
 }
 
 /// Text that leaves the face other than as cells (a copy to the clipboard):
-/// what [`shown_char`] allows, plus newlines and tabs, which a copied text
-/// keeps. A CR becomes a newline.
+/// [`tui_render::scrub::safe_text`].
 pub fn safe_text(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|&c| c == '\n' || c == '\t' || shown_char(c)).collect()
+    tui_render::scrub::safe_text(s)
 }
 
 /// A one-line field's text from a paste: newlines and tabs become spaces,

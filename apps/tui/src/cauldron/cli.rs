@@ -324,7 +324,7 @@ fn bus_page(v: &str) -> Option<super::bus::BusPage> {
     })
 }
 
-/// One `--keys` token as the events a terminal would deliver: a key, or
+/// One key or mouse token as the events a terminal would deliver: a key, or
 /// the mouse at a cell (#34) — `click:X,Y` is a left press and its release
 /// there; `press:`, `drag:` and `release:` are one left-button event each.
 fn key_events(k: &str) -> anyhow::Result<Vec<event::Event>> {
@@ -950,8 +950,32 @@ impl Opener {
         if path.starts_with('-') { format!("./{path}") } else { path.to_string() }
     }
 
+    /// **WHAT `open` WOULD RUN, NOT SHOW** (SA1 D3): macOS opens these by
+    /// running them (an app, a script, an installer, a shortcut that runs a
+    /// command). A listing can hold one a local turn wrote; the face opens
+    /// none of them.
+    pub const RUNS_WHEN_OPENED: &'static [&'static str] = &[
+        "app", "command", "tool", "terminal", "fileloc", "webloc", "inetloc", "scpt", "scptd", "applescript",
+        "workflow", "action", "pkg", "mpkg", "prefpane", "saver", "kext", "jar", "url", "shortcut", "osax",
+    ];
+
+    /// Whether opening `path` would run it ([`Self::RUNS_WHEN_OPENED`]), by
+    /// its extension, case-insensitively, trailing slashes ignored.
+    pub fn runs_when_opened(path: &str) -> bool {
+        std::path::Path::new(path.trim_end_matches('/'))
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .is_some_and(|e| Self::RUNS_WHEN_OPENED.contains(&e.as_str()))
+    }
+
     /// Open `path`. `Ok(false)` is the suppressed opener: nothing was run.
     pub fn open(&self, path: &str) -> std::io::Result<bool> {
+        if Self::runs_when_opened(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refused to open {path}: opening it would run it (an app, a script or an installer)"),
+            ));
+        }
         let program: &std::ffi::OsStr = match self {
             Opener::Suppressed => return Ok(false),
             // REL-6a5: the real macOS `open` acts on his desktop; an isolated
@@ -1201,6 +1225,25 @@ mod tests {
         }
         for argv in [&["--env"][..], &["alpha", "beta"]] {
             assert!(parse(v(argv)).is_err() && env::face::named_in(&v(argv)).is_err(), "{argv:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod opener_tests {
+    use super::Opener;
+
+    /// **SA1 D3**: a listed file that `open` would RUN (an app, a `.command`,
+    /// a shortcut that runs one) is refused before anything is spawned.
+    #[test]
+    fn what_open_would_run_is_refused() {
+        for p in ["x.command", "Evil.APP", "Evil.app/", "a/b/run.tool", "s.scpt", "i.pkg", "l.fileloc", "w.webloc"] {
+            assert!(Opener::runs_when_opened(p), "{p}");
+            let e = Opener::Program("/usr/bin/false".into()).open(p).unwrap_err();
+            assert!(e.to_string().contains("would run it"), "{e}");
+        }
+        for p in ["notes.md", "a.txt", "img.png", "dir/", "Makefile"] {
+            assert!(!Opener::runs_when_opened(p), "{p}");
         }
     }
 }

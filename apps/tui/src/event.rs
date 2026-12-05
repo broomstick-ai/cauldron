@@ -294,6 +294,11 @@ pub enum Ev {
     /// sitting still with nothing outstanding arms no timer at all — the same
     /// rule every other clock in this loop obeys.
     IndexSettled,
+    /// **THE MODEL ROW'S PREVIEW HAS SETTLED**: the thread
+    /// sheet's model row was cycled and then left alone for
+    /// `MODEL_SETTLE`, so the ONE choice it now shows is committed. Armed only
+    /// while a preview is pending (`App::model_deadline`).
+    ModelSettled,
 }
 
 /// **A BUFFER AN ACCEPTED ACT EMPTIES** — and only an accepted one.

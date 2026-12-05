@@ -27,6 +27,16 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 use threads::{build_manager, server, Config};
 
+/// The door key PROVED against a welcome's challenge (`shapewire::door`): the
+/// `auth` frame a current client sends. Never carries the key.
+fn door_auth(welcome: &Value, key: &str) -> Value {
+    shapewire::door::respond(welcome, Some(key))
+        .expect("a v2 challenge")
+        .expect("auth is required")
+        .auth_frame(json!({}))
+}
+
+
 /// **THE UNDELIVERED QUEUE, READ OFF THE `queue` CELL AND FILTERED.**
 ///
 /// This is what `threads/{id}/queue` and `threads/{id}/queue_failed` used to
@@ -376,8 +386,16 @@ async fn auth_gate_when_secret_configured() {
     assert_eq!(outcome["type"], "error");
     assert!(outcome["error"].as_str().unwrap().contains("unauthorized"));
 
-    // Correct secret unlocks the connection.
-    c.send_raw(json!({"type": "auth", "secret": "hunter2"})).await;
+    // The right key, in plain form, is refused: the door key is proved, never
+    // sent, and a client that sends it is older than the daemon.
+    let (mut old, _) = Client::connect(addr).await;
+    old.send_raw(json!({"type": "auth", "secret": "hunter2"})).await;
+    let ack = old.next_frame().await;
+    assert_eq!(ack["ok"], false, "{ack}");
+    assert_eq!(ack["error"]["message"], threads::chassis::PLAIN_SECRET_REFUSED, "{ack}");
+
+    // The key PROVED unlocks the connection.
+    c.send_raw(door_auth(&welcome, "hunter2")).await;
     let ack = c.next_frame().await;
     assert_eq!(ack["type"], "auth_ack", "{ack}");
     assert_eq!(ack["ok"], true);
@@ -982,7 +1000,7 @@ async fn accounts_status_cli_counts_what_is_true() {
     let _ = addr;
     // `--config` points the CLI at this temp data dir, so `~/.threads` is never
     // resolved.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .args([
             "--config",
             cfg.to_str().unwrap(),
@@ -1058,7 +1076,7 @@ async fn accounts_status_cli_counts_what_is_true() {
 #[tokio::test]
 async fn accounts_health_cli_payload_and_builder_purity() {
     let (_m, _addr, tmp, cfg) = start_two_account().await;
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .args(["--config", cfg.to_str().unwrap(), "accounts", "health", "--json"])
         .output()
         .unwrap();
@@ -1318,7 +1336,7 @@ async fn the_cli_share_write_refuses_when_the_daemon_is_down() {
     )
     .unwrap();
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .env_remove("THREADS_CHASSIS_PORT")
             // F9: nor the hosting daemon's health address (its [::1]:3653).
             .env_remove("THREADS_HEALTH_ADDR")
@@ -1401,7 +1419,7 @@ async fn pressure_is_on_the_wire_and_byte_identical_to_the_cli() {
 
     let ws = pressure_get(&m);
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .args([
             "--config",
             cfg.to_str().unwrap(),
@@ -2471,6 +2489,9 @@ async fn the_daemon_binds_no_legacy_port_and_serves_the_chassis_door() {
     .unwrap();
     let config = Config::load(&cfg_path).expect("a config carrying the retired `port` key loads");
     assert_eq!(config.chassis_port, chassis_port);
+    // The open door this test's clients were written against (`test-seams`
+    // only; `door_key.rs` covers the closed default).
+    std::env::set_var("THREADS_DOOR_OPEN", "1");
     let daemon = tokio::spawn(threads::run_daemon(config));
 
     // Wait for the chassis door — bounded.

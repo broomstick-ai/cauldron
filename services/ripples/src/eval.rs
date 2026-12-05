@@ -257,7 +257,7 @@ fn one_run(ctx: &Ctx, spec: &Spec, f: &Fixture, backend: &str, model: &str, k: u
     let text = if backend == "threads" { crate::scrub::scrub(&f.text).0 } else { f.text.clone() };
     let base_prompt = package::prompt(&format!("fixture:{}", f.label), "text", regions, &text);
     let est = estimate(base_prompt.chars().count());
-    let mut result = json!({"dump": f.label, "file": f.file, "backend": backend, "model": model, "repeat": k, "estimated_input_tokens": est});
+    let mut result = json!({"dump": f.label, "file": f.file, "backend": backend, "model": crate::local::name_of(model), "resource": crate::local::resource_of(model), "repeat": k, "estimated_input_tokens": est});
     if est > ctx.caps.input_tokens {
         result["skipped"] = json!(format!("the prompt is about {est} input tokens, over the per-dump cap of {}", ctx.caps.input_tokens));
         return result;
@@ -318,7 +318,7 @@ fn one_run(ctx: &Ctx, spec: &Spec, f: &Fixture, backend: &str, model: &str, k: u
                 if day.tokens + this_est > ctx.caps.day_tokens {
                     return Err(format!("the next call would pass the evaluations' own daily cap of {} input tokens for cauldron `{}` ({} spent today); nothing more was sent", ctx.caps.day_tokens, spec.cauldron, day.tokens));
                 }
-                Ok(json!({"eval_id": spec.id, "call_id": n, "model": model, "estimated_input_tokens": this_est, "cauldron_id": identities[0]}))
+                Ok(json!({"eval_id": spec.id, "call_id": n, "model": crate::local::name_of(model), "resource": crate::local::resource_of(model), "estimated_input_tokens": this_est, "cauldron_id": identities[0]}))
             });
             match begun {
                 Ok(Ok(())) => {}
@@ -351,7 +351,7 @@ fn one_run(ctx: &Ctx, spec: &Spec, f: &Fixture, backend: &str, model: &str, k: u
         };
         if backend == "threads" {
             let charged = if matches!(answer, Err(Failure::Unsupported(_)) | Err(Failure::Unavailable(_))) { usage.input_total() } else { usage.input_total().max(this_est) };
-            let _ = ledger.write(&call_id, &spec.cauldron, &dump_id, "called", json!({"eval_id": spec.id, "call_id": n, "model": model, "usage": usage, "input_total": usage.input_total(), "charged": charged}));
+            let _ = ledger.write(&call_id, &spec.cauldron, &dump_id, "called", json!({"eval_id": spec.id, "call_id": n, "model": crate::local::name_of(model), "resource": crate::local::resource_of(model), "usage": usage, "input_total": usage.input_total(), "charged": charged}));
         }
         let local = local_line.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let tps = local.as_ref().and_then(|l| l["tokens_per_second"].as_f64()).or_else(|| (wall_ms > 0 && usage.output_tokens > 0).then(|| usage.output_tokens as f64 * 1000.0 / wall_ms as f64));
@@ -391,7 +391,7 @@ fn one_run(ctx: &Ctx, spec: &Spec, f: &Fixture, backend: &str, model: &str, k: u
                         a["schema_valid"] = json!(true);
                         let check = ctx.mcp.ask(
                             "RCHECK",
-                            &json!({"cauldron": spec.cauldron, "run": call_id, "step": "check", "package": package::PACKAGE, "version": package::VERSION, "model": model, "records": recs}),
+                            &json!({"cauldron": spec.cauldron, "run": call_id, "step": "check", "package": package::PACKAGE, "version": package::VERSION, "model": crate::local::name_of(model), "resource": crate::local::resource_of(model), "records": recs}),
                         );
                         match check {
                             Ok(v) => {
@@ -479,7 +479,7 @@ pub fn plan(ctx: &Ctx, spec: &Spec) -> Result<Value, String> {
         });
     }
     if spec.backends.iter().any(|b| b == "local") {
-        out["local"] = json!({"model": spec.local_model, "calls_at_most": fx.len() as u32 * spec.repeat * 2, "cost": "no money; this machine's time"});
+        out["local"] = json!({"model": spec.local_model.as_deref().map(crate::local::name_of), "resource": "local_inference", "calls_at_most": fx.len() as u32 * spec.repeat * 2, "cost": "no money; this machine's time"});
     }
     Ok(out)
 }
@@ -501,7 +501,7 @@ pub fn run(ctx: &Ctx, spec: &Spec) -> Value {
         return fail(format!("`backends` is a list of `threads` and `local`, not {:?}", spec.backends));
     }
     if spec.backends.iter().any(|b| b == "local") && spec.local_model.is_none() {
-        return fail("the local backend needs a model (`--local-model <name>`, or register exactly one)".into());
+        return fail("local inference needs a model (`--local-model <name>`, by its own name, or register exactly one)".into());
     }
     if !(1..=MAX_REPEAT).contains(&spec.repeat) {
         return fail(format!("`repeat` is 1 to {MAX_REPEAT}"));
@@ -528,7 +528,7 @@ pub fn run(ctx: &Ctx, spec: &Spec) -> Value {
     let _ = write_json(
         &spec.out.join("eval.json"),
         &json!({"eval": spec.id, "started_at": now(), "cauldron": spec.cauldron, "dumps_dir": spec.dumps, "dumps": fx.iter().map(|f| json!({"label": f.label, "file": f.file, "chars": f.text.chars().count()})).collect::<Vec<_>>(),
-                "backends": spec.backends, "threads_model": spec.threads_model, "local_model": spec.local_model, "repeat_local": spec.repeat,
+                "backends": spec.backends, "threads_model": spec.threads_model, "local_model": spec.local_model.as_deref().map(crate::local::name_of), "repeat_local": spec.repeat,
                 "package": format!("{}@{}", package::PACKAGE, package::VERSION), "regions_offered": offered.len(), "nothing_written": "every answer was judged by the mcp service's dry run (RCHECK); no record landed and no dump was touched"}),
     );
     let mut rows: Vec<Value> = vec![];
@@ -542,7 +542,7 @@ pub fn run(ctx: &Ctx, spec: &Spec) -> Value {
         for b in &spec.backends {
             let (model, reps) = if b == "local" { (spec.local_model.clone().unwrap_or_default(), spec.repeat) } else { (spec.threads_model.clone(), 1) };
             for k in 1..=reps {
-                progress(&spec.out, json!({"event": "call", "dump": f.label, "backend": b, "model": model, "repeat": k}));
+                progress(&spec.out, json!({"event": "call", "dump": f.label, "backend": b, "model": crate::local::name_of(&model), "resource": crate::local::resource_of(&model), "repeat": k}));
                 let r = one_run(ctx, spec, f, b, &model, k, &regions, &offered);
                 let _ = write_json(&dir.join(run_file(b, k, reps)), &r);
                 progress(&spec.out, json!({"event": "done", "dump": f.label, "backend": b, "repeat": k, "valid": r["valid"], "records": r["measures"]["records"], "error": r.get("error"), "skipped": r.get("skipped")}));
@@ -589,13 +589,13 @@ fn cell(v: &Value) -> String {
 
 fn summary_md(spec: &Spec, rows: &[Value]) -> String {
     let mut s = format!(
-        "# Ripples evaluation `{}`\n\nCauldron `{}`; fixture dumps from `{}`; backends {}; threads model `{}`; local model `{}`, {} run(s) a dump.\nNothing was written to the soup: every schema-valid answer was judged by the mcp service's dry run.\n\n",
+        "# Ripples evaluation `{}`\n\nCauldron `{}`; fixture dumps from `{}`; backends {}; Claude Code model `{}`; model on local inference `{}`, {} run(s) a dump.\nNothing was written to the soup: every schema-valid answer was judged by the mcp service's dry run.\n\n",
         spec.id,
         spec.cauldron,
         spec.dumps.display(),
         spec.backends.join(", "),
         spec.threads_model,
-        spec.local_model.as_deref().unwrap_or("–"),
+        spec.local_model.as_deref().map(crate::local::name_of).unwrap_or("–"),
         spec.repeat
     );
     s.push_str("| dump | backend | run | valid 1st try | valid | records | quoting the dump | regions used / offered | unknown regions | duplicate handles | input tok | output tok | calls | wall s | tok/s | problem |\n");

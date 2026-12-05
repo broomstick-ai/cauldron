@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+# Fake `llama-server` for tests/it/local_inference.rs. NEVER a model.
+#
+# Takes the argv the daemon's local lane gives llama-server, serves GET /health
+# and POST /v1/messages (non-streaming, Anthropic shape) on 127.0.0.1:<--port>,
+# checks the bearer key against --api-key-file, and appends one JSON line per
+# start and per request to `<-m path>.server.jsonl` so a test can see what ran.
+import json, os, signal, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+args = sys.argv[1:]
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+port = int(opt("--port"))
+key = open(opt("--api-key-file")).read().strip()
+model = opt("-m")
+alias = opt("--alias", "fake")
+log = model + ".server.jsonl"
+def note(**kw):
+    with open(log, "a") as f:
+        f.write(json.dumps(dict(kw, pid=os.getpid(), t=time.time())) + "\n")
+note(event="start", port=port, alias=alias, ctx=opt("-c"), argv=args)
+signal.signal(signal.SIGTERM, lambda *_: (note(event="term"), os._exit(0)))
+# A test that panics before stopping its fake inference service must not
+# leave this behind: when the process that started it is gone, it goes too.
+import threading
+def _orphan_watch(parent=os.getppid()):
+    while True:
+        time.sleep(0.5)
+        if os.getppid() != parent:
+            os._exit(0)
+threading.Thread(target=_orphan_watch, daemon=True).start()
+if "slow" in os.path.basename(model):
+    time.sleep(1.0)
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def reply(self, code, body):
+        b = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/health":
+            return self.reply(200, {"status": "ok"})
+        self.reply(404, {})
+    def do_POST(self):
+        n = int(self.headers.get("content-length", 0))
+        body = json.loads(self.rfile.read(n) or b"{}")
+        if self.headers.get("authorization") != "Bearer " + key:
+            note(event="unauthorized")
+            return self.reply(401, {"error": {"message": "invalid api key"}})
+        note(event="messages", model=body.get("model"))
+        self.reply(200, {"id": "msg_local_1", "type": "message", "role": "assistant", "model": alias,
+                         "content": [{"type": "text", "text": "local reply from " + alias}],
+                         "stop_reason": "end_turn", "usage": {"input_tokens": 11, "output_tokens": 5}})
+
+HTTPServer(("127.0.0.1", port), H).serve_forever()

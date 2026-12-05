@@ -828,7 +828,11 @@ fn n3i_m3_the_bucket_is_not_offered_under_a_soup_page() {
     // A click on the bucket.
     let _ = frame(&mut a);
     let at = a.hits.iter().find(|(_, h)| matches!(h, tui::cauldron::app::Hit::Input)).map(|(r, _)| *r).expect("the bucket is drawn");
-    a.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent { kind: ratatui::crossterm::event::MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left), column: at.x + 2, row: at.y + 1, modifiers: KeyModifiers::NONE }));
+    // A click is a press AND its release: a press alone is held until it is
+    // known to be a click or a drag, and acts on nothing.
+    for kind in [ratatui::crossterm::event::MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left), ratatui::crossterm::event::MouseEventKind::Up(ratatui::crossterm::event::MouseButton::Left)] {
+        a.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent { kind, column: at.x + 2, row: at.y + 1, modifiers: KeyModifiers::NONE }));
+    }
     assert_ne!(a.focus, Focus::Input, "a click put the keys in the bucket");
     assert!(!a.send_text("hello from the soup page"), "a send was taken");
     let dir = tui::cauldron::store::soup_dir(&a.env).unwrap();
@@ -837,4 +841,78 @@ fn n3i_m3_the_bucket_is_not_offered_under_a_soup_page() {
     a.handle(ch('c'));
     a.handle(ch('o'));
     assert!(a.outbox.is_empty(), "{:?}", a.outbox.len());
+}
+
+// ── 0.1.18's rules on the soups section ────────────────────────────────────
+
+fn mouse_at(a: &mut App, kind: ratatui::crossterm::event::MouseEventKind, x: u16, y: u16) {
+    // The live face draws a frame before every event.
+    let _ = frame(a);
+    a.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }));
+}
+
+fn drag_row(a: &mut App, y: u16, x0: u16, x1: u16) {
+    use ratatui::crossterm::event::{MouseButton as B, MouseEventKind as K};
+    mouse_at(a, K::Down(B::Left), x0, y);
+    mouse_at(a, K::Drag(B::Left), (x0 + x1) / 2, y);
+    mouse_at(a, K::Drag(B::Left), x1, y);
+    mouse_at(a, K::Up(B::Left), x1, y);
+}
+
+fn click_at(a: &mut App, x: u16, y: u16) {
+    use ratatui::crossterm::event::{MouseButton as B, MouseEventKind as K};
+    mouse_at(a, K::Down(B::Left), x, y);
+    mouse_at(a, K::Up(B::Left), x, y);
+}
+
+fn copies(a: &App) -> Vec<String> {
+    a.outbox.iter().filter_map(|o| if let tui::cauldron::app::Outbox::Copy(t) = o { Some(t.clone()) } else { None }).collect()
+}
+
+/// **Dragging over the soups section selects and never acts** (0.1.18, #34).
+/// Dragged across a cauldron's row in the sidebar, the press selects that
+/// text (0.1.18's notice) and neither selects nor opens the cauldron; a
+/// click selects it. On its page, a drag across a record neither moves the
+/// selection nor reads the record; a click selects it.
+#[test]
+fn a_drag_over_the_soups_section_selects_and_never_acts() {
+    use tui::cauldron::app::Hit;
+    let fx = Fx::new("drag");
+    fx.create("kb");
+    fx.create("notes");
+    fx.import("kb", &batch("kb", 6));
+    let mut a = fx.app();
+    settle(&mut a);
+    let _ = frame(&mut a);
+    let rows = a.soups.rows();
+    let i = rows.iter().position(|s| *s == Sel::Cauldron("notes".into())).expect("notes is listed");
+    let r = a.hits.iter().find(|(_, h)| *h == Hit::SoupRow(i)).map(|(r, _)| *r).expect("notes' row is drawn");
+    let before = a.soups.at.clone();
+    drag_row(&mut a, r.y, r.x, r.x + r.width.saturating_sub(2));
+    settle(&mut a);
+    assert_eq!(a.soups.at, before, "a drag over a cauldron's row selected it");
+    assert!(!a.soups.expanded.contains("notes"), "a drag opened it");
+    let c = copies(&a);
+    assert_eq!(c.len(), 1, "{:?}", a.outbox);
+    assert!(c[0].contains("notes"), "{:?}", c[0]);
+    assert_eq!(a.notice.as_deref(), Some(format!("sending {} characters to the terminal's clipboard (OSC 52)", c[0].chars().count()).as_str()));
+    a.outbox.clear();
+    click_at(&mut a, r.x + 2, r.y);
+    settle(&mut a);
+    assert_eq!(a.soups.at, Some(Sel::Cauldron("notes".into())), "a click did not select it");
+
+    // A record on kb's page.
+    on(&mut a, Sel::Cauldron("kb".into()));
+    let _ = frame(&mut a);
+    let item = a.soups.page.item;
+    let (ri, rr) = a.hits.iter().find_map(|(r, h)| match h { Hit::SoupItem(j) if *j != item => Some((*j, *r)), _ => None }).expect("another record is drawn");
+    drag_row(&mut a, rr.y, rr.x + 1, rr.x + rr.width.saturating_sub(2));
+    settle(&mut a);
+    assert_eq!(a.soups.page.item, item, "a drag over a record moved the selection");
+    assert!(a.modal.is_none(), "a drag opened {:?}", a.modal);
+    assert_eq!(copies(&a).len(), 1, "{:?}", a.outbox);
+    a.outbox.clear();
+    click_at(&mut a, rr.x + 2, rr.y);
+    settle(&mut a);
+    assert_eq!(a.soups.page.item, ri, "a click did not select the record");
 }

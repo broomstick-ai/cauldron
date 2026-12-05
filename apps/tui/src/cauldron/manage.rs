@@ -583,7 +583,7 @@ impl App {
         }
         let why = if pressed { "disk pressure" } else { "interval" };
         if self.gc_set("notify.gc.report").as_bool() {
-            self.notice = Some(format!("garbage collection ({why}): {} could go — nothing is deleted until you confirm `run now` in Config › Devices › Storage", plan.summary()));
+            self.notice = Some(format!("garbage collection ({why}): {} could go — nothing is deleted until you confirm `run now` in Settings › Devices › Storage", plan.summary()));
         }
     }
 }

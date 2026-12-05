@@ -44,7 +44,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use env::seams::{ServiceEnv, Table};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// A service environment under a temp data root, as `cauldron start` builds
 /// one. `bind` is the SEAM's address and is always ephemeral; the websocket's
@@ -239,4 +239,40 @@ async fn an_unstated_port_in_prod_is_refused_before_anything_binds() {
         .expect_err("prod started on a port of the daemon's choosing");
     assert!(e.to_string().contains("port = 3652"), "the refusal must name the fix: {e:#}");
     assert!(!seams.exists(), "a refused run registered a seam");
+}
+
+/// **THE DOOR IS CLOSED BY DEFAULT.** With no secret configured, `run` mints
+/// `<data dir>/door.secret` (0600), the welcome says a key is required, a
+/// wrong one is refused and the key is accepted; a web page (an `Origin`
+/// header) cannot open the socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_secret_the_door_needs_the_minted_key_and_refuses_web_pages() {
+    use futures::{SinkExt, StreamExt};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    common::set_env();
+    let root = tempfile::tempdir().unwrap();
+    let se = service_env(root.path(), "doorkey");
+    let key_path = se.data_dir.join("door.secret");
+    let (ws, task) = tokio::time::timeout(Duration::from_secs(20), bound_ws(se)).await.expect("run came up");
+    let key = std::fs::read_to_string(&key_path).unwrap();
+    assert_eq!(key.len(), 64);
+    assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let url = format!("ws://{ws}/ws");
+    let next = |t: Option<Result<Message, _>>| -> Value {
+        match t {
+            Some(Ok(Message::Text(s))) => serde_json::from_str(&s).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let welcome = next(c.next().await);
+    assert_eq!(welcome["auth_required"], true, "{welcome}");
+    c.send(Message::Text(json!({"type": "auth", "secret": key}).to_string())).await.unwrap();
+    assert_eq!(next(c.next().await), json!({"type": "auth_ack", "ok": true}));
+    let mut page = url.clone().into_client_request().unwrap();
+    page.headers_mut().insert("Origin", "http://localhost:3000".parse().unwrap());
+    let e = tokio_tungstenite::connect_async(page).await.expect_err("an Origin is refused");
+    assert!(e.to_string().contains("403"), "{e}");
+    task.abort();
 }

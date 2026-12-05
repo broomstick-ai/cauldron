@@ -732,6 +732,12 @@ pub struct Blockers {
     pub spawning: usize,
     /// WS requests being served.
     pub requests: usize,
+    /// **LOCAL TURNS EXECUTING**. Unlike a Claude turn, a local
+    /// turn does NOT survive a restart: its `llama-server` runs behind a guard
+    /// on a pipe from this process and stops when the process goes. So a drain
+    /// keeps the server — by not exiting — until the local turn finishes or
+    /// the drain deadline passes, and a self-update waits for it.
+    pub local: usize,
 }
 
 impl Blockers {
@@ -747,13 +753,13 @@ impl Blockers {
     /// The one state that cannot survive an `execv` is a child that has been
     /// spawned and not yet recorded, and that is `spawning`.
     pub fn quiet(&self) -> bool {
-        self.spawning == 0 && self.requests == 0
+        self.spawning == 0 && self.requests == 0 && self.local == 0
     }
     pub fn describe(&self) -> String {
         format!(
-            "{} turn(s) spawning, {} request(s) in flight ({} turn(s) executing, which do not \
-             block a restart)",
-            self.spawning, self.requests, self.turns
+            "{} turn(s) spawning, {} request(s) in flight, {} local turn(s) executing ({} turn(s) \
+             executing, which do not block a restart)",
+            self.spawning, self.requests, self.local, self.turns
         )
     }
 
@@ -785,6 +791,7 @@ impl Blockers {
                 "turns": self.turns,
                 "spawning": self.spawning,
                 "requests": self.requests,
+                "local": self.local,
             }),
         );
         m
@@ -1168,6 +1175,8 @@ struct GateInner {
     /// `upsert_running_turn`. THIS is the counter the quiet condition reads.
     spawning: usize,
     requests: usize,
+    /// Outstanding [`LocalTurnPermit`]s: local turns executing.
+    local: usize,
     /// **A DRAIN, AND WHEN IT BEGAN** (R9.C7c, gap C-7). `Some` while an
     /// outside restarter (cauldron, re-pinning this service) has asked this
     /// process to stop STARTING turns so the ones running can finish before it
@@ -1309,6 +1318,7 @@ impl UpdateGate {
                 held_at: None,
                 turns: 0,
                 spawning: 0,
+                local: 0,
                 requests: 0,
                 draining_since: None,
                 turn_threads: std::collections::BTreeMap::new(),
@@ -1616,6 +1626,7 @@ impl UpdateGate {
             turns: g.turns,
             spawning: g.spawning,
             requests: g.requests,
+            local: g.local,
         }
     }
 
@@ -1751,6 +1762,7 @@ impl UpdateGate {
         if g.admitting
             && g.spawning == 0
             && g.requests == 0
+            && g.local == 0
             && self.armed_flag.load(Ordering::SeqCst)
         {
             g.admitting = false;
@@ -1803,6 +1815,22 @@ impl UpdateGate {
         self.after_release(held);
     }
 
+    /// **A LOCAL TURN IS EXECUTING**: held by `run_once` for the
+    /// whole of a local turn. Never refused, like [`Self::enter_spawn`].
+    pub fn enter_local(self: &Arc<Self>) -> LocalTurnPermit {
+        self.lock().local += 1;
+        LocalTurnPermit { gate: self.clone() }
+    }
+
+    fn release_local(&self) {
+        let held = {
+            let mut g = self.lock();
+            g.local = g.local.saturating_sub(1);
+            self.consider_hold(&mut g)
+        };
+        self.after_release(held);
+    }
+
     fn release_request(&self) {
         let held = {
             let mut g = self.lock();
@@ -1838,6 +1866,7 @@ impl UpdateGate {
             turns: g.turns,
             spawning: g.spawning,
             requests: g.requests,
+            local: g.local,
         };
         if !blockers.quiet() {
             // A window HELD at a zero-crossing that has since been broken —
@@ -2747,6 +2776,17 @@ impl Drop for SpawnPermit {
     }
 }
 
+/// A permit held for the whole of one LOCAL turn.
+pub struct LocalTurnPermit {
+    gate: Arc<UpdateGate>,
+}
+
+impl Drop for LocalTurnPermit {
+    fn drop(&mut self) {
+        self.gate.release_local();
+    }
+}
+
 /// A permit for one WS request being served.
 pub struct RequestPermit {
     gate: Arc<UpdateGate>,
@@ -2949,7 +2989,7 @@ mod tests {
     /// running turn is quiet-but-not-idle, a spawn is neither, nothing is both.
     #[test]
     fn r9c7_restart_gate_idle_waits_for_turns_and_quiet_does_not() {
-        let b = |turns, spawning, requests| Blockers { turns, spawning, requests };
+        let b = |turns, spawning, requests| Blockers { turns, spawning, requests, local: 0 };
         let gate = |x: Blockers| x.health_extras()["restart_gate"].clone();
         let running = gate(b(1, 0, 0));
         assert_eq!((running["quiet"].as_bool(), running["idle"].as_bool()), (Some(true), Some(false)), "{running}");

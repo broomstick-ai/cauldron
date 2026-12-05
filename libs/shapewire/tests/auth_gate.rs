@@ -670,3 +670,161 @@ async fn a_subscribe_stating_a_different_consumer_than_auth_is_malformed() {
 // ── RV1.S1e: the door's request round trip, timed (`#[ignore]`d bench) ───────
 #[path = "auth_gate_latency/mod.rs"]
 mod latency;
+
+/// **No web page may drive a chassis door.** A websocket upgrade carrying
+/// `Origin` (every browser sends one) or a `Host` that names a domain (a page
+/// that rebound its own name to 127.0.0.1) is refused 403 before any frame;
+/// a native client (no Origin, a loopback Host) is welcomed.
+#[tokio::test]
+async fn a_web_page_cannot_open_the_door() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let s = serve(Arc::new(Plain { id: identity("plain"), hub: Hub::new() })).await;
+    let url = format!("ws://{}/ws", s.addr);
+
+    let mut with_origin = url.clone().into_client_request().unwrap();
+    with_origin.headers_mut().insert("Origin", "http://127.0.0.1:8000".parse().unwrap());
+    let e = tokio_tungstenite::connect_async(with_origin).await.expect_err("an Origin is refused");
+    assert!(format!("{e}").contains("403"), "{e}");
+
+    let mut rebound = url.clone().into_client_request().unwrap();
+    rebound.headers_mut().insert("Host", "attacker.example:80".parse().unwrap());
+    let e = tokio_tungstenite::connect_async(rebound).await.expect_err("a domain Host is refused");
+    assert!(format!("{e}").contains("403"), "{e}");
+
+    let mut local = url.clone().into_client_request().unwrap();
+    local.headers_mut().insert("Host", format!("localhost:{}", s.addr.port()).parse().unwrap());
+    let (_ws, _) = tokio_tungstenite::connect_async(local).await.expect("localhost is a native client's Host");
+    let (_c, welcome) = Client::connect(&s).await;
+    assert_eq!(welcome["type"], "welcome");
+
+    assert!(shapewire::server::host_is_local_literal("[::1]:3653"));
+    assert!(shapewire::server::host_is_local_literal("127.0.0.1"));
+    assert!(!shapewire::server::host_is_local_literal("evil.example"));
+    assert!(!shapewire::server::host_is_local_literal("localhost.evil.example:1"));
+}
+
+// ── The door key proved, not sent (challenge-response v2) ────────────────────
+
+/// `Plain`'s twin on a [`Door::Proof`] door — what threads is now.
+struct Proving {
+    id: Identity,
+    hub: Hub<Ev>,
+}
+
+impl Producer for Proving {
+    type Input = Ev;
+    type Stream = NoStream;
+    type Control = NoControl;
+    fn identity(&self) -> &Identity {
+        &self.id
+    }
+    fn hub(&self) -> &Hub<Ev> {
+        &self.hub
+    }
+    fn secret(&self) -> Option<String> {
+        Some(SECRET.into())
+    }
+    fn names(&self) -> &'static [&'static str] {
+        &["caller/get"]
+    }
+    fn handle<'a>(&'a self, _: &'a str, _: Value) -> BoxFut<'a, Result<Value, Refusal>> {
+        Box::pin(async { Ok(json!({ "via": "handle" })) })
+    }
+    fn connect(&self, _: ConnId) -> (NoStream, NoControl) {
+        (NoStream, NoControl)
+    }
+    fn door(&self) -> shapewire::server::Door {
+        shapewire::server::Door::Proof
+    }
+}
+
+fn proving() -> Arc<Proving> {
+    Arc::new(Proving { id: identity("proving"), hub: Hub::new() })
+}
+
+/// **THE WHOLE v2 EXCHANGE OVER THE REAL DOOR.** The welcome carries a fresh
+/// challenge per connection; a proof under the key is admitted with a
+/// `server_mac` the client accepts, and requests then work; a proof under
+/// another key is refused and the socket closed; a proof replayed onto a
+/// second connection (another server nonce) is refused; a plain secret — the
+/// right one — is refused with the sentence that says the client is older.
+#[tokio::test]
+async fn a_proof_door_admits_the_key_holder_and_proves_itself_back() {
+    use shapewire::door::{respond, Answer, Challenge};
+    let s = serve(proving()).await;
+
+    let (mut c, welcome) = Client::connect(&s).await;
+    assert_eq!(welcome["auth_required"], true);
+    assert!(welcome.get("bearer").is_none());
+    let ch: Challenge = serde_json::from_value(welcome["challenge"].clone()).unwrap();
+    assert!(ch.is_v2(), "{welcome}");
+    let answer = respond(&welcome, Some(SECRET)).unwrap().unwrap();
+    let frame = answer.auth_frame(json!({"consumer": consumer()}));
+    assert!(!frame.to_string().contains(SECRET));
+    c.send(frame.clone()).await;
+    let ack = c.json().await.expect("an ack");
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert!(ack["bearer"].is_string());
+    answer.check_ack(&ack).expect("the daemon proved it holds the key");
+    assert_eq!(c.call("r1").await["payload"]["via"], "handle");
+
+    // Another connection gets another nonce; the first proof does not answer it.
+    let (mut c2, welcome2) = Client::connect(&s).await;
+    assert_ne!(welcome2["challenge"]["server_nonce"], welcome["challenge"]["server_nonce"]);
+    c2.send(frame).await;
+    let ack2 = c2.json().await.expect("an ack");
+    assert_eq!(ack2["ok"], false, "a replayed proof must be refused: {ack2}");
+    assert!(ack2.get("server_mac").is_none());
+    c2.closed().await;
+
+    // A proof under another key.
+    let (mut c3, welcome3) = Client::connect(&s).await;
+    let ch3: Challenge = serde_json::from_value(welcome3["challenge"].clone()).unwrap();
+    c3.send(Answer::new("a guess", &ch3).unwrap().auth_frame(json!({}))).await;
+    assert_eq!(c3.json().await.expect("an ack")["ok"], false);
+    c3.closed().await;
+
+    // The right key, in plain form: refused, and the sentence says why.
+    let (mut c4, _) = Client::connect(&s).await;
+    c4.send(json!({"type":"auth","secret":SECRET})).await;
+    let ack4 = c4.json().await.expect("an ack");
+    assert_eq!(ack4["ok"], false);
+    assert_eq!(ack4["error"]["message"], shapewire::server::PLAIN_SECRET_REFUSED, "{ack4}");
+    c4.closed().await;
+
+    // VERSIONED: the welcome lists the methods it takes, and the proof's
+    // frame names its method.
+    assert_eq!(welcome["auth_methods"], json!([shapewire::door::METHOD_PROOF]), "{welcome}");
+    assert_eq!(answer.auth_frame(json!({}))["method"], shapewire::door::METHOD_PROOF);
+    // A method this door does not take is refused like a wrong key, even
+    // beside a good proof; so is `key` on a proof-only door.
+    for m in ["proof-v9", shapewire::door::METHOD_KEY] {
+        let (mut c5, welcome5) = Client::connect(&s).await;
+        let mut f = respond(&welcome5, Some(SECRET)).unwrap().unwrap().auth_frame(json!({}));
+        f["method"] = json!(m);
+        c5.send(f).await;
+        let ack5 = c5.json().await.expect("an ack");
+        assert_eq!(ack5["ok"], false, "{m}: {ack5}");
+        assert!(ack5.get("server_mac").is_none());
+        c5.closed().await;
+    }
+    // A client holds its key back from a door that lists only methods it
+    // does not know.
+    let mut w = welcome.clone();
+    w["auth_methods"] = json!(["proof-v9"]);
+    assert!(respond(&w, Some(SECRET)).is_err());
+}
+
+/// **A PLAIN DOOR SENDS THE WELCOME IT ALWAYS SENT** — no `challenge` key —
+/// and an `auth_ack` with no `server_mac`.
+#[tokio::test]
+async fn a_plain_door_offers_no_challenge() {
+    let s = serve(Arc::new(Plain { id: identity("plain"), hub: Hub::new() })).await;
+    let (mut c, welcome) = Client::connect(&s).await;
+    assert!(welcome.get("challenge").is_none(), "{welcome}");
+    assert!(welcome.get("auth_methods").is_none(), "{welcome}");
+    c.send(json!({"type":"auth","secret":SECRET})).await;
+    let ack = c.json().await.unwrap();
+    assert_eq!(ack["ok"], true);
+    assert!(ack.get("server_mac").is_none());
+}

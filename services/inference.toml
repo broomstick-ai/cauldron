@@ -19,7 +19,12 @@
 #   fixed allowance) is over the budget (64 GiB unless the settings say
 #   otherwise) is refused, with the arithmetic.
 # * Loopback only: its seam and its child listen on 127.0.0.1; the child
-#   answers only a key minted for each load. No tools, ever.
+#   answers only a key minted for each load. A completion offers the model
+#   no tools.
+# * Leases: the threads daemon leases a loaded model for a local thread's
+#   turn (`LEASE`, `RENEW`, `RELEASE`) and runs the `claude` CLI against the
+#   child's loopback endpoint with its key. A leased model is never unloaded
+#   for idleness or swapped for another; a lease not renewed expires.
 # * Its files live in `data/<env>/inference/`: `door.secret` (0600, minted at
 #   every start; ripples and `cauldron inference` read it), `models.json`
 #   (the registered models), `config.toml` (optional settings, by hand),

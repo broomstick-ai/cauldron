@@ -299,7 +299,11 @@ impl Door {
         let mut first = text.lines().next().unwrap_or("").split_whitespace();
         let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
         let path = target.split('?').next().unwrap_or("");
-        let (code, body) = if method == "GET" && path == "/health" {
+        let (code, body) = if let Some(why) = browser_refusal(&text) {
+            // The chassis's own browser refusal: a web page (any Origin) or a
+            // rebinding name (a dotted non-IP Host) reads nothing here either.
+            (403, json!({ "status": "forbidden", "why": why }))
+        } else if method == "GET" && path == "/health" {
             self.answer()
         } else {
             (404, json!({ "status": "not_found", "why": "the health door answers GET /health only" }))
@@ -307,6 +311,7 @@ impl Door {
         let body = body.to_string();
         let reason = match code {
             200 => "OK",
+            403 => "Forbidden",
             404 => "Not Found",
             503 => "Service Unavailable",
             _ => "",
@@ -318,6 +323,29 @@ impl Door {
         let _ = s.write_all(resp.as_bytes());
         let _ = s.flush();
     }
+}
+
+/// **THE CHASSIS'S BROWSER REFUSAL, ON THIS DOOR'S RAW REQUEST**
+/// (`shapewire::server::browser_refusal`): the request's header lines are read
+/// into a header map and asked the same question the chassis asks, so the two
+/// doors on one port cannot disagree about what a web page is. `Some(why)` =
+/// 403.
+pub fn browser_refusal(request: &str) -> Option<&'static str> {
+    let mut headers = axum::http::HeaderMap::new();
+    for line in request.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if let (Ok(n), Ok(v)) = (
+            axum::http::HeaderName::from_bytes(name.trim().as_bytes()),
+            axum::http::HeaderValue::from_str(value.trim()),
+        ) {
+            headers.append(n, v);
+        }
+    }
+    shapewire::server::browser_refusal(&headers)
 }
 
 /// The verdict the chassis `/health` gives once the chassis is built — the
@@ -362,4 +390,40 @@ pub fn ready_answer(
         }
     }
     (code, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(addr: SocketAddr, headers: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "GET /health HTTP/1.1\r\n{headers}Connection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (code, out)
+    }
+
+    /// **L1: THE HEALTH DOOR REFUSES A BROWSER AS THE CHASSIS DOES.** Any
+    /// Origin and a dotted non-IP Host are 403 with nothing of the body; an IP
+    /// literal, `localhost` and a single label still read it.
+    #[test]
+    fn the_health_door_refuses_web_pages_and_rebinding_names() {
+        let door = Door::start("[::1]:0".parse().unwrap(), Duration::from_secs(30))
+            .or_else(|_| Door::start("127.0.0.1:0".parse().unwrap(), Duration::from_secs(30)))
+            .unwrap();
+        let a = door.addr();
+        for refused in ["Host: evil.example.com\r\n", "Origin: http://evil.com\r\n", "Host: [::1]\r\nOrigin: null\r\n"] {
+            let (code, body) = get(a, refused);
+            assert_eq!(code, 403, "{refused:?}: {body}");
+            assert!(!body.contains("restart_gate") && !body.contains("runtime_lag_ms"), "{body}");
+        }
+        for allowed in ["", "Host: [::1]:9\r\n", "Host: 127.0.0.1:9\r\n", "Host: localhost:9\r\n", "Host: x\r\n"] {
+            let (code, body) = get(a, allowed);
+            assert_ne!(code, 403, "{allowed:?}: {body}");
+            assert!(body.contains("runtime_lag_ms"), "{allowed:?}: {body}");
+        }
+    }
 }

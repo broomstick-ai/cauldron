@@ -70,6 +70,7 @@
 //! supervisor process. See [`verb_status`].
 
 mod bundle;
+mod keychain;
 // The `--seed` hook `cauldrons::create_seeded` calls; refuses here.
 mod cauldron_seed;
 // `cauldron create | list | rename | remove`.
@@ -116,6 +117,7 @@ mod envs;
 mod gc;
 mod jobs;
 mod launchd;
+mod local_guard;
 mod logrotate;
 
 use std::io::Write;
@@ -162,7 +164,7 @@ const VERBS: &[(&str, &str)] = &[
     ("mcp", "the MCP door: grant | revoke | grants | status | stdio (`mcp help`)"),
     ("ripples", "a dump into knowledge-graph records: run | status | eval | on | off | review | approve | reject (`ripples help`)"),
     ("owner-acts", "who may act for the owner without a terminal: open | terminal | unset | show (`owner-acts help`)"),
-    ("inference", "local models on this machine: models add | list | remove, status, unload (`inference help`)"),
+    ("inference", "local inference on this machine and its models: models add | list | remove, status, unload (`inference help`)"),
 ];
 
 const USAGE: &str = "\
@@ -235,6 +237,12 @@ cauldron — the Cauldron entry point
                                      `daemon` in a non-prod environment runs from it
     cauldron restart <service>       stop it and relaunch it on the pinned version
     cauldron start  [service]        launch into this environment
+    cauldron pin|start|restart threads ... --allow-downgrade
+                                     launch a threads build older than local threads
+                                     and the door key although this store has either
+                                     (refused without it); writes
+                                     data/<env>/allow-downgrade.threads, which the
+                                     holder honours too; every such launch is logged
     cauldron stop   [service]        stop in this environment
     cauldron down   [--supervised]   stop this environment's holder AND its services;
                                      data, pins and declarations stay (`daemon`
@@ -443,6 +451,7 @@ fn run() -> Result<i32> {
         Some("ripples") => ripples::verb_ripples(&argv[1..]),
         Some("owner-acts") => owner_acts::verb_owner_acts(&argv[1..]),
         Some("inference") => inference::verb_inference(&argv[1..]),
+        Some("local-threads") => local_guard::verb_local_threads(&argv[1..]),
         Some("create") => cauldrons::verb_create(&argv[1..]),
         Some("list") | Some("ls") => cauldrons::verb_list(&argv[1..]),
         Some("rename") => cauldrons::verb_rename(&argv[1..]),
@@ -769,6 +778,10 @@ struct Opts {
     /// already there. Refused without it, because the snapshot is the contract
     /// a pinned version launches under and replacing it is a cut-over act.
     force: bool,
+    /// `pin|start|restart threads --allow-downgrade`: write the override that
+    /// lets a `threads` build older than local threads and the door key be
+    /// launched over a store that has either (`local_guard`). Logged.
+    allow_downgrade: bool,
     services: Vec<String>,
 }
 
@@ -785,6 +798,7 @@ fn parse(args: &[String]) -> Result<Opts> {
         test_env: None,
         snapshot_declaration: false,
         force: false,
+        allow_downgrade: false,
         services: Vec::new(),
     };
     let mut i = 0;
@@ -803,6 +817,7 @@ fn parse(args: &[String]) -> Result<Opts> {
             s if s.starts_with("--artifact=") => o.artifact = Some(s["--artifact=".len()..].to_string()),
             "--snapshot-declaration" => o.snapshot_declaration = true,
             "--force" => o.force = true,
+            "--allow-downgrade" => o.allow_downgrade = true,
             "--test-env" => {
                 // Two-token form. A flag that takes a value and finds none is
                 // an error, never an empty value: `--test-env` with nothing
@@ -2918,6 +2933,12 @@ fn test_one(here: &Environment, test: &Environment, d: &Declaration, o: &Opts) -
     // Through the same resolver every launch uses, so the test runs the build
     // under the declaration the build carries — which `build_one` just wrote.
     let l = resolve_launch(test, &m, &d.name)?;
+    // This path reaches `start_one` without `launch_for_daemon`, so the
+    // downgrade guard is asked here too (`local_guard`).
+    if d.name == "threads" {
+        let bin = test.build_dir(&d.name, &l.label).join(&l.decl.build()?.bin);
+        local_guard::check(test, local_guard::Act::Launch, &l.label, &bin)?;
+    }
     let seam = start_one(test, &l)?;
     println!(
         "cauldron: `{}` came up in `{}` at {} (pid {}, commit {})",
@@ -3279,6 +3300,22 @@ pub(crate) fn launch_for_daemon(
     if let Some(mg) = &d.migration {
         bail!("{}", mg.refusal(&d.name));
     }
+    // ── A `threads` BUILD OLDER THAN LOCAL THREADS AND THE DOOR KEY IS NOT
+    // LAUNCHED over a store that has either (`local_guard`), however its label
+    // reached `env.toml` — `pin`, `rollback`, or a hand edit of the file.
+    // This is the one place every launch path passes, so it is the one check
+    // that cannot be gone around; the refusal is `local_guard::Refused`, which
+    // the daemon parks on instead of counting it as a failed start.
+    let downgrade_note = if d.name == "threads" {
+        let bin = env.build_dir(&d.name, &l.label).join(&d.build()?.bin);
+        let note = local_guard::check(env, local_guard::Act::Launch, &l.label, &bin)?;
+        if let Some(n) = &note {
+            eprintln!("cauldron: {n}");
+        }
+        Some((bin, note))
+    } else {
+        None
+    };
     // ── C-1: NEVER A SECOND INSTANCE WHILE THE OLD PID LIVES ─────────────
     //
     // Every launch path funnels through here, and the bind check in
@@ -3360,6 +3397,14 @@ pub(crate) fn launch_for_daemon(
         if seam.has_boot_token() { "present" } else { "EMPTY — this binary cannot echo one" },
         l.source.describe()
     );
+    if let Some((bin, note)) = &downgrade_note {
+        // The override is LOGGED where launches are: this record, as well as
+        // the line on stderr above. And a build with local support spends it.
+        if let Some(n) = note {
+            rec.detail.push_str(&format!("; {n}"));
+        }
+        local_guard::launched(env, bin);
+    }
     if let Err(e) = supervisions::append(&env.data_root, &rec) {
         eprintln!(
             "cauldron: {}",
@@ -3470,6 +3515,7 @@ fn launch_hosted(env: &Environment, l: &Launchable) -> Result<Seam> {
         .env("CAULDRON_DATA_ROOT", &env.data_root)
         .env("CAULDRON_SERVICE_DATA_DIR", &data_dir)
         .env("CAULDRON_SEAMS", env.seams())
+        .env("CAULDRON_TRUSTED_DIRS", env::decl::trusted_dirs_env(&env.root))
         .env("CAULDRON_VERSION", &label)
         .env("CAULDRON_COMMIT", &rec.commit)
         .env("CAULDRON_DIRTY", if rec.dirty { "1" } else { "0" })
@@ -3663,6 +3709,22 @@ fn expand_hosted(v: &str, addr: &str) -> String {
     v.replace("${CAULDRON_HOSTED_ADDR}", addr).replace("${CAULDRON_HOSTED_PORT}", hosted_port(addr))
 }
 
+/// **`start|restart threads --allow-downgrade`**: write the downgrade
+/// override (`local_guard`) for the build `threads`' pin resolves to, before
+/// anything is launched or asked of the holder — which reads the same file.
+fn allow_downgrade_of_pin(env: &Environment, o: &Opts, decls: &[Declaration], verb: &str) -> Result<()> {
+    if !o.allow_downgrade {
+        return Ok(());
+    }
+    if !decls.iter().any(|d| d.name == "threads") {
+        bail!("`--allow-downgrade` is for `threads` only: name it (`cauldron {verb} threads --allow-downgrade`)");
+    }
+    let m = Manifest::load(&env.manifest())?;
+    let l = resolve_launch(env, &m, "threads")?;
+    local_guard::allow(env, &l.label, &format!("cauldron {verb} threads --allow-downgrade"))?;
+    Ok(())
+}
+
 /// **`cauldron restart <service>`** — stop it and launch it on the pinned
 /// version.
 ///
@@ -3677,10 +3739,24 @@ fn verb_restart(args: &[String]) -> Result<i32> {
     let env = Environment::resolve()?;
     println!("{}", env.banner());
     let decls = pinned_targets(&env, &o.services, "restart")?;
+    allow_downgrade_of_pin(&env, &o, &decls, "restart")?;
     match held_by_a_daemon(&env)? {
         Some(addr) => {
+            let holder = if o.allow_downgrade { holder_status(&env) } else { None };
             for d in &decls {
-                let reply = ask_supervisor(&addr, &format!("RESTART {}", d.name))?;
+                // `local_guard`: a service the holder PARKED on a refused
+                // downgrade is relaunched by its next pass now that the
+                // override names the build; a RESTART on top would launch it
+                // twice.
+                if holder_row(holder.as_ref(), &d.name).is_some_and(|r| r["parked_by"] == "downgrade") {
+                    println!(
+                        "cauldron: `{}` is PARKED in `{}` on a refused downgrade; the holder at {addr} launches it on \
+                         its next pass, now that the override names that build",
+                        d.name, env.name
+                    );
+                    continue;
+                }
+                let reply = ask_supervisor_keyed(&env, &addr, "RESTART", &d.name)?;
                 println!(
                     "cauldron: environment `{}` is HELD by a supervisor at {addr}; asked it to \
                      restart `{}` -> {reply}",
@@ -3703,6 +3779,18 @@ fn verb_restart(args: &[String]) -> Result<i32> {
             let m = Manifest::load(&env.manifest())?;
             let mut failed = false;
             for d in &decls {
+                // A LAUNCH THE DOWNGRADE GUARD WILL REFUSE IS REFUSED BEFORE THE
+                // STOP, so the build that is running stays up (`local_guard`).
+                if d.name == "threads" {
+                    if let Err(e) = resolve_launch(&env, &m, &d.name).and_then(|l| {
+                        let bin = env.build_dir(&d.name, &l.label).join(&l.decl.build()?.bin);
+                        local_guard::check(&env, local_guard::Act::Launch, &l.label, &bin)
+                    }) {
+                        eprintln!("cauldron: restart {} failed: {e:#}", d.name);
+                        failed = true;
+                        continue;
+                    }
+                }
                 let table = Table::load(&env.name, &env.data_root, &env.seams())?;
                 if let Some(seam) = table.seams.get(&d.name) {
                     let v = seams::probe(seam);
@@ -3764,6 +3852,25 @@ fn held_by_a_daemon(env: &Environment) -> Result<Option<String>> {
 }
 
 /// One line to the supervisor's seam, one line back.
+/// **A COMMAND TO THE SUPERVISOR CARRIES ITS KEY.** `STOP` and `RESTART` are
+/// answered only with the key the holding daemon minted at its start
+/// (`data/<env>/supervisor.secret`, 0600) as their first word, so a process
+/// that cannot read this user's private files cannot stop or restart a
+/// service. A holder older than this release reads the key as part of the
+/// service name and answers that no such service is hosted; then the word
+/// is asked again without it.
+fn ask_supervisor_keyed(env: &Environment, addr: &str, verb: &str, service: &str) -> Result<String> {
+    let path = env::door_keys::supervisor_key_path(env);
+    let Some(key) = env::door_keys::read(&path) else {
+        return ask_supervisor(addr, &format!("{verb} {service}"));
+    };
+    let reply = ask_supervisor(addr, &format!("{verb} {key} {service}"))?;
+    if reply.starts_with("ERR `") && reply.contains(&key) {
+        return ask_supervisor(addr, &format!("{verb} {service}"));
+    }
+    Ok(reply)
+}
+
 fn ask_supervisor(addr: &str, line: &str) -> Result<String> {
     use std::io::BufRead;
     let sa: std::net::SocketAddr = addr.parse()?;
@@ -3996,6 +4103,24 @@ fn repin_wait(
         let age = secs_since_epoch().saturating_sub(since);
         let why = dfr["why"].as_str().unwrap_or("?").to_string();
         let kind = dfr["kind"].as_str().unwrap_or("?").to_string();
+        if kind == "refused" {
+            // `local_guard`: not a wait for a quiet moment — the re-pin is
+            // REFUSED, the running build stays up, and a restart is refused too.
+            let line = format!(
+                "re-pin to {repin} REFUSED since {} (for {}): {why}. The running build stays up; \
+                 `cauldron restart {} --allow-downgrade` launches {repin} anyway (logged)",
+                jobs::utc_iso(since),
+                span_words(age),
+                r.service
+            );
+            return Some((
+                line,
+                serde_json::json!({
+                    "repin_to": repin, "waiting": why, "waiting_kind": kind,
+                    "waiting_since": since, "waiting_secs": age,
+                }),
+            ));
+        }
         let reason = match kind.as_str() {
             "busy" => format!(
                 "busy ({why}) and its running build has no drain door, so the daemon will not \
@@ -4061,6 +4186,12 @@ fn parked_wait(held: Option<&serde_json::Value>) -> Option<(String, serde_json::
         "stop" => format!(
             "PARKED: stopped by request, waiting for `cauldron restart {service}` (a pin does not \
              revive a stopped service)"
+        ),
+        "downgrade" => format!(
+            "PARKED: the launch of {} was REFUSED and is not retried — {}. Waiting for a `cauldron \
+             pin` to a build with local support, or `cauldron restart {service} --allow-downgrade`",
+            on.unwrap_or("?"),
+            row["refused"].as_str().and_then(|r| r.lines().next()).unwrap_or("?")
         ),
         _ => format!(
             "PARKED: the daemon gave up on {} after {} failed starts, waiting for a `cauldron \
@@ -4351,6 +4482,16 @@ fn verb_pin(args: &[String]) -> Result<i32> {
     // that would have to refuse it, which has no idea who asked for it or when.
     if label != "latest" {
         let (_, rec) = decl::resolve_version(&env.builds_for(&service), &label, &env.name)?;
+        // A DOWNGRADE OF `threads` NEVER STRANDS A LOCAL THREAD OR REOPENS THE
+        // KEYLESS DOOR (`local_guard`) — unless asked for by name.
+        if service == "threads" {
+            if o.allow_downgrade {
+                local_guard::allow(&env, &rec.label, &format!("cauldron pin threads {} --allow-downgrade", rec.label))?;
+            }
+            local_guard::check_pin(&env, &rec.label)?;
+        } else if o.allow_downgrade {
+            bail!("`--allow-downgrade` is for `threads` only");
+        }
         println!(
             "cauldron: version {} of `{service}` is commit {} (profile {})",
             rec.label,
@@ -4602,6 +4743,12 @@ fn verb_rollback(args: &[String]) -> Result<i32> {
                 d.name
             )
         })?;
+        if d.name == "threads" {
+            if o.allow_downgrade {
+                local_guard::allow(&env, &rec.label, "cauldron rollback threads --allow-downgrade")?;
+            }
+            local_guard::check_pin(&env, &rec.label)?;
+        }
         m.set_version(&d.name, &prev);
         changed = true;
         println!(
@@ -4634,6 +4781,7 @@ fn verb_start(args: &[String]) -> Result<i32> {
     env.ensure_dirs()?;
     println!("{}", env.banner());
     let decls = pinned_targets(&env, &o.services, "start")?;
+    allow_downgrade_of_pin(&env, &o, &decls, "start")?;
 
     // ── `start` IN A HELD ENVIRONMENT IS A NO-OP THAT SAYS SO ────────────
     //
@@ -4892,6 +5040,7 @@ fn start_one(env: &Environment, l: &Launchable) -> Result<Seam> {
         .env("CAULDRON_DATA_ROOT", &env.data_root)
         .env("CAULDRON_SERVICE_DATA_DIR", &data_dir)
         .env("CAULDRON_SEAMS", env.seams())
+        .env("CAULDRON_TRUSTED_DIRS", env::decl::trusted_dirs_env(&env.root))
         .env("CAULDRON_BOOT_TOKEN", &token)
         .env("CAULDRON_VERSION", &label)
         // The version identity, handed to the service so that the seam IT
@@ -5233,7 +5382,7 @@ fn stop_through_holder(env: &Environment, addr: &str, decls: &[Declaration]) -> 
             .map(|seam| stop_grace(env, seam))
             .unwrap_or_else(|| Duration::from_secs(d.stop_grace_secs));
         let budget = held_stop_budget(m.supervisor.poll_secs, grace);
-        let reply = match ask_supervisor(addr, &format!("STOP {}", d.name)) {
+        let reply = match ask_supervisor_keyed(env, addr, "STOP", &d.name) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!(

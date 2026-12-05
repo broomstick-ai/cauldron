@@ -2321,7 +2321,7 @@ impl Shape<Input> for Threads {
                 row.queued.emit(at, *queued);
                 // `None` means the daemon does not know, so it writes nothing —
                 // an honest absence must not overwrite a placement we hold.
-                if let Some(a) = account {
+                if let Some(a) = account.as_ref().filter(|a| *a != crate::local::LOCAL_ACCOUNT) {
                     row.account.emit(at, Some(a.clone()));
                 }
             }
@@ -2381,7 +2381,7 @@ impl Shape<Input> for Threads {
                 tx.rows
                     .key(thread_id.clone())
                     .account
-                    .emit(at, account.clone());
+                    .emit(at, account.clone().filter(|a| a != crate::local::LOCAL_ACCOUNT));
             }
             Input::Fact(Fact::ThreadSeen {
                 thread_id,
@@ -2571,7 +2571,9 @@ impl Handles<ThreadRowRead> for ThreadManager {
         Hydration::Complete(vec![ThreadRowSnapshot {
             header: header_of(&row),
             settings: settings_of(&row),
-            account: row.account.clone(),
+            // A thread on local inference has no account (LM4): the store's
+            // placement token `local` is not published as one.
+            account: row.account.clone().filter(|a| a != crate::local::LOCAL_ACCOUNT),
             compaction: compaction_of(&row, range),
         }])
     }

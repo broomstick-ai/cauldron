@@ -182,3 +182,117 @@ fn n3i_b1_the_permissions_page_says_what_is_applied_and_what_is_not() {
         }
     }
 }
+
+// ── 0.1.18's rules on the Settings bar and the Permissions page ─────────────
+
+fn mouse_at(a: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+    // The live face draws a frame before every event.
+    rows(a);
+    a.handle(Event::Mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }));
+}
+
+/// Press at `x0`, drag along row `y` to `x1`, release there.
+fn drag_row(a: &mut App, y: u16, x0: u16, x1: u16) {
+    mouse_at(a, MouseEventKind::Down(MouseButton::Left), x0, y);
+    mouse_at(a, MouseEventKind::Drag(MouseButton::Left), (x0 + x1) / 2, y);
+    mouse_at(a, MouseEventKind::Drag(MouseButton::Left), x1, y);
+    mouse_at(a, MouseEventKind::Up(MouseButton::Left), x1, y);
+}
+
+fn click_at(a: &mut App, x: u16, y: u16) {
+    mouse_at(a, MouseEventKind::Down(MouseButton::Left), x, y);
+    mouse_at(a, MouseEventKind::Up(MouseButton::Left), x, y);
+}
+
+fn copies(a: &App) -> Vec<String> {
+    a.outbox.iter().filter_map(|o| if let tui::cauldron::app::Outbox::Copy(t) = o { Some(t.clone()) } else { None }).collect()
+}
+
+fn at(rows: &[String], needle: &str) -> (u16, u16) {
+    for (y, l) in rows.iter().enumerate() {
+        if let Some(b) = l.find(needle) {
+            return (l[..b].chars().count() as u16, y as u16);
+        }
+    }
+    panic!("`{needle}` is not drawn:\n{}", rows.join("\n"));
+}
+
+/// **Dragging across the Settings bar or a Permissions row selects and never
+/// acts** (0.1.18, #34). Dragged across the Settings bar's `Permissions`,
+/// the press is a selection: the tab stays, its text is sent with 0.1.18's
+/// notice. Dragged across the `This cauldron` band's head, the band stays
+/// open and no value changes; a click on each still acts (the tab switches,
+/// the band closes).
+#[test]
+fn a_drag_on_the_settings_bar_or_a_permissions_row_selects_and_never_acts() {
+    let root = scratch_root();
+    let mut a = open_in(&root, "prod");
+    a.set_ctab(CTab::Settings);
+    rows(&mut a);
+    let tab = a.hits.iter().find(|(r, h)| *h == Hit::CTab(CTab::Permissions) && r.y == 1).map(|(r, _)| *r).expect("the Settings bar's Permissions");
+    drag_row(&mut a, tab.y, tab.x, tab.x + tab.width - 1);
+    assert_eq!(a.ctab, CTab::Settings, "a drag over the Settings bar switched the tab");
+    let c = copies(&a);
+    assert_eq!(c.len(), 1, "{:?}", a.outbox);
+    assert!(c[0].contains("Permissions"), "{:?}", c[0]);
+    assert_eq!(a.notice.as_deref(), Some(format!("sending {} characters to the terminal's clipboard (OSC 52)", c[0].chars().count()).as_str()));
+    a.outbox.clear();
+    click_at(&mut a, tab.x + 1, tab.y);
+    assert_eq!(a.ctab, CTab::Permissions, "a click on the Settings bar did not switch");
+    assert!(copies(&a).is_empty(), "a click copied: {:?}", a.outbox);
+
+    // The Permissions page: the `This cauldron` band's head.
+    let before: Vec<Val> = CAULDRON_PERMISSION_KEYS.iter().chain(PERMISSION_KEYS).map(|k| mode(&a, k)).collect();
+    let r = rows(&mut a);
+    let (x, y) = at(&r, "This cauldron \u{b7} prod");
+    let open_below = |r: &[String]| r.get(y as usize + 1).is_some_and(|l| l.contains("permission mode"));
+    assert!(open_below(&r), "the band is not open:\n{}", r.join("\n"));
+    drag_row(&mut a, y, x, x + 20);
+    assert!(a.modal.is_none(), "a drag raised {:?}", a.modal);
+    assert!(open_below(&rows(&mut a)), "a drag over the band's head closed it");
+    // And across a value: the cauldron's permission mode row.
+    let (vx, vy) = at(&rows(&mut a)[y as usize + 1..], "bypass");
+    drag_row(&mut a, y + 1 + vy, vx, vx + 30);
+    assert!(a.modal.is_none(), "a drag over a value raised {:?}", a.modal);
+    let after: Vec<Val> = CAULDRON_PERMISSION_KEYS.iter().chain(PERMISSION_KEYS).map(|k| mode(&a, k)).collect();
+    assert_eq!(before, after, "a drag changed a permission");
+    assert_eq!(copies(&a).len(), 2, "{:?}", a.outbox);
+    a.outbox.clear();
+    click_at(&mut a, x + 2, y);
+    assert!(!open_below(&rows(&mut a)), "a click on the band's head did not close it");
+}
+
+/// **A ROLE'S MODEL LIST HOLDS ONE SOURCE'S MODELS**: with the
+/// source `auto` it offers Claude Code's models and no local one beside
+/// them; with the source local inference, its models and no Claude one.
+#[test]
+fn a_roles_model_list_never_puts_local_models_beside_claudes() {
+    // This build greys the Local inference page (Claude Code is the only
+    // inference source the page offers), so the values are the file's, as a
+    // later build or a hand edit leaves them.
+    let with = |pool: Option<&str>| {
+        let root = scratch_root();
+        let env = env_in(&root, "prod");
+        let dir = tui::cauldron::store::soup_dir(&env).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = String::from("[local]\nenabled = true\nmodels = [\"qwen\"]\n");
+        if let Some(p) = pool {
+            t.push_str(&format!("\n[roles.coordinator]\npool = \"{p}\"\n"));
+        }
+        std::fs::write(dir.join("settings.toml"), t).unwrap();
+        // The models registered for local inference (the daemon's source).
+        let inf = env.data_root.join("inference");
+        std::fs::create_dir_all(&inf).unwrap();
+        std::fs::write(inf.join("models.json"), r#"{"models":[{"name":"qwen","path":"/models/qwen.gguf"}]}"#).unwrap();
+        std::env::remove_var("TUI_LOCAL_MODELS");
+        let a = open_in(&root, "prod");
+        let role = Ctx { role: "coordinator".into(), ..Ctx::default() };
+        a.choices(&Bound::new("roles.{role}.model", role))
+    };
+    let auto = with(None);
+    assert!(auto.iter().any(|m| m == "opus"), "{auto:?}");
+    assert!(!auto.iter().any(|m| m == "qwen"), "a local model beside Claude's: {auto:?}");
+    let local = with(Some("local"));
+    assert!(local.iter().any(|m| m == "qwen"), "{local:?}");
+    assert!(!local.iter().any(|m| m == "opus"), "a Claude model under local inference: {local:?}");
+}

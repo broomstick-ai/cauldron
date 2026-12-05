@@ -1,4 +1,5 @@
-//! Daemon configuration — `~/.threads/config.toml`.
+//! Daemon configuration — `~/.threads/config.toml` (and, read on its own,
+//! `local.toml` beside it: the local-inference settings, see [`LocalSource`]).
 //!
 //! `threads` is a service, not a CLI: the `threads` binary with no args starts
 //! the daemon, reading this file. Everything is optional with boring defaults
@@ -69,6 +70,11 @@ pub struct Config {
     /// Env `THREADS_SECRET` takes precedence over the file value.
     #[serde(default)]
     pub secret: Option<String>,
+    /// **The door key this daemon minted** (`crate::door_key`), set by
+    /// `run_daemon` at boot when no secret is configured. Never read from or
+    /// written to `config.toml`.
+    #[serde(skip)]
+    pub door_key: Option<String>,
     /// Optional inline account seeds (name → CLAUDE_CONFIG_DIR; `""` = machine
     /// default). Merged into the `accounts.toml` registry on daemon open.
     #[serde(default)]
@@ -275,6 +281,22 @@ pub struct Config {
     /// login identity no longer matches.
     #[serde(default = "default_gauge_bar_pct")]
     pub gauge_bar_pct: f64,
+    /// **LOCAL INFERENCE** — the raw `[local]` table (`crate::local`). Kept
+    /// raw here and parsed by [`crate::local::LocalLane::new`], so a mistake in
+    /// it turns the local lane off with its reason instead of stopping the
+    /// daemon. Absent (and no `local.toml`): the lane is on with its
+    /// defaults, leasing from the inference service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<toml::Value>,
+    /// **`local.toml`, BESIDE THIS FILE — THE DOCUMENTED HOME OF `[local]`**.
+    /// Read by [`Config::load`] on its own, after this file,
+    /// so nothing in it can stop a boot: a syntax error, a bad key or an
+    /// unreadable file turns local inference OFF with the reason
+    /// ([`LocalSource::Broken`]). `None` when the config was not loaded from
+    /// a path (tests, `from_toml`). A daemon without local support never
+    /// reads it, so a rollback cannot be stopped by it either.
+    #[serde(skip)]
+    pub local_file: Option<LocalFile>,
     /// **WHICH APP IDS ARE FACES** — replaces the compiled
     /// [`crate::settings::FACE_APPS`] for the recents window
     /// (`threads/recent-updates`), so a new face, or a renamed app id, is
@@ -283,6 +305,89 @@ pub struct Config {
     /// load: a daemon that admits no face would empty every face's recents.
     #[serde(default)]
     pub face_apps: Option<Vec<String>>,
+}
+
+/// The file name of the local-inference settings, beside `config.toml`.
+pub const LOCAL_FILE_NAME: &str = "local.toml";
+
+/// What [`Config::load`] found in `local.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalFile {
+    /// Where it was looked for.
+    pub path: PathBuf,
+    /// `Ok(None)`: no such file. `Ok(Some(table))`: its `[local]` table.
+    /// `Err(why)`: it exists and cannot be used (syntax, shape, read error).
+    pub table: std::result::Result<Option<toml::Value>, String>,
+}
+
+/// **WHERE THE LOCAL-INFERENCE SETTINGS COME FROM**, decided once.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalSource {
+    /// Neither file configures local inference: no local account, no lane,
+    /// no `/health` key — exactly a daemon with the feature absent.
+    Absent,
+    /// A `[local]` table, and the file it came from (for the logs).
+    Table { table: toml::Value, source: String },
+    /// `local.toml` exists and cannot be used: local inference is OFF with
+    /// this reason, and the boot goes on.
+    Broken { source: String, why: String },
+}
+
+impl LocalSource {
+    /// One line for logs, `--self-check` and `local-threads`.
+    pub fn describe(&self) -> String {
+        match self {
+            LocalSource::Absent => "local inference: on, with its defaults (no local.toml): threads on local inference lease their model from the environment's inference service".into(),
+            LocalSource::Table { source, table } => match crate::local::LocalConfig::from_value(table) {
+                Ok(c) => format!(
+                    "local inference: configured in {source} (endpoint {}, models {})",
+                    c.endpoint,
+                    if c.models.is_empty() && c.is_inference() {
+                        "the inference service's registered ones".to_string()
+                    } else {
+                        c.models.keys().cloned().collect::<Vec<_>>().join(", ")
+                    }
+                ),
+                Err(why) => format!("local inference: OFF — {source}: {why}"),
+            },
+            LocalSource::Broken { source, why } => format!("local inference: OFF — {source}: {why}"),
+        }
+    }
+}
+
+/// Read `local.toml` at `path` (never fails: a problem is the `Err` arm).
+///
+/// The file holds the `[local]` table and nothing else, exactly as it was
+/// written in `config.toml`, so it can be moved there verbatim.
+pub fn read_local_file(path: &std::path::Path) -> LocalFile {
+    let table = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+        Ok(text) => parse_local_file(&text),
+    };
+    LocalFile { path: path.to_path_buf(), table }
+}
+
+/// Parse the text of `local.toml`: one `[local]` table, nothing else.
+pub fn parse_local_file(text: &str) -> std::result::Result<Option<toml::Value>, String> {
+    let v: toml::Value = toml::from_str(text).map_err(|e| e.to_string().trim_end().to_string())?;
+    let Some(top) = v.as_table() else {
+        return Err("not a TOML table".into());
+    };
+    if top.is_empty() {
+        // An empty file is the same as no file.
+        return Ok(None);
+    }
+    if let Some(k) = top.keys().find(|k| k.as_str() != "local") {
+        return Err(format!(
+            "unexpected top-level key `{k}`: this file holds only the [local] table \
+             (put the settings under [local] and [local.models.<name>])"
+        ));
+    }
+    match &top["local"] {
+        t @ toml::Value::Table(_) => Ok(Some(t.clone())),
+        _ => Err("`local` must be a table ([local])".into()),
+    }
 }
 
 /// 3600 — the IDLE cadence, one whole-pool sweep an hour. Justified in full on
@@ -354,6 +459,7 @@ impl Default for Config {
             data_dir: None,
             claude_bin: None,
             secret: None,
+            door_key: None,
             accounts: BTreeMap::new(),
             probe_interval_secs: default_probe_interval(),
             probe_interval_busy_secs: default_probe_interval_busy(),
@@ -364,6 +470,8 @@ impl Default for Config {
             // OFF: the repaired liveness accounting is observed, not acted on.
             turn_end_waits_for_subagents: false,
             gauge_bar_pct: default_gauge_bar_pct(),
+            local: None,
+            local_file: None,
             face_apps: None,
         }
     }
@@ -409,10 +517,44 @@ impl Config {
     /// empty config" answer the same, which is the only defensible reading, and
     /// `Default` keeps its test-shaped value for the tests that build from it.
     pub fn load(path: &std::path::Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
+        let mut c = match std::fs::read_to_string(path) {
             Ok(s) => Self::from_toml(&s),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::from_toml(""),
             Err(e) => Err(Error::Config(format!("reading {}: {e}", path.display()))),
+        }?;
+        c.local_file = Some(read_local_file(&local_file_path(path)));
+        Ok(c)
+    }
+
+    /// **WHERE LOCAL INFERENCE IS CONFIGURED FROM**. `local.toml`
+    /// wins whenever it exists — a broken one turns local OFF rather than
+    /// falling back, because the file the user wrote is the one they mean. With no
+    /// `local.toml`, a `[local]` table still in `config.toml` is read, for
+    /// compatibility; that place is no longer documented.
+    pub fn local_source(&self) -> LocalSource {
+        let legacy = || match &self.local {
+            Some(t) => LocalSource::Table { table: t.clone(), source: "config.toml [local]".into() },
+            None => LocalSource::Absent,
+        };
+        match &self.local_file {
+            None => legacy(),
+            Some(f) => {
+                let source = f.path.display().to_string();
+                match &f.table {
+                    Ok(None) => legacy(),
+                    Ok(Some(t)) => {
+                        if self.local.is_some() {
+                            tracing::warn!(
+                                file = %source,
+                                "both local.toml and a [local] table in config.toml: local.toml is used, \
+                                 the config.toml table is ignored — remove it"
+                            );
+                        }
+                        LocalSource::Table { table: t.clone(), source }
+                    }
+                    Err(why) => LocalSource::Broken { source, why: why.clone() },
+                }
+            }
         }
     }
 
@@ -465,10 +607,29 @@ impl Config {
     }
 
     pub fn effective_secret(&self) -> Option<String> {
+        self.configured_secret().or_else(|| self.door_key.clone())
+    }
+
+    /// A secret somebody configured: `THREADS_SECRET`, else `secret` in the
+    /// file. `None` means the door key closes the door (`crate::door_key`).
+    pub fn configured_secret(&self) -> Option<String> {
         std::env::var("THREADS_SECRET")
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| self.secret.clone().filter(|s| !s.is_empty()))
+    }
+
+    /// Where this daemon's door key lives (`crate::door_key::path`).
+    pub fn door_key_path(&self) -> Result<PathBuf> {
+        Ok(crate::door_key::path(&self.resolved_data_dir()?))
+    }
+
+    /// **What a CLIENT of this daemon presents**: a configured secret, else
+    /// the door key the running daemon minted. Never mints.
+    pub fn client_secret(&self) -> Option<String> {
+        self.configured_secret()
+            .or_else(|| self.door_key.clone())
+            .or_else(|| self.door_key_path().ok().and_then(|p| crate::door_key::read(&p)))
     }
 
     /// Apply `claude_bin` to the process env so [`crate::spawn::claude_bin`]
@@ -507,6 +668,11 @@ pub fn resolve_config_path(explicit: Option<&str>) -> Result<PathBuf> {
         }
     }
     Ok(state_home()?.join("config.toml"))
+}
+
+/// `local.toml` beside the config file at `config_path`.
+pub fn local_file_path(config_path: &std::path::Path) -> PathBuf {
+    config_path.with_file_name(LOCAL_FILE_NAME)
 }
 
 /// Expand a leading `~/` to `$HOME` (boring, no external crate).
@@ -578,5 +744,37 @@ mod missing_file_tests {
         assert_eq!(c.face_apps(), vec!["aui", "phone"]);
         assert!(Config::from_toml("face_apps = []\n").is_err(), "an empty list would admit no face");
         assert!(Config::from_toml("face_apps = [\"aui\", \" \"]\n").is_err(), "a blank app id");
+    }
+}
+
+#[cfg(test)]
+mod local_file_tests {
+    use super::*;
+
+    /// what `local.toml` may hold — the `[local]` table, nothing else —
+    /// and that a missing, empty or broken one never fails the config load.
+    #[test]
+    fn local_toml_holds_only_the_local_table_and_never_fails_the_load() {
+        assert_eq!(parse_local_file(""), Ok(None));
+        let ok = parse_local_file("[local]\nendpoint = 'managed'\n[local.models.q]\npath = '/x'\n").unwrap().unwrap();
+        assert_eq!(ok["endpoint"].as_str(), Some("managed"));
+        assert!(parse_local_file("[local]\nendpoint = \"managed\n").unwrap_err().contains("TOML parse error"));
+        assert!(parse_local_file("chassis_port = 1\n[local]\n").unwrap_err().contains("chassis_port"));
+        assert!(parse_local_file("local = 5\n").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        // No config.toml and no local.toml: both absent.
+        let c = Config::load(&cfg).unwrap();
+        assert_eq!(c.local_source(), LocalSource::Absent);
+        // A broken local.toml: the load still succeeds; the source is Broken.
+        std::fs::write(dir.path().join("local.toml"), "[local\n").unwrap();
+        let c = Config::load(&cfg).unwrap();
+        assert!(matches!(c.local_source(), LocalSource::Broken { .. }), "{:?}", c.local_source());
+        assert!(c.local_source().describe().contains("OFF"));
+        // A config.toml syntax error is still a load error (it is the boot's
+        // problem, and `--self-check` now catches it).
+        std::fs::write(&cfg, "chassis_port = \n").unwrap();
+        assert!(Config::load(&cfg).is_err());
     }
 }

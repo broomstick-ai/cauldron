@@ -264,7 +264,7 @@ fn g1_zero_accounts_served_draws_zero_cards_and_no_seed_account() {
     let band = claude_band(&s);
     assert!(!band.is_empty(), "sentinel: the Claude Code band is drawn:\n{s}");
     assert!(!band.iter().any(|l| l.contains("• ")), "a card with no account served:\n{}", band.join("\n"));
-    assert!(band.iter().any(|l| l.contains("holds no accounts")), "{}", band.join("\n"));
+    assert!(band.iter().any(|l| l.contains("no Claude accounts")), "{}", band.join("\n"));
     for n in seed_names(&a) {
         assert!(!s.contains(&n), "the seed's account `{n}` is on Tokens:\n{s}");
     }

@@ -580,6 +580,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
             );
         } else if ft.is_dir() {
             n += copy_tree(&src, &dst)?;
+        } else if !ft.is_file() {
+            // A fifo, socket or device (a local turn can leave one in its
+            // config directory): copying would hang on it or copy a device.
+            // Not part of a seed (SA1 C3).
+            continue;
         } else {
             std::fs::copy(&src, &dst)
                 .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
@@ -839,4 +844,23 @@ pub(crate) fn verb_down(args: &[String]) -> Result<i32> {
         e.name
     );
     Ok(0)
+}
+
+#[cfg(test)]
+mod copy_tree_tests {
+    /// **SA1 C3**: a fifo in a seeded environment's tree is skipped, never
+    /// opened (opening it would hang the copy).
+    #[test]
+    fn a_fifo_is_skipped_not_opened() {
+        let base = std::env::temp_dir().join(format!("copy-tree-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let from = base.join("from");
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::write(from.join("sub/a"), "x").unwrap();
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(from.join("pipe")).status().unwrap().success());
+        let n = super::copy_tree(&from, &base.join("to")).unwrap();
+        assert_eq!(n, 1);
+        assert!(base.join("to/sub/a").is_file() && !base.join("to/pipe").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

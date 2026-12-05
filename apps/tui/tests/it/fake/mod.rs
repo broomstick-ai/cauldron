@@ -80,6 +80,10 @@ pub struct Conn {
     /// `("disable", <the row with disabled: true>)` plays a daemon that
     /// publishes the fact its command caused. `(leaf, frame)`, in order.
     pub after: Vec<(String, String)>,
+    /// LM4 R3 F1: a door key this connection asks for, as the real daemon
+    /// does once it has minted one (`auth_required`, a v2 challenge). A face
+    /// that proves it is answered; one that does not is refused and closed.
+    pub key: Option<String>,
     /// DF1i F1: frames pushed after a `shapes/{shape}/subscribe` whose
     /// `key` is this one (`None`: keyless) — a pool's membership, or one
     /// thread's row when the face holds it. `(shape, key, frame)`.
@@ -102,6 +106,7 @@ impl Default for Conn {
             echo_sends: false,
             hang: Vec::new(),
             after: Vec::new(),
+            key: None,
             on_subscribe: Vec::new(),
             lists: false,
             stream: None,
@@ -232,6 +237,10 @@ struct Shared {
     /// dropped because it did not open in time.
     gate_opened: usize,
     gate_timed_out: usize,
+    /// Connections that proved the door key (LM4 R3 F1).
+    authed: usize,
+    /// Connections refused for want of the key.
+    unauthed: usize,
 }
 
 /// **REL-6f G2: AN EVENT ANOTHER FAKE WAITS ON**, not a clock it compares.
@@ -355,6 +364,16 @@ impl Fake {
         self.shared.lock().unwrap().conns
     }
 
+    /// Connections that proved the door key (LM4 R3 F1).
+    pub fn authed(&self) -> usize {
+        self.shared.lock().unwrap().authed
+    }
+
+    /// Connections refused because they did not prove the key.
+    pub fn unauthed(&self) -> usize {
+        self.shared.lock().unwrap().unauthed
+    }
+
     /// How many connections the face closed (REL-6e F1).
     pub fn peer_closed(&self) -> usize {
         self.shared.lock().unwrap().peer_closed
@@ -475,16 +494,47 @@ async fn serve(
     // parse" }` and breaks the session — so a fake missing a required field
     // never reaches `shapes/list` at all. `proto` and `daemon` are the two this
     // fake was not sending, and their absence masked every other finding.
-    let welcome = json!({
+    let challenge = script.key.as_ref().map(|_| shapewire::door::Challenge::fresh());
+    let mut welcome = json!({
         "type": "welcome",
         "proto": 1,
         "daemon": "threads",
         "boot_id": script.boot_id,
-        "auth_required": false,
+        "auth_required": script.key.is_some(),
         "daemon_version": "fake",
     });
+    if let Some(c) = &challenge {
+        welcome["challenge"] = json!(c);
+        welcome["auth_methods"] = json!([shapewire::door::METHOD_PROOF]);
+    }
     if sink.send(Message::Text(welcome.to_string())).await.is_err() {
         return;
+    }
+    // THE KEYED DOOR (LM4 R3 F1): the first frame must be a v2 proof of the
+    // key; anything else is refused and the socket closed, as the daemon does.
+    if let (Some(key), Some(c)) = (&script.key, &challenge) {
+        let first = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t).unwrap_or_default(),
+            _ => Value::Null,
+        };
+        let proof: Option<shapewire::door::Proof> =
+            (first.get("type").and_then(Value::as_str) == Some("auth")).then(|| serde_json::from_value(first["proof"].clone()).ok()).flatten();
+        match proof {
+            Some(p) if shapewire::door::verify_proof(key, c, &p) => {
+                shared.lock().unwrap().authed += 1;
+                let ack = json!({"type": "auth_ack", "ok": true, "bearer": "fake-bearer",
+                    "server_mac": shapewire::door::server_mac(key, &c.server_nonce, &p.client_nonce)});
+                if sink.send(Message::Text(ack.to_string())).await.is_err() {
+                    return;
+                }
+            }
+            _ => {
+                shared.lock().unwrap().unauthed += 1;
+                let ack = json!({"type": "auth_ack", "ok": false, "error": {"message": "door key required"}});
+                let _ = sink.send(Message::Text(ack.to_string())).await;
+                return;
+            }
+        }
     }
     let (stream_frames, every) = script.stream.clone().unwrap_or((Vec::new(), std::time::Duration::from_secs(3600)));
     let mut tick = tokio::time::interval(every);

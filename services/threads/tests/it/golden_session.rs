@@ -198,24 +198,34 @@ async fn the_session_through_the_one_door_is_pinned() {
     // ── 1. CONNECT ──────────────────────────────────────────────────────────
     // Exact bytes: key ORDER is the thing a field reshuffle breaks, and a
     // socket with a secret to satisfy is issued no bearer on the welcome.
-    assert_eq!(
-        a.log[0],
-        format!(
-            r#"{{"type":"welcome","proto":1,"daemon":"threads","daemon_version":"{}","boot_id":"{}","auth_required":true}}"#,
-            env!("CARGO_PKG_VERSION"),
-            m.boot_id
-        ),
-        "the welcome, as bytes"
+    // The door key's v2 challenge rides it, with a fresh nonce per connection,
+    // and the auth methods the door takes (versioned) after it.
+    let head = format!(
+        r#"{{"type":"welcome","proto":1,"daemon":"threads","daemon_version":"{}","boot_id":"{}","auth_required":true,"challenge":{{"v":2,"alg":"hmac-sha256","server_nonce":""#,
+        env!("CARGO_PKG_VERSION"),
+        m.boot_id
+    );
+    let nonce = a.log[0].strip_prefix(&head).and_then(|t| t.strip_suffix(r#""},"auth_methods":["proof-v2"]}"#));
+    assert!(
+        nonce.is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit())),
+        "the welcome, as bytes: {}",
+        a.log[0]
     );
 
     // ── 2. AUTH ─────────────────────────────────────────────────────────────
-    a.send(json!({"type":"auth","secret":SECRET})).await;
+    // The key PROVED, never sent; the daemon proves it back on the ack.
+    let welcome: Value = serde_json::from_str(&a.log[0]).unwrap();
+    let answer = shapewire::door::respond(&welcome, Some(SECRET)).unwrap().unwrap();
+    a.send(answer.auth_frame(json!({}))).await;
     let ack = a.take(1).await;
     assert!(
         ack[0].starts_with(r#"{"type":"auth_ack","ok":true,"bearer":""#),
         "the grant rides the auth_ack: {}",
         ack[0]
     );
+    answer
+        .check_ack(&serde_json::from_str(&ack[0]).unwrap())
+        .expect("the daemon proves it holds the key");
 
     // ── 3. A LEGACY SUBSCRIBE — refused, and nothing replayed ───────────────
     a.send(json!({"type":"subscribe","threads":null})).await;
@@ -335,8 +345,10 @@ async fn health_is_pinned_as_bytes_and_carries_exactly_the_six_keys() {
             // because this fixture never begins one (only `run_daemon` does).
             // R9.C7h: and `recovery.migrated_ms` — time the store spent
             // migrating behind the port before recovery began (0 here).
+            // and `restart_gate.local` — local turns executing, which
+            // (unlike Claude turns) do block a restart (0 here).
             // #32: and `helpers`, before `recovery` (the extras are sorted).
-            r#"{{"boot_id":"{}","daemon":"threads","graceful_shutdown":true,"proto":1,"status":"ok","version":"{}","helpers":{},"recovery":{{"children_pending":0,"children_resumed":0,"children_total":0,"elapsed_ms":0,"migrated_ms":0,"phase":"done","state":"done"}},"restart_gate":{{"draining":false,"draining_since":null,"idle":true,"quiet":true,"requests":0,"spawning":0,"turn_threads":[],"turns":0}}}}"#,
+            r#"{{"boot_id":"{}","daemon":"threads","graceful_shutdown":true,"proto":1,"status":"ok","version":"{}","helpers":{},"recovery":{{"children_pending":0,"children_resumed":0,"children_total":0,"elapsed_ms":0,"migrated_ms":0,"phase":"done","state":"done"}},"restart_gate":{{"draining":false,"draining_since":null,"idle":true,"local":0,"quiet":true,"requests":0,"spawning":0,"turn_threads":[],"turns":0}}}}"#,
             m.boot_id,
             env!("CARGO_PKG_VERSION"),
             helpers

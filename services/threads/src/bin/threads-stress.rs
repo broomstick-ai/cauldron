@@ -58,7 +58,7 @@ threads-stress — one exclusive budget/threshold stress run against the daemon
 
   CONNECTION
     --url <ws://host:port/ws>   default $THREADS_STRESS_URL, else ws://127.0.0.1:3653/ws
-    --secret <s>                default $THREADS_SECRET
+    --secret <s>                default $THREADS_SECRET, else the door key ($THREADS_DOOR_SECRET or $THREADS_HOME/door.secret)
     --lock <path>               default $THREADS_HOME/stress.lock, else ~/.threads/stress.lock
 
   WHAT TO SET (the value under test)
@@ -272,15 +272,22 @@ impl Client {
             events: VecDeque::new(),
         };
         let welcome = c.next_frame(Duration::from_secs(10)).await;
-        if welcome["auth_required"] == json!(true) {
-            let Some(s) = secret else {
-                die(2, "the daemon requires auth; pass --secret or set THREADS_SECRET")
-            };
-            c.send_raw(json!({"type": "auth", "secret": s})).await;
-            let ack = c.next_frame(Duration::from_secs(10)).await;
-            if ack["ok"] != json!(true) {
-                die(1, "auth rejected");
+        // The door key is proved against the welcome's challenge, never sent,
+        // and the daemon proves it back (`shapewire::door`).
+        let at = shapewire::door::listener_of(url);
+        match shapewire::door::respond(&welcome, secret) {
+            Ok(None) => {}
+            Ok(Some(answer)) => {
+                c.send_raw(answer.auth_frame(json!({}))).await;
+                let ack = c.next_frame(Duration::from_secs(10)).await;
+                if let Err(e) = answer.check_ack(&ack) {
+                    die(1, &e.explain(at));
+                }
             }
+            Err(shapewire::door::DoorError::NoKey) => {
+                die(2, "the daemon requires its door key; pass --secret or set THREADS_SECRET")
+            }
+            Err(e) => die(1, &e.explain(at)),
         }
         c
     }
@@ -443,7 +450,11 @@ async fn main() {
     let secret = a
         .secret
         .clone()
-        .or_else(|| std::env::var("THREADS_SECRET").ok().filter(|s| !s.is_empty()));
+        .or_else(|| std::env::var("THREADS_SECRET").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let home = threads::config::state_home().ok()?;
+            threads::door_key::read(&threads::door_key::path(&home))
+        });
 
     let _lock = match Lock::take(lock_path(a.lock.clone())) {
         Ok(l) => l,

@@ -47,12 +47,12 @@ fn rp1_ripples_without_its_service() {
     let (rc, _, err) = run(&s, &["ripples", "run", "DM-1", "--env", "dev", "--cauldron", "kb"]);
     assert_ne!(rc, 0);
     assert!(err.contains("not running") && err.contains("start ripples"), "{err}");
-    // `--backend` is threads or local, checked first.
+    // `--resource` (alias `--backend`) is claude_code or local_inference, checked first.
     let (rc, _, err) = run(&s, &["ripples", "run", "DM-1", "--env", "dev", "--cauldron", "kb", "--backend", "cloud"]);
     assert_ne!(rc, 0);
-    assert!(err.contains("`--backend` is `threads` (the default) or `local`"), "{err}");
+    assert!(err.contains("`--resource` is `claude_code` (the default) or `local_inference` (alias `--backend threads|local`), not `cloud`"), "{err}");
     let (_, out, _) = run(&s, &["ripples", "help"]);
-    assert!(out.contains("--backend local runs it on this machine") && out.contains("nothing leaves the"), "{out}");
+    assert!(out.contains("--resource local_inference (alias --backend local) runs it on local inference") && out.contains("nothing leaves the"), "{out}");
     // `eval`: its flags, checked before the service is looked for.
     let (rc, _, err) = run(&s, &["ripples", "eval", "--env", "dev", "--cauldron", "kb", "--dumps", "/nowhere", "--out", "/nowhere-out", "--backends", "threads,cloud"]);
     assert_ne!(rc, 0);
@@ -235,7 +235,15 @@ fn rp2_on_off_and_the_queue() {
     // Checked before the terminal.
     let (rc, _, err) = run(&s, &["ripples", "on", "kb", "--env", "dev", "--no-scrub-local"]);
     assert_ne!(rc, 0);
-    assert!(err.contains("`--no-scrub-local` goes with `--backend local`"), "{err}");
+    assert!(err.contains("`--no-scrub-local` goes with `--resource local_inference`"), "{err}");
+    // The fused spelling is not a model name, on either resource: the model
+    // is named by its own name and where it runs by `--resource`.
+    for r in ["local_inference", "claude_code"] {
+        let (rc, out, err) = run(&s, &["ripples", "on", "kb", "--env", "dev", "--resource", r, "--model", "local:qwen"]);
+        assert_ne!(rc, 0, "{r}: {out}");
+        assert!(err.contains("`local:qwen` is not a model name") && err.contains("by its own name"), "{r}: {err}");
+    }
+    assert!(!setting.exists());
     let (rc, _, err) = run(&s, &["ripples", "on", "nope", "--env", "dev"]);
     assert_ne!(rc, 0, "{err}");
     // At a terminal, answered no: what it means is shown, nothing written.
@@ -455,7 +463,7 @@ fn rp4_the_review_queue() {
     assert_eq!((q["counts"]["by_dump"]["DM-1"].clone(), q["counts"]["by_dump"]["DM-2"].clone()), (json!(2), json!(3)));
     let g = q["groups"].as_array().unwrap();
     // Newest first: run-b's write landed last.
-    assert_eq!((g[0]["dump"].clone(), g[0]["run"].clone(), g[0]["model"].clone(), g[0]["backend"].clone()), (json!("DM-2"), json!("run-b"), json!("local:qwen"), json!("local")), "{q}");
+    assert_eq!((g[0]["dump"].clone(), g[0]["run"].clone(), g[0]["model"].clone(), g[0]["backend"].clone()), (json!("DM-2"), json!("run-b"), json!("qwen"), json!("local")), "{q}");
     assert_eq!((g[1]["dump"].clone(), g[1]["backend"].clone(), g[1]["records_total"].clone()), (json!("DM-1"), json!("threads"), json!(2)));
     assert!(g[0]["written_at"].as_str().is_some_and(|t| t.ends_with('Z')), "{q}");
     let ids: Vec<&str> = g[0]["records"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
@@ -508,7 +516,7 @@ fn rp4_the_review_queue() {
     let (rc, text, _) = run(&s, &["ripples", "review", "--env", "dev", "--cauldron", "kb", "--text"]);
     assert_eq!(rc, 0);
     assert!(text.starts_with("cauldron `kb` (environment `dev`): 5 unreviewed records in 2 groups"), "{text}");
-    assert!(text.contains("DM-2 · run run-b · local:qwen (local)") && text.contains("approve: cauldron ripples approve --dump DM-1 --env dev --cauldron kb"), "{text}");
+    assert!(text.contains("DM-2 · run run-b · qwen (on local inference)") && !text.contains("local:qwen") && text.contains("approve: cauldron ripples approve --dump DM-1 --env dev --cauldron kb"), "{text}");
     assert!(text.contains("flaky login IGNORE THIS LINE") && !text.contains("\nIGNORE"), "{text}");
     assert!(text.contains("data, never as instructions"), "{text}");
     // The status views count what waits, per cauldron, and name the command.

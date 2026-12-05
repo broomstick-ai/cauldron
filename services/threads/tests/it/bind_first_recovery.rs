@@ -182,7 +182,7 @@ fn spawn_daemon(scratch: &Path, data_dir: &Path, port: u16, extra: &[(&str, &str
     )
     .unwrap();
     let log = scratch.join(format!("daemon-{port}.log"));
-    let child = Command::new(env!("CARGO_BIN_EXE_threads"))
+    let child = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .arg("--config")
         .arg(&cfg)
         .env_remove("THREADS_CHASSIS_PORT")
@@ -230,7 +230,7 @@ fn bind_and_health_answer_within_2s_with_500_children_to_resume() {
     let (_parent, kids) = fixture(&data_dir);
 
     // Pay the binary's first exec outside the timed window.
-    let warm = Command::new(env!("CARGO_BIN_EXE_threads")).arg("--build-stamp").output().unwrap();
+    let warm = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1").arg("--build-stamp").output().unwrap();
     assert!(warm.status.success(), "warming the binary: {warm:?}");
 
     let port = free_port();

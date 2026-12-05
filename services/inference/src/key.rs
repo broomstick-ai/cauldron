@@ -14,6 +14,13 @@ use anyhow::{Context, Result};
 /// The file's name under the service's directory.
 pub const FILE: &str = "door.secret";
 
+/// **The lease key**: a second key, minted the same way at every start into
+/// `<dir>/lease.secret`. Only the threads daemon reads it; `LEASE`, `RENEW`,
+/// `RELEASE` and `WITHDRAW` answer only a line carrying it, so the holders of
+/// the door key (ripples, `cauldron inference`) cannot take, hold or end a
+/// lease, and a lease is bound to the one identity that may take one.
+pub const LEASE_FILE: &str = "lease.secret";
+
 /// 32 random bytes as hex.
 pub fn random_hex() -> String {
     let mut bytes = [0u8; 32];
@@ -45,16 +52,21 @@ impl Key {
 /// Make `dir` (0700) and mint a new key into `dir/door.secret` (0600) by
 /// rename.
 pub fn mint(dir: &Path) -> Result<Key> {
+    mint_named(dir, FILE)
+}
+
+/// [`mint`] into `dir/<file>`.
+pub fn mint_named(dir: &Path, file: &str) -> Result<Key> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let key = random_hex();
-    let tmp = dir.join(format!(".{FILE}.{}", std::process::id()));
+    let tmp = dir.join(format!(".{file}.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(key.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, dir.join(FILE))?;
+    std::fs::rename(&tmp, dir.join(file))?;
     Ok(Key(key))
 }

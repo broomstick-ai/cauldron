@@ -7,6 +7,11 @@
 //! loaded when a request first names it, unloaded after the idle time,
 //! refused when its memory estimate is over the budget. Requests come
 //! through the service's seam with its door key; there is no other way in.
+//! A completion (`COMPLETE`) offers the model no tools. A LEASE hands the
+//! loaded child's loopback endpoint and per-load key to a holder that runs
+//! its own requests against it (the threads daemon's local turns, through
+//! the `claude` CLI); while it is held, the model is neither unloaded for
+//! idleness nor swapped (see [`supervisor`]).
 //!
 //! - [`supervisor`]: the child's life: load, idle unload, crashes and their
 //!   backoff, stopping it, never two at once;

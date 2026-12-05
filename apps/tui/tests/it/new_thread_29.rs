@@ -236,7 +236,7 @@ fn with_zero_accounts_the_box_says_local_qwen_and_the_create_carries_it() {
     let made = creates(&fake);
     assert_eq!(made.len(), 1, "{made:?}");
     let p = &made[0].params;
-    assert_eq!(p["settings"]["model"], "local:qwen", "{p}");
+    assert_eq!((&p["settings"]["resource"], &p["settings"]["model"]), (&json!("local_inference"), &json!("qwen")), "the pair, never `local:` (LM4): {p}");
     assert_eq!(p["name"], "hash maps", "{p}");
     let id = p["thread_id"].as_str().expect("a minted id").to_string();
     assert!(p["settings"]["cwd"].as_str().is_some_and(|c| c.ends_with("data/prod/workspace")), "no root set: the cauldron's own directory — {p}");
@@ -249,6 +249,51 @@ fn with_zero_accounts_the_box_says_local_qwen_and_the_create_carries_it() {
     let send = fake.log().into_iter().find(|r| r.leaf() == "send").unwrap();
     assert_eq!(send.subject(), Some(id.as_str()), "the message went to another thread");
     assert_eq!(send.params["text"], "what is a hash map?");
+}
+
+/// **LM4 R5 (L18i B5): ON THE DEFAULT ROOT, A LOCAL THREAD FROM THE
+/// THREADS TAB RUNS.** The default root is `~/.cauldron`, and a cauldron's
+/// directory (`<root>/data/<env>/workspace`) is inside it, which a local turn
+/// may never read: every Threads-tab thread on local inference was refused,
+/// and the box's way out named another directory of the same kind. A thread
+/// on local inference started there works in `~/cauldron-local-threads/<env>`
+/// instead, the box warns of nothing, and the thread is still the
+/// cauldron's (its list key names that directory too).
+#[test]
+fn lm4_r5_b5_on_the_default_root_a_local_thread_from_the_threads_tab_runs_outside_the_private_root() {
+    let home = live::face_home().expect("a face home");
+    for h in live::protected_homes() {
+        assert!(!home.starts_with(&h), "the test's face home is a protected home: {}", home.display());
+    }
+    let root = home.join(".cauldron");
+    let store = root.join("data").join("prod").join("threads").join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("local.toml"), "[local]\nendpoint = \"http://127.0.0.1:1/v1\"\n\n[local.models.qwen]\npath = \"/models/Qwen3.6-35B-A3B-Q8_0.gguf\"\n").unwrap();
+    let rt = rt();
+    let fake = rt.block_on(Fake::start(vec![zero_accounts()]));
+    let mut a = face(fake.port, &root);
+    pump(&mut a, "the account list", pool_known);
+    key(&mut a, KeyCode::Char('n'));
+    let s = screen(&mut a);
+    assert!(where_line(&s).contains("local inference on this Mac"), "{s}");
+    assert!(!s.contains("will be refused") && !s.contains("may never read"), "the box warns that the thread will be refused:\n{s}");
+    key(&mut a, KeyCode::Enter);
+    rt.block_on(fake.until("the create", |f| !creates(f).is_empty()));
+    let p = creates(&fake)[0].params.clone();
+    assert_eq!(p["settings"]["resource"], "local_inference", "{p}");
+    let cwd = std::path::PathBuf::from(p["settings"]["cwd"].as_str().expect("a cwd"));
+    assert_eq!(cwd, home.join("cauldron-local-threads").join("prod"), "{p}");
+    assert!(!cwd.starts_with(home.join(".cauldron")), "a local thread's directory is inside ~/.cauldron: {p}");
+    assert!(cwd.is_dir(), "the directory was not made");
+    assert_eq!(tui::app::local_cwd_refusal(&cwd, &home, ""), None);
+    let sc = a.threads.scope.clone().expect("a scope");
+    assert_eq!(sc.owner(&cwd.display().to_string()), threads::Owner::This, "the local thread is not the cauldron's");
+    let mine = threads::page_key_for(&sc, threads::ListBand::Mine, 0);
+    assert!(mine.contains(&cwd.display().to_string()), "the cauldron's list key does not name the local threads' directory: {mine}");
+    let none = threads::page_key_for(&sc, threads::ListBand::Unassigned, 0);
+    assert!(none.contains(&cwd.display().to_string()), "the Unassigned key does not leave the local threads' directory out: {none}");
+    // A thread on Claude Code still works in the cauldron's own directory.
+    assert_eq!(a.new_thread_cwd(), root.join("data").join("prod").join("workspace"));
 }
 
 /// **WITH A CLAUDE ACCOUNT** the same box says Sonnet, and the create
@@ -292,7 +337,8 @@ fn with_no_account_only_local_inference_is_offered_and_arrows_step_its_models() 
     }
     key(&mut a, KeyCode::Enter);
     rt.block_on(fake.until("the create", |f| !creates(f).is_empty()));
-    assert_eq!(creates(&fake)[0].params["settings"]["model"], "local:gptoss");
+    let p = &creates(&fake)[0].params;
+    assert_eq!((&p["settings"]["resource"], &p["settings"]["model"]), (&json!("local_inference"), &json!("gptoss")), "the pair, never `local:` (LM4): {p}");
 }
 
 /// **WITH AN ACCOUNT, BOTH RESOURCES.** The Claude accounts first, their
@@ -319,21 +365,43 @@ fn with_an_account_tab_moves_between_the_accounts_and_local_inference() {
     assert!(where_line(&screen(&mut a)).contains("Claude accounts"));
 }
 
-/// **BEFORE THE ACCOUNT LIST ARRIVES** the box does not guess: it says the
-/// list has not arrived, and the create asks for the daemon's default
-/// (`auto`), which the daemon decides.
+/// **L17i F2: WITH NO CLAUDE ACCOUNT THE BOX OFFERS WHAT EXISTS, AND SAYS
+/// PLAINLY WHEN NOTHING DOES** (LM4 R3, kept through the 0.1.22 merge). A
+/// daemon with zero Claude accounts exports no `accounts` row, and the
+/// chassis states no empty membership to a `rows` subscription — so the
+/// account list never "arrives", and the box used to wait on it for ever.
+/// With a model registered for local inference and no Claude account seen,
+/// it runs there by default, says so, and the create carries the pair. With
+/// nothing registered either, it says plainly that there is nothing to run
+/// on, and how to fix that.
 #[test]
-fn before_the_account_list_arrives_the_box_says_so_and_asks_for_the_default() {
+fn lm4_r3_f2_with_no_claude_account_the_box_offers_local_inference_and_says_plainly_when_nothing_is_usable() {
     let rt = rt();
+    // As this daemon is with zero accounts: nothing for `accounts` at all.
     let fake = rt.block_on(Fake::start(vec![Conn::default().push(no_recent())]));
     let mut a = face(fake.port, &root_with(&["qwen"]));
     pump(&mut a, "the link", |a| a.live.is_up());
     key(&mut a, KeyCode::Char('n'));
     let s = screen(&mut a);
-    assert!(s.contains("has not arrived yet"), "{s}");
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flat.contains("has not arrived yet"), "the box still waits for an account list:\n{s}");
+    assert!(where_line(&s).contains("local inference on this Mac") && model_line(&s).contains("Qwen3.6-35B-A3B-Q8_0"), "local inference is not offered:\n{s}");
+    assert!(flat.contains("no Claude account"), "it does not say why:\n{s}");
+    assert!(!flat.contains("local:"), "{s}");
     key(&mut a, KeyCode::Enter);
     rt.block_on(fake.until("the create", |f| !creates(f).is_empty()));
-    assert_eq!(creates(&fake)[0].params["settings"]["model"], "auto");
+    let p = &creates(&fake)[0].params;
+    assert_eq!((&p["settings"]["resource"], &p["settings"]["model"]), (&json!("local_inference"), &json!("qwen")), "{p}");
+    drop(a);
+
+    // Nothing registered and no account: said plainly, with what to do.
+    let fake = rt.block_on(Fake::start(vec![Conn::default().push(no_recent())]));
+    let mut a = face(fake.port, &root_with(&[]));
+    pump(&mut a, "the link", |a| a.live.is_up());
+    key(&mut a, KeyCode::Char('n'));
+    let flat: String = screen(&mut a).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("nothing to run on") && flat.contains("inference models"), "{flat}");
+    assert!(!flat.contains("has not arrived yet"), "{flat}");
 }
 
 /// **A REFUSED CREATE OPENS NOTHING** and says the daemon's words.
@@ -764,7 +832,7 @@ use tui::cauldron::threads::{page_key_for, ListBand, Scope, NO_LISTING, PAGE};
 
 /// This test root's scope: `prod`, no other cauldron.
 fn scope_of(root: &Path) -> Scope {
-    Scope { name: "prod".into(), dir: root.join("data").join("prod").join("workspace"), others: vec![] }
+    Scope { name: "prod".into(), dir: root.join("data").join("prod").join("workspace"), local_dir: None, others: vec![] }
 }
 
 /// Tick and draw until `done`: the face holds what its last frame drew.
@@ -1577,4 +1645,29 @@ fn against_a_scratch_daemon_the_list_is_whole_and_never_freezes() {
     assert_eq!(walked, expect, "the list's order is not the database's");
     assert!(first < Duration::from_millis(300), "first usable list after {first:?}");
     assert!(worst_frame < Duration::from_millis(16), "a frame took {worst_frame:?}");
+}
+
+/// **LM4: THE MODELS COME FROM THE INFERENCE SERVICE'S REGISTRY TOO.** This
+/// branch's daemon leases the models `cauldron inference models add|pull`
+/// registered (`<data root>/inference/models.json`), with no `local.toml`
+/// at all. The box offers them by their weights file's name, keyed by their
+/// registered name, and the create carries the pair.
+#[test]
+fn lm4_the_box_offers_the_models_of_the_inference_registry() {
+    let rt = rt();
+    let fake = rt.block_on(Fake::start(vec![Conn::default().push(no_recent())]));
+    let root = scratch("registry");
+    let inf = root.join("data").join("prod").join("inference");
+    std::fs::create_dir_all(&inf).unwrap();
+    std::fs::write(inf.join("models.json"), json!({"models": [{"name": "qwen", "path": "/models/Qwen3.6-35B-A3B-Q8_0.gguf"}]}).to_string()).unwrap();
+    std::env::remove_var("TUI_LOCAL_MODELS");
+    let mut a = face(fake.port, &root);
+    pump(&mut a, "the link", |a| a.live.is_up());
+    key(&mut a, KeyCode::Char('n'));
+    let s = screen(&mut a);
+    assert!(where_line(&s).contains("local inference on this Mac") && model_line(&s).contains("Qwen3.6-35B-A3B-Q8_0"), "{s}");
+    key(&mut a, KeyCode::Enter);
+    rt.block_on(fake.until("the create", |f| !creates(f).is_empty()));
+    let p = &creates(&fake)[0].params;
+    assert_eq!((&p["settings"]["resource"], &p["settings"]["model"]), (&json!("local_inference"), &json!("qwen")), "{p}");
 }

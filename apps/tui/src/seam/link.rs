@@ -229,11 +229,24 @@ pub fn health_url() -> String {
     format!("http://{HOST}:{}/health", health_port())
 }
 
+/// The secret this face presents: `{ENV_PREFIX}_SECRET` or `THREADS_SECRET`,
+/// else the daemon's door key, read (at each connection, so a key minted
+/// after this face started is found) from the file `{ENV_PREFIX}_SECRET_FILE`
+/// or `THREADS_SECRET_FILE` names.
 fn secret() -> Option<String> {
     for k in [format!("{ENV_PREFIX}_SECRET"), "THREADS_SECRET".to_string()] {
         if let Ok(v) = std::env::var(&k) {
             if !v.trim().is_empty() {
                 return Some(v);
+            }
+        }
+    }
+    for k in [format!("{ENV_PREFIX}_SECRET_FILE"), "THREADS_SECRET_FILE".to_string()] {
+        if let Some(p) = std::env::var_os(&k).filter(|v| !v.is_empty()) {
+            if let Ok(t) = std::fs::read_to_string(&p) {
+                if !t.trim().is_empty() {
+                    return Some(t.trim().to_string());
+                }
             }
         }
     }
@@ -464,6 +477,13 @@ async fn run(
         // rather than to a caller that is not there.
         let mut learn_id: Option<String> = None;
         let mut usable = false;
+        // **THE DOOR KEY'S HANDSHAKE** (`shapewire::door`): the welcome seen
+        // on this socket, and the proof sent in answer to its challenge,
+        // waiting for the daemon to prove itself back on the `auth_ack`.
+        let mut welcomed = false;
+        let mut door_answer: Option<shapewire::door::Answer> = None;
+        let at = ws_url();
+        let at = shapewire::door::listener_of(&at).to_string();
 
         'session: loop {
             tokio::select! {
@@ -531,8 +551,17 @@ async fn run(
                         _ => continue,
                     };
                     let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                    match v.get("type").and_then(Value::as_str) {
+                    let ty = v.get("type").and_then(Value::as_str);
+                    // NOTHING IS TRUSTED BEFORE THE DAEMON HAS PROVED IT
+                    // HOLDS THE DOOR KEY: until the link is usable, only the
+                    // one welcome and its `auth_ack` are read.
+                    if !usable && !matches!(ty, Some("welcome") | Some("auth_ack")) {
+                        continue;
+                    }
+                    match ty {
+                        Some("welcome") if welcomed => continue,
                         Some("welcome") => {
+                            welcomed = true;
                             // Parsed TYPED, into the chassis's own envelope: a
                             // welcome with no `boot_id` is a frame this build
                             // cannot act on, not a boot id of `""` — which would
@@ -577,39 +606,56 @@ async fn run(
                             }
                             last_boot = Some(boot_id.clone());
 
-                            if auth_required {
-                                let Some(s) = secret() else {
+                            // `auth_required` is read again by `respond`,
+                            // with the challenge beside it.
+                            match shapewire::door::respond(&v, secret().as_deref()) {
+                                Err(shapewire::door::DoorError::NoKey) => {
                                     error!(
-                                        "the threads daemon requires a secret but neither \
-                                         {ENV_PREFIX}_SECRET nor THREADS_SECRET is set"
+                                        "the threads daemon requires its door key but neither \
+                                         {ENV_PREFIX}_SECRET nor THREADS_SECRET is set and no \
+                                         key file could be read ({ENV_PREFIX}_SECRET_FILE)"
                                     );
                                     break 'session;
-                                };
-                                if sink.send(Message::Text(
-                                    json!({"type":"auth","secret":s}).to_string()
-                                )).await.is_err() { break 'session; }
-                            } else {
-                                usable = true;
-                                backoff = BACKOFF_MIN_MS;
-                                attempt = 0;
-                                publish(&held, &events, LinkState::Up {
-                                    boot_id: boot_id.clone(),
-                                    since: chrono::Utc::now(),
-                                });
-                                next_id += 1;
-                                let id = format!("{FACE}-learn-{next_id}");
-                                learn_id = Some(id.clone());
-                                if sink.send(Message::Text(json!({
-                                    "type":"request","id":id,"method":"shapes/list","params":{}
-                                }).to_string())).await.is_err() { break 'session; }
+                                }
+                                Err(e) => {
+                                    // An older daemon, or a listener that is not
+                                    // the daemon: nothing is sent.
+                                    let reason = e.explain(&at);
+                                    error!("{reason}");
+                                    publish(&held, &events, LinkState::Down { reason });
+                                    break 'session;
+                                }
+                                Ok(Some(answer)) => {
+                                    // The key is PROVED, never sent.
+                                    if sink.send(Message::Text(
+                                        answer.auth_frame(json!({})).to_string()
+                                    )).await.is_err() { break 'session; }
+                                    door_answer = Some(answer);
+                                }
+                                Ok(None) => {
+                                    usable = true;
+                                    backoff = BACKOFF_MIN_MS;
+                                    attempt = 0;
+                                    publish(&held, &events, LinkState::Up {
+                                        boot_id: boot_id.clone(),
+                                        since: chrono::Utc::now(),
+                                    });
+                                    next_id += 1;
+                                    let id = format!("{FACE}-learn-{next_id}");
+                                    learn_id = Some(id.clone());
+                                    if sink.send(Message::Text(json!({
+                                        "type":"request","id":id,"method":"shapes/list","params":{}
+                                    }).to_string())).await.is_err() { break 'session; }
+                                }
                             }
                         }
                         Some("auth_ack") => {
-                            if v.get("ok").and_then(Value::as_bool) != Some(true) {
-                                error!("the threads daemon rejected our secret");
-                                publish(&held, &events, LinkState::Down {
-                                    reason: "the daemon rejected the secret".into(),
-                                });
+                            // Only the ack to OUR proof, and only once.
+                            let Some(answer) = door_answer.take() else { continue };
+                            if let Err(e) = answer.check_ack(&v) {
+                                let reason = e.explain(&at);
+                                error!("{reason}");
+                                publish(&held, &events, LinkState::Down { reason });
                                 break 'session;
                             }
                             usable = true;

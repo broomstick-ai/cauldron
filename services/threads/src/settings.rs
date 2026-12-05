@@ -39,6 +39,17 @@ pub enum AccountChoice {
     /// to its name on every rehydration — that IS the self-healing case — and it
     /// parks rather than moving when the account is not admissible.
     Named(String),
+    /// **A THREAD ON LOCAL INFERENCE HAS NO ACCOUNT — STORED SO THAT NO
+    /// PUBLISHED DAEMON CAN RUN IT** (LM4 R5, L18i B2). Every published
+    /// release (0.1.19 to 0.1.25) reads this setting as `auto` or `named` only;
+    /// given `"local_inference"` it cannot read the thread's settings and
+    /// refuses its messages ("unknown variant `local_inference`"), where with
+    /// `auto` it re-placed the thread on a Claude account and sent the prompt
+    /// to Anthropic. Only [`ThreadSettings::stored_json`] writes it, for a
+    /// thread whose placement is local inference; [`ThreadSettings::from_stored`]
+    /// reads it back as [`AccountChoice::Auto`], so nothing in memory holds it.
+    /// A client may not name it for a thread on Claude Code.
+    LocalInference,
 }
 
 /// Usage-limit failover policy (§10: "behavior is a PER-THREAD policy flag,
@@ -184,6 +195,15 @@ pub struct ThreadSettings {
     /// tiers keep floating with Claude Code updates. Changeable mid-thread
     /// (Q10).
     pub model: String,
+    /// **WHERE THE THREAD RUNS** (LM1/LM4): `"claude_code"` or
+    /// `"local_inference"`, a fact of its own beside `model`, which is the
+    /// model's own name (`qwen`, `opus`). Written by the door on every create
+    /// and every change of model or resource. A plain string, so a word a
+    /// later build adds never stops this one reading the row. Absent only on
+    /// rows of an unreleased build of this line (read through
+    /// [`crate::local::Placement::of_settings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     #[serde(default)]
     pub account: AccountChoice,
     #[serde(default)]
@@ -1048,11 +1068,23 @@ fn default_budget_key() -> Option<String> {
 }
 
 impl ThreadSettings {
+    /// This thread's resource and model ([`crate::local::Placement`]).
+    pub fn placement(&self) -> crate::local::Placement {
+        crate::local::Placement::of_settings(&self.model, self.resource.as_deref())
+    }
+
+    /// The daemon's INTERNAL lane id for this thread (`local:<name>` on local
+    /// inference): what every lane decision reads. Never stored or shown.
+    pub fn lane_id(&self) -> String {
+        self.placement().lane_id()
+    }
+
     /// A minimal valid settings blob (tests, imports).
     pub fn new(cwd: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             cwd: cwd.into(),
             model: model.into(),
+            resource: None,
             account: AccountChoice::default(),
             append_system_prompt: None,
             add_dirs: Vec::new(),
@@ -1141,7 +1173,32 @@ impl ThreadSettings {
         let raw: Value = serde_json::from_str(settings_json)?;
         let mut out: Self = serde_json::from_value(raw.clone())?;
         out.apply_creator_defaults(&raw);
+        // The stored seal of a thread on local inference (LM4 R5): in memory a
+        // thread on local inference is `Auto`, as it was created.
+        if out.account == AccountChoice::LocalInference {
+            out.account = AccountChoice::Auto;
+        }
         Ok(out)
+    }
+
+    /// **THE SETTINGS AS STORED** (LM4 R5, L18i B2): a thread on local
+    /// inference is written with `account: "local_inference"`, which no
+    /// published daemon can read, so going back to an older release can never
+    /// run it on a Claude account; any other thread exactly as it is.
+    pub fn stored_json(&self) -> serde_json::Result<String> {
+        if self.placement().resource == crate::local::Resource::LocalInference {
+            let mut s = self.clone();
+            s.account = AccountChoice::LocalInference;
+            return serde_json::to_string(&s);
+        }
+        // Not on local inference: the seal never stays (a thread moved off
+        // local inference is stored `auto`, which every release reads).
+        if self.account == AccountChoice::LocalInference {
+            let mut s = self.clone();
+            s.account = AccountChoice::Auto;
+            return serde_json::to_string(&s);
+        }
+        serde_json::to_string(self)
     }
 
     /// Apply a partial update; returns the JSON patch actually applied (for
@@ -1161,6 +1218,10 @@ impl ThreadSettings {
         }
         set!(cwd);
         set!(model);
+        if let Some(r) = patch.resource {
+            applied.insert("resource".to_string(), Value::String(r.clone()));
+            self.resource = Some(r);
+        }
         set!(account);
         set!(append_system_prompt);
         set!(add_dirs);
@@ -1212,6 +1273,9 @@ impl ThreadSettings {
 pub struct SettingsPatch {
     pub cwd: Option<String>,
     pub model: Option<String>,
+    /// Where the thread runs (LM4; see [`ThreadSettings::resource`]). The
+    /// door resolves it with `model` into the pair it stores.
+    pub resource: Option<String>,
     pub account: Option<AccountChoice>,
     #[serde(default, deserialize_with = "some_nullable")]
     pub append_system_prompt: Option<Option<String>>,

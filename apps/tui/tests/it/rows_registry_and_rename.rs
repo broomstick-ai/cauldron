@@ -1065,7 +1065,8 @@ fn no_key_means_two_things_in_the_rename_modal() {
     }
     // A WITNESS: the mode really has a grammar, so an empty walk cannot pass.
     assert_eq!(
-        rows, 16,
+        // 19 since LM4: `↓` and `↑` (a new thread's "runs on") joined `tab`.
+        rows, 19,
         "the modal's row count moved — the sweep above may no longer be walking \
          the grammar it thinks it is"
     );

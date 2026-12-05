@@ -76,6 +76,7 @@ pub const RUNS_A_CRATE_BINARY_AS_A_SUBPROCESS: &[&str] = &[
     "cell_manifest.rs",
     "cutover_cli.rs",
     "delete_arm_disabled.rs",
+    "door_key.rs",
     "drain_pin.rs",
     "health_liveness.rs",
     "health_off_runtime.rs",
@@ -87,8 +88,14 @@ pub const RUNS_A_CRATE_BINARY_AS_A_SUBPROCESS: &[&str] = &[
     // real `security` (round 2).
     "keychain_tripwire.rs",
     "lifecycle_announcement.rs",
+    // `threads --self-check` against scratch config files (reads no
+    // keychain: the check opens no store and no account).
+    "local_inference.rs",
     "migrate_behind_port.rs",
     "preflight_first_exec.rs",
+    // the daemon on a scratch home with two empty fake accounts, and
+    // `threads local-threads [--to-claude]` against it, as drain_pin does.
+    "rollback_to_claude.rs",
     "self_update.rs",
     "stress_driver.rs",
     "ws_protocol.rs",

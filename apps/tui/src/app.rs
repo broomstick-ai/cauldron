@@ -799,6 +799,55 @@ struct SheetState {
     /// [`App::deregister_project`], which presses THIS row rather than
     /// growing a second confirmation grammar beside it.
     armed: Option<SheetAct>,
+    /// **THE MODEL ROW'S PREVIEW**: where pressing the model row
+    /// has moved the choice, not yet sent. Face UI state only — it names a
+    /// model the far end has NOT been told, never a copy of the daemon's.
+    /// Committed by [`App::commit_pending_model`]: after [`MODEL_SETTLE`] with
+    /// no further press, on `esc` out of the sheet, or on a press of another
+    /// row. Dropped with the sheet (a sheet is about one subject).
+    pending_model: Option<PendingModel>,
+}
+
+/// **A MODEL CHOICE BEING PREVIEWED ON THE SHEET** — the step it would send,
+/// and when the row was last pressed.
+#[derive(Debug, Clone)]
+struct PendingModel {
+    step: ModelStep,
+    at: std::time::Instant,
+}
+
+/// **HOW LONG THE MODEL ROW WAITS FOR ANOTHER PRESS** before the previewed
+/// choice is sent. Scrolling Fable → local → Sonnet inside it sends ONE act
+/// (Sonnet), so passing THROUGH a local model on the way to a Claude one never
+/// changes lane. No model-change debounce existed before this; 1.5 s is long
+/// enough for a run of presses and short enough that a single press still
+/// feels like it acts.
+const MODEL_SETTLE: Duration = Duration::from_millis(1500);
+
+/// **THE ID A MODEL STEP SENDS**, as the daemon is told it.
+fn model_step_id(step: &ModelStep) -> String {
+    match step {
+        ModelStep::Claude(m) => acts::model_alias(*m),
+        ModelStep::Local(id) => id.clone(),
+    }
+}
+
+/// **WHAT A COMMIT FROM `current` TO `next` WOULD MEAN**, in one line, when it
+/// crosses the lane (a Claude model ↔ a local one); `None` when it does not.
+pub(crate) fn lane_change_hint(current: Option<&str>, next: &str) -> Option<String> {
+    let from_local = current.is_some_and(is_local_model);
+    let to_local = is_local_model(next);
+    match (from_local, to_local) {
+        (false, true) => Some(
+            "moves the thread to local inference: its turns run on this Mac in a session of their own (fresh, or the thread's earlier one there); the Claude session and account are kept for when it returns"
+                .into(),
+        ),
+        (true, false) => Some(
+            "moves the thread back to Claude Code: it returns to its Claude account and resumes its Claude session; the session on local inference is kept"
+                .into(),
+        ),
+        _ => None,
+    }
 }
 
 /// **THE NAME BOX'S STATE** (TUI-P1a): what it names and what is typed.
@@ -806,6 +855,121 @@ struct SheetState {
 struct Naming {
     target: NameTarget,
     buf: tui_render::compose::Composer,
+    /// A new thread's model, chosen with `tab`: `None` asks the daemon for
+    /// its default (`acts::DAEMON_DEFAULT_MODEL`: Sonnet while a Claude
+    /// account can take it, a registered local model when none can).
+    model: Option<String>,
+}
+
+/// **WHERE A THREAD RUNS, AS THIS FACE OFFERS IT** (LM4). A fact of its own,
+/// chosen on its own row: a model row only ever lists the models of the
+/// resource chosen there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunsOn {
+    /// The pool of Claude Code accounts.
+    Claude,
+    /// Inference on this Mac.
+    Local,
+}
+
+impl RunsOn {
+    /// What a person reads.
+    pub fn words(self) -> &'static str {
+        match self {
+            RunsOn::Claude => "Claude Code",
+            RunsOn::Local => "local inference (this Mac)",
+        }
+    }
+    /// Where a model this face holds runs.
+    pub fn of(model: &str) -> RunsOn {
+        if is_local_model(model) {
+            RunsOn::Local
+        } else {
+            RunsOn::Claude
+        }
+    }
+}
+
+/// The Claude models, in the cycle's order.
+pub const CLAUDE_MODELS: [aui_wire::Model; 3] = [aui_wire::Model::Sonnet, aui_wire::Model::Opus, aui_wire::Model::Fable];
+
+/// **THE RESOURCES THIS FACE OFFERS**: Claude Code always; local inference
+/// only when models are registered for it (`locals`).
+pub fn resources_for(locals: &[String]) -> Vec<RunsOn> {
+    let mut r = vec![RunsOn::Claude];
+    if !locals.is_empty() {
+        r.push(RunsOn::Local);
+    }
+    r
+}
+
+/// **THE MODELS ONE RESOURCE OFFERS, BY THEIR OWN NAMES** — the only list a
+/// model row or cycle is ever drawn from. Never a mix.
+pub fn models_of(r: RunsOn, locals: &[String]) -> Vec<String> {
+    match r {
+        RunsOn::Claude => CLAUDE_MODELS.iter().map(|m| acts::model_alias(*m)).collect(),
+        RunsOn::Local => locals.iter().filter_map(|l| tui_render::local_model_name(l)).collect(),
+    }
+}
+
+/// **ONE PRESS OF `↓` IN THE NEW-THREAD BOX**: the daemon's default → Claude
+/// Code (Sonnet) → local inference (its first model, when any is registered)
+/// → the daemon's default.
+pub(crate) fn next_new_thread_resource(model: Option<&str>, locals: &[String]) -> Option<String> {
+    match model.map(RunsOn::of) {
+        None => Some(acts::model_alias(aui_wire::Model::Sonnet)),
+        Some(RunsOn::Claude) => locals.first().cloned(),
+        Some(RunsOn::Local) => None,
+    }
+}
+
+/// The next model OF THE SAME RESOURCE after `model` (a model this face
+/// holds), as this face holds it: the Threads tab's `tab` (LM4).
+pub(crate) fn next_model_in_resource(model: &str, locals: &[String]) -> String {
+    model_step_id(&next_model_step(Some(model), locals))
+}
+
+/// The name box's words for where a new thread runs.
+fn new_thread_runs_on_words(model: Option<&str>, locals: &[String]) -> String {
+    match model {
+        None => match locals.first().and_then(|l| tui_render::local_model_name(l)) {
+            Some(l) => format!("the daemon's default: Claude Code (sonnet) when an account is logged in, else local inference ({l})"),
+            None => "the daemon's default: Claude Code (sonnet)".to_string(),
+        },
+        Some(m) => RunsOn::of(m).words().to_string(),
+    }
+}
+
+/// **THE NEW-THREAD BOX'S TWO ROWS** (LM4): where it runs, then which of
+/// that resource's models.
+fn new_thread_rows(model: Option<&str>, locals: &[String]) -> Vec<tui_render::SheetRow> {
+    let runs_on_hint = match model.map(RunsOn::of) {
+        Some(RunsOn::Claude) if locals.is_empty() => "↓ back to the daemon's default (no model is registered for local inference)".to_string(),
+        Some(RunsOn::Claude) => format!("↓ changes it to {}", RunsOn::Local.words()),
+        Some(RunsOn::Local) => "↓ back to the daemon's default".to_string(),
+        None => format!("↓ changes it to {}", RunsOn::Claude.words()),
+    };
+    let (model_stem, model_hint) = match model {
+        None => ("model  the daemon's default".to_string(), "↓ first chooses where it runs".to_string()),
+        Some(m) => {
+            let on = RunsOn::of(m);
+            let mut h = format!("tab: {}", models_of(on, locals).join(", "));
+            if on == RunsOn::Local {
+                h.push_str(" · ");
+                h.push_str(LOCAL_USE_NOTE);
+            }
+            (format!("model  {}", tui_render::local_model_name(m).unwrap_or_else(|| m.to_string())), h)
+        }
+    };
+    vec![
+        tui_render::SheetRow {
+            act: SheetAct::RunsOn,
+            stem: format!("runs on  {}", new_thread_runs_on_words(model, locals)),
+            hint: Some(runs_on_hint),
+            avail: tui_render::Avail::Ready,
+        },
+        tui_render::SheetRow { act: SheetAct::Model, stem: model_stem, hint: Some(model_hint), avail: tui_render::Avail::Ready },
+    ]
 }
 
 /// **WHAT THE NAME BOX NAMES.**
@@ -818,8 +982,147 @@ enum NameTarget {
     Thread { id: String },
 }
 
+/// What the next press of the model row sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelStep {
+    Claude(aui_wire::Model),
+    Local(String),
+}
+
+/// **THE LOCAL MODELS THIS FACE OFFERS**: the models registered with this
+/// environment's `inference` service (`cauldron inference models add|pull`),
+/// read from its registry, `<data root>/inference/models.json`, each as
+/// `local:<name>` — the same file the threads daemon leases from, so the
+/// model row offers what a turn can run. `TUI_LOCAL_MODELS` (comma separated
+/// `local:<name>` ids; empty offers none) overrides it. A name the daemon
+/// cannot serve is still safe to pick: its turn fails with the reason and
+/// never falls back to a Claude account.
+pub fn local_models() -> Vec<String> {
+    match std::env::var("TUI_LOCAL_MODELS").ok() {
+        Some(v) => parse_local_models(Some(&v)),
+        None => registered_local_models(),
+    }
+}
+
+/// The registry's models as `local:<name>`, in registration order. Unit
+/// tests read a fixed pair instead, never a real environment's registry.
+fn registered_local_models() -> Vec<String> {
+    if cfg!(test) {
+        return parse_local_models(None);
+    }
+    let Ok(env) = env::Environment::resolve() else { return Vec::new() };
+    registered_local_models_in(&env.data_root)
+}
+
+/// The models registered in one environment's inference registry, under
+/// `data_root`, as `local:<name>` in registration order (the cauldron face
+/// reads the environment it shows, which need not be the process's).
+pub fn registered_local_models_in(data_root: &std::path::Path) -> Vec<String> {
+    let v: serde_json::Value = std::fs::read_to_string(data_root.join("inference").join("models.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    v["models"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["name"].as_str().map(|n| format!("local:{n}"))).collect())
+        .unwrap_or_default()
+}
+
+/// The one line a board shows when the daemon holds no Claude account.
+pub fn no_claude_accounts_line(locals: &[String]) -> String {
+    if locals.is_empty() {
+        "no Claude accounts; no model registered for local inference (`cauldron inference models pull qwen` or `models add`), \
+         or log an account in"
+            .to_string()
+    } else {
+        let names: Vec<String> = locals.iter().map(|l| tui_render::local_model_name(l).unwrap_or_else(|| l.clone())).collect();
+        format!("no Claude accounts; threads can run on local inference (this Mac): {} (no account needed)", names.join(", "))
+    }
+}
+
+fn parse_local_models(v: Option<&str>) -> Vec<String> {
+    match v {
+        None => vec!["local:qwen".into(), "local:gptoss".into()],
+        // Each entry names a model of local inference by its own name
+        // (`qwen`); held inside the face as the daemon's internal id. A
+        // Claude Code model is never offered as one.
+        Some(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter_map(|m| {
+                let name = if m.to_ascii_lowercase().starts_with("local:") { m["local:".len()..].trim() } else { m };
+                let claude = ["opus", "sonnet", "fable", "haiku", "default", "auto"].iter().any(|a| a.eq_ignore_ascii_case(name))
+                    || name.to_ascii_lowercase().starts_with("claude");
+                (!name.is_empty() && !name.contains(':') && !name.eq_ignore_ascii_case("local") && !claude).then(|| format!("local:{name}"))
+            })
+            .collect(),
+    }
+}
+
+/// Is the daemon's model string a local model?
+pub fn is_local_model(m: &str) -> bool {
+    let l = m.trim().to_ascii_lowercase();
+    l == "local" || l.starts_with("local:")
+}
+
+/// **WHERE A THREAD ON LOCAL INFERENCE MAY NOT RUN**, as far as a face can
+/// tell before it asks: inside `~/.aui` (the bucket, `~/.aui/miscellaneous`),
+/// `~/.cauldron` or `~/.claude`, which the threads daemon keeps out of every
+/// local turn's sandbox, or the home directory or above it. The words say
+/// why and how to give the thread a directory; `way_out` names that face's
+/// own. `None` when a local turn may run there (the daemon decides).
+pub fn local_cwd_refusal(cwd: &std::path::Path, home: &std::path::Path, way_out: &str) -> Option<String> {
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    let private = [".aui", ".cauldron", ".claude"].iter().find(|d| cwd.starts_with(home.join(d)));
+    let why = match private {
+        Some(d) => format!("it would run in {}, inside ~/{d}, which a local turn may never read", cwd.display()),
+        None if home.starts_with(cwd) => format!("it would run in {}, your home directory or above it", cwd.display()),
+        None => return None,
+    };
+    Some(format!("a thread on local inference here will be refused: {why}. {way_out}"))
+}
+
+/// The chat face's way out of [`local_cwd_refusal`].
+pub const CHAT_LOCAL_CWD_WAY_OUT: &str = "Press n inside a project instead, and it runs in the project's root";
+
+/// What local threads are for — guidance, said where a local model
+/// is picked and not enforced.
+pub const LOCAL_USE_NOTE: &str =
+    "local inference: for summaries, curation, triage, bulk reading, first-draft design reading — not for code that ships";
+
+/// **ONE PRESS OF THE MODEL ROW: THE NEXT MODEL OF THE SAME RESOURCE**
+/// (LM4). Claude Code: Sonnet → Opus → Fable → Sonnet; local inference: each
+/// registered model in turn. Crossing is [`next_runs_on_step`]'s.
+fn next_model_step(current: Option<&str>, locals: &[String]) -> ModelStep {
+    use aui_wire::Model;
+    let cur = current.unwrap_or("");
+    if is_local_model(cur) {
+        // Local inference's models only, round again (LM4); it never
+        // crosses to Claude Code — that is the "runs on" row's.
+        let at = locals.iter().position(|l| l.eq_ignore_ascii_case(cur.trim()));
+        return match (at, locals.first()) {
+            (Some(i), _) => ModelStep::Local(locals[(i + 1) % locals.len()].clone()),
+            (None, Some(first)) => ModelStep::Local(first.clone()),
+            (None, None) => ModelStep::Local(cur.trim().to_string()),
+        };
+    }
+    let lower = cur.to_ascii_lowercase();
+    let claude = if lower.contains("opus") {
+        Some(Model::Opus)
+    } else if lower.contains("sonnet") {
+        Some(Model::Sonnet)
+    } else if lower.contains("fable") {
+        Some(Model::Fable)
+    } else {
+        None
+    };
+    ModelStep::Claude(next_thread_model(claude))
+}
+
 /// **THE THREAD SHEET'S MODEL CYCLE: Sonnet → Opus → Fable → Sonnet, with NO
-/// `None` step** (TUI-MODEL-TO-DAEMON-R2, inspect F-1).
+/// `None` step**.
 ///
 /// The cycle steps from the model the DAEMON reports, which is always a
 /// concrete model. The shared `Model::cycle_opt` goes Fable → `None`, and
@@ -830,6 +1133,19 @@ enum NameTarget {
 /// told. An unrecognised daemon model (`None` in) starts the cycle at Sonnet,
 /// as `cycle_opt` did. The PROJECT sheet keeps `cycle_opt`: it has no daemon
 /// half, and its `None` is a real AUI state ("back to the default").
+/// **ONE PRESS OF THE "RUNS ON" ROW: THE OTHER RESOURCE, ON ITS FIRST MODEL.**
+/// Local inference → Claude Code on Sonnet; Claude Code → local inference on
+/// the first registered model, or `None` when none is registered.
+fn next_runs_on_step(current: Option<&str>, locals: &[String]) -> Option<ModelStep> {
+    match RunsOn::of(current.unwrap_or("")) {
+        RunsOn::Local => Some(ModelStep::Claude(aui_wire::Model::Sonnet)),
+        RunsOn::Claude => locals.first().map(|l| ModelStep::Local(l.clone())),
+    }
+}
+
+/// Why local inference cannot be chosen here, when it cannot.
+pub const NO_LOCAL_INFERENCE: &str = "local inference: no model is registered for it (`cauldron inference models pull qwen` or `models add`)";
+
 fn next_thread_model(current: Option<aui_wire::Model>) -> aui_wire::Model {
     use aui_wire::Model;
     match current {
@@ -949,6 +1265,7 @@ impl SheetState {
             rename: tui_render::compose::Composer::from_text(summary),
             chosen: None,
             armed: None,
+            pending_model: None,
         }
     }
 
@@ -963,6 +1280,7 @@ impl SheetState {
             rename: tui_render::compose::Composer::new(),
             chosen: None,
             armed: None,
+            pending_model: None,
         }
     }
 
@@ -989,6 +1307,7 @@ fn describe(act: &ThreadAct) -> String {
     match act {
         ThreadAct::SetModel(Some(m)) => format!("model {}", m.label().to_ascii_lowercase()),
         ThreadAct::SetModel(None) => "model back to the default".into(),
+        ThreadAct::SetLocalModel(id) => format!("model {} ({LOCAL_USE_NOTE})", tui_render::shown_model(id)),
         ThreadAct::Interrupt => "interrupt".into(),
         ThreadAct::Compact { .. } => "compact".into(),
         ThreadAct::Rename { .. } => "rename".into(),
@@ -1645,7 +1964,16 @@ impl App {
                             _ => st.compact.clone(),
                         },
                     });
-                    store::sheet(&self.store, project, id, st.cursor, field, self.owners())
+                    let pending = st.pending_model.as_ref().map(|p| model_step_id(&p.step));
+                    store::sheet(
+                        &self.store,
+                        project,
+                        id,
+                        st.cursor,
+                        field,
+                        pending.as_deref(),
+                        self.owners(),
+                    )
                 }
                 Subject::Project { name } => store::project_sheet(
                     &self.store,
@@ -1663,19 +1991,35 @@ impl App {
         self.vs.modal_label = None;
         if let Some(n) = self.naming.as_ref() {
             let (title, label) = match &n.target {
-                NameTarget::New { place, .. } => (
-                    format!("new thread in {place}"),
-                    format!("new thread in {place} — name it · enter creates · esc cancels"),
-                ),
+                NameTarget::New { place, cwd } => {
+                    // A thread on local inference where a local turn may
+                    // never run (the bucket, under ~/.aui) is said before
+                    // enter, as the cauldron face's new-thread box says it.
+                    let refused = n
+                        .model
+                        .as_deref()
+                        .filter(|m| is_local_model(m))
+                        .and_then(|_| local_cwd_refusal(cwd, std::path::Path::new(&self.home), CHAT_LOCAL_CWD_WAY_OUT))
+                        .map(|w| format!(" · {w}"))
+                        .unwrap_or_default();
+                    (
+                        format!("new thread in {place}"),
+                        format!("new thread in {place} — name it · ↓ runs on · tab model · enter creates · esc cancels{refused}"),
+                    )
+                }
                 NameTarget::Thread { id } => (
                     self.store.label_of(id),
                     "rename — enter renames · esc cancels".to_string(),
                 ),
             };
+            let rows = match &n.target {
+                NameTarget::New { .. } => new_thread_rows(n.model.as_deref(), &local_models()),
+                NameTarget::Thread { .. } => Vec::new(),
+            };
             self.vs.sheet = Some(tui_render::SheetView {
                 title,
                 facts: Default::default(),
-                rows: Vec::new(),
+                rows,
                 cursor: 0,
                 armed: None,
                 field: Some(tui_render::SheetField {
@@ -2153,7 +2497,20 @@ impl App {
         // so the second press on the same row is the one that acts.
         let was_armed = self.sheet.as_ref().and_then(|s| s.armed) == Some(row.act);
         self.disarm();
+        // A press on ANY OTHER row is the user moving on from the model: the
+        // previewed choice is committed first, so it is never silently lost.
+        if !matches!(row.act, SheetAct::Model | SheetAct::RunsOn) {
+            self.commit_pending_model();
+        }
         match row.act {
+            // **THE MODEL ROW PREVIEWS; IT DOES NOT SEND**. Each
+            // press moves the shown choice one step along the cycle; the one
+            // choice standing when the presses stop is what is sent.
+            SheetAct::Model => self.preview_model(std::time::Instant::now()),
+            // **WHERE IT RUNS PREVIEWS THE SAME WAY** (LM4): the other
+            // resource on its first model; the model row then cycles that
+            // resource's models only.
+            SheetAct::RunsOn => self.preview_runs_on(std::time::Instant::now()),
             // The two acts that TAKE TEXT open the field instead of firing.
             SheetAct::Compact | SheetAct::Rename => {
                 if let Some(sheet) = self.sheet.as_mut() {
@@ -2319,6 +2676,7 @@ impl App {
         self.naming = Some(Naming {
             target,
             buf: tui_render::compose::Composer::from_text(prefill),
+            model: None,
         });
         self.under = self.view();
         self.vs.mode = Mode::RenameModal;
@@ -2326,15 +2684,25 @@ impl App {
 
     /// **CREATE THE THREAD** — the send `n` used to make on the press, now
     /// made on the name box's `enter`, with the name.
-    fn create_thread(&mut self, cwd: &std::path::Path, place: &str, name: Option<&str>) {
+    fn create_thread(&mut self, cwd: &std::path::Path, place: &str, name: Option<&str>, model: Option<&str>) {
+        // The bucket's directory is made if it is not there: on an install
+        // with no audio interface nothing else makes it, and a turn whose cwd
+        // does not exist cannot be spawned. A directory that cannot be made is
+        // left to the daemon, whose turn then says why.
+        if !cwd.exists() {
+            let _ = std::fs::create_dir_all(cwd);
+        }
         let id = uuid::Uuid::new_v4();
-        let wire = acts::route_new_thread(&id, cwd, aui_wire::Model::default(), name);
+        let wire = acts::route_new_thread(&id, cwd, model.unwrap_or(acts::DAEMON_DEFAULT_MODEL), name);
         // Minted BEFORE the send, so the ack has somewhere to land however fast
         // it comes back.
         self.pending_new_thread = Some(id.to_string());
         self.send_wire(
             wire,
-            format!("a new thread in {place}"),
+            match model {
+                Some(m) => format!("a new thread in {place} on {m}"),
+                None => format!("a new thread in {place} on the default model"),
+            },
             Some(Clears::ThreadCreated),
         );
     }
@@ -2349,7 +2717,7 @@ impl App {
             NameTarget::New { cwd, place } => {
                 self.vs.mode = self.under;
                 let name = (!text.is_empty()).then_some(text.as_str());
-                self.create_thread(cwd, place, name);
+                self.create_thread(cwd, place, name, n.model.as_deref());
             }
             NameTarget::Thread { id } => {
                 if text.is_empty() {
@@ -2395,6 +2763,70 @@ impl App {
         self.fire_project(ProjectAct::Unarchive, row.name);
     }
 
+    /// **ONE PRESS OF THE MODEL ROW: MOVE THE PREVIEW ONE STEP.** The step
+    /// is taken from the previewed choice when there is one, else from what
+    /// the daemon reports the thread runs on. Nothing is sent.
+    /// **ONE PRESS OF THE "RUNS ON" ROW: PREVIEW THE OTHER RESOURCE.** Nothing
+    /// is sent; with no model registered for local inference the press says why.
+    fn preview_runs_on(&mut self, now: std::time::Instant) {
+        let Some(t) = self.sheet_thread() else { return };
+        let daemon = self.store.model_of(&t.id).map(str::to_string);
+        let locals = local_models();
+        let Some(sheet) = self.sheet.as_mut() else { return };
+        let from = sheet.pending_model.as_ref().map(|p| model_step_id(&p.step)).or(daemon);
+        match next_runs_on_step(from.as_deref(), &locals) {
+            Some(step) => sheet.pending_model = Some(PendingModel { step, at: now }),
+            None => self.notice(NO_LOCAL_INFERENCE.to_string(), Severity::Warn),
+        }
+    }
+
+    fn preview_model(&mut self, now: std::time::Instant) {
+        let Some(t) = self.sheet_thread() else { return };
+        let daemon = self.store.model_of(&t.id).map(str::to_string);
+        let Some(sheet) = self.sheet.as_mut() else { return };
+        let from = sheet.pending_model.as_ref().map(|p| model_step_id(&p.step)).or(daemon);
+        let step = next_model_step(from.as_deref(), &local_models());
+        sheet.pending_model = Some(PendingModel { step, at: now });
+    }
+
+    /// **SEND THE PREVIEWED MODEL, IF ONE IS PENDING.** One act, or none when
+    /// the choice came back round to what the daemon already runs.
+    fn commit_pending_model(&mut self) {
+        let Some(pending) = self.sheet.as_mut().and_then(|s| s.pending_model.take()) else {
+            return;
+        };
+        let Some(t) = self.sheet_thread() else { return };
+        let id = model_step_id(&pending.step);
+        if self.store.model_of(&t.id).is_some_and(|m| m.trim().eq_ignore_ascii_case(&id)) {
+            return;
+        }
+        let act = match pending.step {
+            ModelStep::Claude(m) => ThreadAct::SetModel(Some(m)),
+            ModelStep::Local(id) => ThreadAct::SetLocalModel(id),
+        };
+        self.fire(act);
+    }
+
+    /// When the loop should wake to commit a previewed model, if at all.
+    fn model_deadline(&self) -> Option<Duration> {
+        let p = self.sheet.as_ref()?.pending_model.as_ref()?;
+        Some(MODEL_SETTLE.saturating_sub(p.at.elapsed()))
+    }
+
+    /// The preview's clock fired: commit when it has really been quiet for
+    /// [`MODEL_SETTLE`] (a press since re-armed it otherwise).
+    fn on_model_settled(&mut self, now: std::time::Instant) {
+        let due = self
+            .sheet
+            .as_ref()
+            .and_then(|s| s.pending_model.as_ref())
+            .is_some_and(|p| now.saturating_duration_since(p.at) >= MODEL_SETTLE);
+        if due {
+            self.commit_pending_model();
+            self.project();
+        }
+    }
+
     /// Clear any armed row. Called by every press that is not the second press
     /// on the armed row itself, and by leaving the sheet.
     fn disarm(&mut self) {
@@ -2438,7 +2870,15 @@ impl App {
             // `0060` records that the two can disagree and that the daemon's is
             // "what the last turn ran" while the AUI's is "what the next will".
             // Cycling from the observable one is the honest available input.
-            SheetAct::Model => ThreadAct::SetModel(Some(next_thread_model(self.daemon_model(&t.id)))),
+            // Local models join the cycle after Fable (`next_model_step`).
+            SheetAct::Model => match next_model_step(self.store.model_of(&t.id), &local_models()) {
+                ModelStep::Claude(m) => ThreadAct::SetModel(Some(m)),
+                ModelStep::Local(id) => ThreadAct::SetLocalModel(id),
+            },
+            SheetAct::RunsOn => match next_runs_on_step(self.store.model_of(&t.id), &local_models())? {
+                ModelStep::Claude(m) => ThreadAct::SetModel(Some(m)),
+                ModelStep::Local(id) => ThreadAct::SetLocalModel(id),
+            },
             SheetAct::Interrupt => ThreadAct::Interrupt,
             SheetAct::Compact => ThreadAct::Compact { instructions: text },
             SheetAct::Rename => ThreadAct::Rename {
@@ -2459,23 +2899,6 @@ impl App {
             // out rather than wildcarded, for the reason above.
             SheetAct::CopyId => return None,
         })
-    }
-
-    /// The model the DAEMON reports for this thread, mapped onto the AUI's
-    /// three-value vocabulary. Tolerant by design: the daemon's string is
-    /// whatever was configured, and an unrecognised one is `None` — which
-    /// cycles to Sonnet, the AUI's own first step.
-    fn daemon_model(&self, id: &str) -> Option<aui_wire::Model> {
-        let m = self.store.model_of(id)?.to_ascii_lowercase();
-        if m.contains("opus") {
-            Some(aui_wire::Model::Opus)
-        } else if m.contains("sonnet") {
-            Some(aui_wire::Model::Sonnet)
-        } else if m.contains("fable") {
-            Some(aui_wire::Model::Fable)
-        } else {
-            None
-        }
     }
 
     // ── THE ROOT'S BANDS: EXPAND, COLLAPSE, AND REORDER ──────────────────
@@ -5316,6 +5739,16 @@ impl App {
             // whichever region holds the keyboard — so the edge rule lives on
             // the key path (`scroll_key`) and not in `scroll_run`, which the
             // wheel shares.
+            Intent::ScrollDown | Intent::ScrollUp
+                if self.vs.mode == Mode::RenameModal
+                    && self.naming.as_ref().is_some_and(|n| matches!(n.target, NameTarget::New { .. })) =>
+            {
+                // `↓` / `↑`: where it runs (LM4).
+                let locals = local_models();
+                if let Some(n) = self.naming.as_mut() {
+                    n.model = next_new_thread_resource(n.model.as_deref(), &locals);
+                }
+            }
             Intent::ScrollUp => self.scroll_key(true, ROW_STEP),
             Intent::ScrollDown => self.scroll_key(false, ROW_STEP),
             Intent::PageUp => self.scroll_run(true, page),
@@ -5543,6 +5976,9 @@ impl App {
                 // that is deliberate: a draft kept across a door he closed is a
                 // draft he cannot see.
                 Mode::Sheet => {
+                    // `esc` is the confirm: a previewed model is sent now,
+                    // before the sheet that names its thread goes away.
+                    self.commit_pending_model();
                     self.sheet = None;
                     self.vs.sheet = None;
                     self.vs.mode = self.under;
@@ -5651,6 +6087,22 @@ impl App {
                     self.vs.mode = self.under;
                 }
             },
+            // **`tab` IN A NEW THREAD'S NAME BOX CHANGES ITS MODEL**: the
+            // daemon's default, the Claude models, each registered local model.
+            Intent::SwapView if self.vs.mode == Mode::RenameModal => {
+                // `tab`: the next model of the resource it runs on (LM4).
+                let locals = local_models();
+                let mut said = None;
+                if let Some(n) = self.naming.as_mut().filter(|n| matches!(n.target, NameTarget::New { .. })) {
+                    match n.model.as_deref() {
+                        None => said = Some("↓ first chooses where it runs: Claude Code or local inference"),
+                        Some(m) => n.model = Some(model_step_id(&next_model_step(Some(m), &locals))),
+                    }
+                }
+                if let Some(w) = said {
+                    self.notice(w.to_string(), Severity::Calm);
+                }
+            }
             Intent::SwapView => {
                 // The event lane is a SIBLING of whichever surface he was on,
                 // and it owes that surface back — which is why `tab` cannot be
@@ -6288,6 +6740,7 @@ impl App {
             Ev::ComposeIdle => self.on_compose_idle(),
             Ev::HoldIdle => self.on_hold_idle(),
             Ev::IndexSettled => self.on_index_settled(),
+            Ev::ModelSettled => self.on_model_settled(std::time::Instant::now()),
             // Nothing to apply. The redraw at the bottom of the loop IS the
             // handling — see `Ev::LinkTick`.
             Ev::LinkTick => {}
@@ -6485,6 +6938,9 @@ impl App {
             let (lines, map) = tui_render::frame_with_hits(vs, now, area.width, area.height);
             hits = Some(map);
             f.render_widget(Paragraph::new(lines), area);
+            // The one door to the terminal: nothing a turn wrote reaches it
+            // as a control sequence (`tui_render::scrub`).
+            tui_render::scrub::scrub(f.buffer_mut());
         })?;
         if let Some(map) = hits {
             self.hits = map;
@@ -6649,6 +7105,11 @@ pub async fn run(
         if let Some(d) = app.invalidate_deadline() {
             timers.push((d, Ev::IndexSettled));
         }
+        // **THE SEVENTH CLOCK — the model row's preview**,
+        // armed only while a previewed model is waiting to be sent.
+        if let Some(d) = app.model_deadline() {
+            timers.push((d, Ev::ModelSettled));
+        }
         if closed_after_paint {
             break;
         }
@@ -6760,6 +7221,47 @@ pub struct Headless {
     pub out: Option<std::path::PathBuf>,
     /// Write EVERY frame, not only the ones that differ from the last.
     pub every: bool,
+    /// `--keys`: what to press, in order, as if typed (see [`parse_keys`]).
+    /// Empty: the runner only watches.
+    pub keys: Vec<HeadlessKey>,
+}
+
+/// One step of `--keys`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeadlessKey {
+    Key(ratatui::crossterm::event::KeyEvent),
+    /// Wait this long before the next step.
+    Wait(Duration),
+}
+
+/// **`--keys`**: steps separated by `;` — `enter`, `esc`, `tab`, `up`,
+/// `down`, `left`, `right`, `backspace`, one character (`n`), `text:<words>`
+/// (each character typed), `wait:<ms>`. Each step is pressed 400 ms after the
+/// last, starting once the face has had 1.5 s to connect.
+pub fn parse_keys(spec: &str) -> Result<Vec<HeadlessKey>, String> {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let k = |c: KeyCode| HeadlessKey::Key(KeyEvent::new(c, KeyModifiers::NONE));
+    let mut out = Vec::new();
+    for step in spec.split(';').filter(|s| !s.is_empty()) {
+        match step {
+            "enter" => out.push(k(KeyCode::Enter)),
+            "esc" => out.push(k(KeyCode::Esc)),
+            "tab" => out.push(k(KeyCode::Tab)),
+            "up" => out.push(k(KeyCode::Up)),
+            "down" => out.push(k(KeyCode::Down)),
+            "left" => out.push(k(KeyCode::Left)),
+            "right" => out.push(k(KeyCode::Right)),
+            "backspace" => out.push(k(KeyCode::Backspace)),
+            s if s.starts_with("text:") => out.extend(s["text:".len()..].chars().map(|c| k(KeyCode::Char(c)))),
+            s if s.starts_with("wait:") => {
+                let ms: u64 = s["wait:".len()..].parse().map_err(|_| format!("`{s}` is not wait:<milliseconds>"))?;
+                out.push(HeadlessKey::Wait(Duration::from_millis(ms)));
+            }
+            s if s.chars().count() == 1 => out.push(k(KeyCode::Char(s.chars().next().unwrap()))),
+            s => return Err(format!("`{s}` is not a step (enter, esc, tab, up, down, left, right, backspace, a character, text:<words>, wait:<ms>)")),
+        }
+    }
+    Ok(out)
 }
 
 /// **THE FACE WITH NO TERMINAL — every frame it would have drawn, as text.**
@@ -6767,8 +7269,11 @@ pub struct Headless {
 /// The same `App`, the same seam against the same daemon, the same `apply`
 /// and the same `tui_render::frame_with_hits` the live loop draws with; what
 /// it leaves out is exactly what needs a terminal — the input pump, the
-/// alternate screen, the clipboard and the 9010 socket. It therefore cannot
-/// SEND anything: there is no input, and nothing in here calls a verb. It
+/// alternate screen, the clipboard and the 9010 socket. With no `--keys` it
+/// therefore cannot SEND anything: there is no input, and nothing in here
+/// calls a verb. With `--keys` it presses those keys, in order, exactly as the
+/// live face's input pump would hand them over — so `n`, a name, `tab` to a
+/// model and `enter` create a thread, and typing and `enter` send to it. It
 /// opens one thread (a `threads/log` subscribe and a `threads` hold, the
 /// same reads the live face makes) and dumps each distinct frame, stamped
 /// with milliseconds since start, until `seconds` have passed.
@@ -6801,6 +7306,23 @@ pub async fn run_headless(opts: Headless, home: String, tz_offset_minutes: i32) 
     } else {
         app.project();
     }
+    if !opts.keys.is_empty() {
+        let (tx, keys) = (tx.clone(), opts.keys.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            for step in keys {
+                match step {
+                    HeadlessKey::Wait(d) => tokio::time::sleep(d).await,
+                    HeadlessKey::Key(k) => {
+                        if tx.send(Ev::Input(vec![crate::event::Input::Key(k)])).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+            }
+        });
+    }
     let mut sink: Box<dyn Write> = match &opts.out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => Box::new(std::io::stdout()),
@@ -6816,7 +7338,7 @@ pub async fn run_headless(opts: Headless, home: String, tz_offset_minutes: i32) 
             .iter()
             .map(|l| {
                 let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
-                format!("{}\n", s.trim_end())
+                format!("{}\n", tui_render::scrub::safe_text(&s).replace('\n', " ").trim_end())
             })
             .collect();
         if opts.every || last.as_deref() != Some(text.as_str()) {
@@ -10587,7 +11109,7 @@ mod tests {
         assert_eq!(app.vs.mode, Mode::Sheet, "`o` did not open the options");
         let sheet = app.vs.sheet.as_ref().expect("a sheet");
         assert_eq!(sheet.title, "thread t1");
-        assert_eq!(sheet.rows.len(), 9, "the sheet's act set changed");
+        assert_eq!(sheet.rows.len(), 10, "the sheet's act set changed (LM4 added `runs on`)");
 
         // `←` closes it and hands back the surface it was opened from.
         app.on_intent(Intent::Back);
@@ -10664,13 +11186,13 @@ mod tests {
         app.store.link = LinkState::Connected;
         app.project();
         assert!(
-            app.vs.sheet.as_ref().expect("a sheet").rows[2]
+            app.vs.sheet.as_ref().expect("a sheet").rows[3]
                 .avail
                 .is_ready(),
             "compact is not available with the daemon connected"
         );
 
-        app.on_intent(Intent::SheetAct(2));
+        app.on_intent(Intent::SheetAct(3));
         assert_eq!(
             app.vs.mode,
             Mode::SheetField,
@@ -11743,6 +12265,118 @@ mod tests {
     /// (the named create's bytes go red); open the thread in `create_thread`
     /// instead of on the ack; drop the `pending_new_thread = None` from the
     /// `Err` arm (the refused-then-accepted case opens the dead id).
+    /// **A NEW THREAD'S MODEL IS CHOSEN IN ITS NAME BOX, AND SHOWN THERE.**
+    /// With no choice the create asks the daemon for its default (`auto`:
+    /// Sonnet while a Claude account can take it, a registered local model
+    /// when none can), and the box says so, naming the local model. `tab`
+    /// steps through the Claude models and then each local model, and the
+    /// create carries the one shown. A rename's box ignores `tab`.
+    #[tokio::test]
+    async fn a_new_threads_model_is_chosen_and_shown_in_its_name_box() {
+        // LM4, KEY-DRIVEN, BOTH RESOURCES: `↓`/`↑` change where it runs (the
+        // daemon's default → Claude Code → local inference → the default),
+        // `tab` its model among THAT resource's models only; the create
+        // carries the pair; no row says `local:`.
+        use tui_render::Key;
+        let created = |a: &App| match a.last_wire.as_ref() {
+            Some(acts::Wire::Daemon(acts::Verb::Create { settings, .. })) => settings.clone(),
+            other => panic!("no create was sent: {other:?}"),
+        };
+        let rows = |a: &App| -> Vec<String> { a.vs.sheet.as_ref().unwrap().rows.iter().map(|r| r.words()).collect() };
+        let mut app = self::app();
+        with_two_projects(&mut app);
+        app.on_intent(press(&app, Key::Char('n')));
+        app.project();
+        let label = app.vs.modal_label.clone().unwrap_or_default();
+        assert!(label.contains("↓ runs on · tab model"), "{label}");
+        let r = rows(&app);
+        assert!(r[0].contains("runs on  the daemon's default: Claude Code (sonnet) when an account is logged in, else local inference (qwen)"), "{r:?}");
+        assert!(r[1].starts_with("model  the daemon's default"), "{r:?}");
+        app.on_intent(press(&app, Key::Enter));
+        assert_eq!(created(&app)["model"], "auto", "no choice asks for the daemon's default");
+        assert!(created(&app).get("resource").is_none(), "the default names no resource");
+
+        let mut app = self::app();
+        with_two_projects(&mut app);
+        app.on_intent(press(&app, Key::Char('n')));
+        assert_eq!(press(&app, Key::Down), Intent::ScrollDown);
+        app.on_intent(press(&app, Key::Down));
+        app.project();
+        let r = rows(&app);
+        assert!(r[0].starts_with("runs on  Claude Code") && r[1].starts_with("model  sonnet"), "{r:?}");
+        assert!(!r[1].contains("qwen") && !r[1].contains("gptoss"), "a model of local inference on the Claude list: {r:?}");
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            app.on_intent(press(&app, Key::Tab));
+            seen.push(app.naming.as_ref().unwrap().model.clone().unwrap_or_default());
+        }
+        assert_eq!(seen, ["opus", "fable", "sonnet"], "tab stays on Claude Code");
+        app.on_intent(press(&app, Key::Down));
+        app.project();
+        let r = rows(&app);
+        assert!(r[0].starts_with("runs on  local inference (this Mac)") && r[1].starts_with("model  qwen"), "{r:?}");
+        assert!(!r.iter().any(|x| x.contains("local:") || x.contains("sonnet") || x.contains("opus")), "{r:?}");
+        app.on_intent(press(&app, Key::Tab));
+        assert_eq!(app.naming.as_ref().unwrap().model.as_deref(), Some("local:gptoss"));
+        app.on_intent(press(&app, Key::Tab));
+        assert_eq!(app.naming.as_ref().unwrap().model.as_deref(), Some("local:qwen"), "tab stays on local inference");
+        assert_eq!(app.vs.mode, Mode::RenameModal, "the keys did not leave the box");
+        app.on_intent(press(&app, Key::Enter));
+        let s = created(&app);
+        assert_eq!((&s["resource"], &s["model"]), (&serde_json::json!("local_inference"), &serde_json::json!("qwen")), "{s}");
+        // ↓ from local inference: back to the daemon's default.
+        let mut app = self::app();
+        with_two_projects(&mut app);
+        app.on_intent(press(&app, Key::Char('n')));
+        for _ in 0..3 {
+            app.on_intent(press(&app, Key::Down));
+        }
+        assert_eq!(app.naming.as_ref().unwrap().model, None);
+    }
+
+    /// **A THREAD ON LOCAL INFERENCE WITH NO ROOT IS SAID TO BE REFUSED, IN
+    /// ITS NAME BOX.** `n` outside a project makes the thread in the bucket
+    /// (`~/.aui/miscellaneous`), which the threads daemon keeps out of every
+    /// local turn's sandbox: its turn would be refused. The box says so once
+    /// the choice is local inference, and how to give it a directory; inside
+    /// a project (its root) it says nothing of the kind.
+    #[tokio::test]
+    async fn the_name_box_says_a_local_thread_without_a_root_will_be_refused() {
+        let local_choice = |app: &mut App| {
+            for _ in 0..8 {
+                if app.naming.as_ref().and_then(|n| n.model.clone()).is_some_and(|m| is_local_model(&m)) {
+                    return;
+                }
+                app.on_intent(press(app, tui_render::Key::Down));
+            }
+            panic!("↓ never reached local inference");
+        };
+        let mut app = self::app();
+        with_two_projects(&mut app);
+        app.on_intent(press(&app, tui_render::Key::Char('n')));
+        app.project();
+        let label = app.vs.modal_label.clone().unwrap_or_default();
+        assert!(!label.contains("will be refused"), "a Claude choice was warned: {label}");
+        local_choice(&mut app);
+        app.project();
+        let label = app.vs.modal_label.clone().unwrap_or_default();
+        assert!(label.contains("will be refused") && label.contains(".aui"), "no warning in the bucket: {label}");
+        assert!(label.contains("inside a project"), "the way out is not said: {label}");
+
+        let mut app = self::app();
+        with_two_projects(&mut app);
+        let at = app.store.projects().iter().position(|p| p.name == "harness").expect("harness");
+        app.store.enter_project(at);
+        app.vs.mode = Mode::List;
+        app.project();
+        app.on_intent(press(&app, tui_render::Key::Char('n')));
+        local_choice(&mut app);
+        app.project();
+        let label = app.vs.modal_label.clone().unwrap_or_default();
+        assert!(label.contains("new thread in harness"), "not in the project: {label}");
+        assert!(!label.contains("will be refused"), "a project's root was warned: {label}");
+    }
+
     #[tokio::test]
     async fn n_names_a_thread_then_creates_it_and_the_door_opens_on_the_ack() {
         let mut app = app();
@@ -11908,8 +12542,16 @@ mod tests {
         a.project();
     }
 
-    /// Press the sheet's `model` row, through the row the sheet drew.
+    /// Press the sheet's `model` row ONCE, through the row the sheet drew, and
+    /// let the preview settle (the row previews; the choice is
+    /// sent when the presses stop). One press + settle = one act.
     fn press_model_row(a: &mut App) {
+        cycle_model_row(a);
+        settle_model(a);
+    }
+
+    /// Press the model row without letting it settle: a preview only.
+    fn cycle_model_row(a: &mut App) {
         let i = a
             .vs
             .sheet
@@ -11917,6 +12559,158 @@ mod tests {
             .and_then(|v| store::sheet_row_for(v, SheetAct::Model))
             .expect("no model row");
         a.on_intent(Intent::SheetAct(i));
+    }
+
+    /// The preview's clock fires as if [`MODEL_SETTLE`] had passed.
+    fn settle_model(a: &mut App) {
+        a.on_model_settled(std::time::Instant::now() + MODEL_SETTLE);
+    }
+
+    /// The model row's stem and hint as drawn.
+    fn model_row_words(a: &App) -> (String, String) {
+        let v = a.vs.sheet.as_ref().expect("a sheet");
+        let i = store::sheet_row_for(v, SheetAct::Model).expect("no model row");
+        (v.rows[i].stem.clone(), v.rows[i].hint.clone().unwrap_or_default())
+    }
+
+    /// **PASSING THROUGH A LOCAL MODEL SENDS NOTHING BUT THE MODEL THE USER
+    /// STOPS ON** (the face half). Fable → local:qwen →
+    /// local:gptoss → Sonnet, pressed in a run, tells the daemon ONE thing:
+    /// sonnet. The rows in between are previews, drawn as `model fable → …`,
+    /// and the lane-crossing ones say what crossing means. FORCED RED by
+    /// sending from `preview_model`.
+    #[tokio::test]
+    async fn cycling_through_local_models_sends_one_act() {
+        // LM4: on Claude Code the model row cycles the Claude models only:
+        // fable → sonnet → opus; a run of presses sends one act.
+        let (mut a, _out) = model_sheet("fable");
+        a.last_daemon_wire = None;
+        cycle_model_row(&mut a);
+        assert_eq!(a.last_daemon_wire, None, "a preview press told the daemon");
+        assert_eq!(model_row_words(&a).0, "model fable → sonnet");
+        cycle_model_row(&mut a);
+        let (stem, hint) = model_row_words(&a);
+        assert_eq!(stem, "model fable → opus");
+        assert!(!hint.contains("moves the thread") && !hint.contains("qwen"), "{hint}");
+        a.on_model_settled(std::time::Instant::now());
+        assert_eq!(a.last_daemon_wire, None, "an early clock committed");
+        settle_model(&mut a);
+        assert_eq!(
+            a.last_daemon_wire,
+            Some(acts::Wire::Daemon(acts::Verb::Model { thread: MODEL_TID.into(), model: "opus".into() })),
+        );
+        a.last_daemon_wire = None;
+        settle_model(&mut a);
+        assert_eq!(a.last_daemon_wire, None, "the same choice was sent twice");
+        assert!(a.model_deadline().is_none(), "a clock stayed armed with nothing pending");
+    }
+
+    /// **`esc` CONFIRMS: THE PREVIEW IS SENT AT ONCE**, and a cycle that comes
+    /// back round to the model the daemon runs sends nothing.
+    #[tokio::test]
+    async fn esc_commits_the_preview_and_a_full_circle_sends_nothing() {
+        let (mut a, _out) = model_sheet("opus");
+        a.last_daemon_wire = None;
+        cycle_model_row(&mut a); // → fable
+        a.on_intent(Intent::Back);
+        assert_eq!(
+            a.last_daemon_wire,
+            Some(acts::Wire::Daemon(acts::Verb::Model { thread: MODEL_TID.into(), model: "fable".into() })),
+            "esc did not commit the previewed model"
+        );
+
+        let (mut a, _out) = model_sheet("sonnet");
+        a.last_daemon_wire = None;
+        for _ in 0..3 {
+            cycle_model_row(&mut a); // opus fable sonnet
+        }
+        assert_eq!(model_row_words(&a).0, "model sonnet → sonnet");
+        settle_model(&mut a);
+        assert_eq!(a.last_daemon_wire, None, "a full circle sent an act");
+    }
+
+    /// **KEY-DRIVEN, BOTH RESOURCES, ON A THREAD'S OPTIONS** (LM4): `↓`/`↑`
+    /// walk the sheet's rows and `enter` presses one. On Claude Code the model
+    /// row cycles sonnet → opus → fable → sonnet, never a model of local
+    /// inference; the `runs on` row moves the thread to local inference on
+    /// its first model; there the model row cycles its registered models
+    /// only, by their own names; the act sent is the pair.
+    #[tokio::test]
+    async fn the_model_cycle_and_the_runs_on_row_driven_by_keys_on_both_resources() {
+        use tui_render::Key;
+        let (mut a, _out) = model_sheet("sonnet");
+        let key = |a: &mut App, k: Key| {
+            let i = press(a, k);
+            a.on_intent(i);
+        };
+        let runs_on = |a: &App| {
+            let v = a.vs.sheet.as_ref().unwrap();
+            let i = store::sheet_row_for(v, SheetAct::RunsOn).unwrap();
+            v.rows[i].stem.clone()
+        };
+        let v = a.vs.sheet.as_ref().unwrap();
+        assert_eq!(v.rows[0].act, SheetAct::RunsOn, "where it runs is the first row");
+        assert_eq!(v.rows[1].act, SheetAct::Model);
+        assert_eq!(runs_on(&a), "runs on Claude Code");
+        key(&mut a, Key::Down);
+        let mut stems = Vec::new();
+        for _ in 0..3 {
+            key(&mut a, Key::Enter);
+            stems.push(model_row_words(&a).0);
+        }
+        assert_eq!(stems, ["model sonnet → opus", "model sonnet → fable", "model sonnet → sonnet"]);
+        assert!(!model_row_words(&a).1.contains("qwen"), "the Claude model row names local inference's models");
+        key(&mut a, Key::Up);
+        a.last_daemon_wire = None;
+        key(&mut a, Key::Enter);
+        assert_eq!(a.last_daemon_wire, None, "the runs-on press sent before it settled");
+        assert_eq!(runs_on(&a), "runs on Claude Code → local inference (this Mac)");
+        assert_eq!(model_row_words(&a).0, "model qwen");
+        key(&mut a, Key::Down);
+        key(&mut a, Key::Enter);
+        assert_eq!(model_row_words(&a).0, "model gptoss", "the cycle left the resource");
+        settle_model(&mut a);
+        assert!(
+            matches!(&a.last_daemon_wire, Some(acts::Wire::Daemon(acts::Verb::Model { model, .. })) if model == "local:gptoss"),
+            "{:?}",
+            a.last_daemon_wire
+        );
+        assert_eq!(acts::model_patch("local:gptoss"), serde_json::json!({"resource": "local_inference", "model": "gptoss"}));
+        daemon_reports_model(&mut a, "local:gptoss");
+        assert_eq!(runs_on(&a), "runs on local inference (this Mac)");
+        let mut stems = Vec::new();
+        for _ in 0..3 {
+            key(&mut a, Key::Enter);
+            stems.push(model_row_words(&a).0);
+        }
+        assert_eq!(stems, ["model gptoss → qwen", "model gptoss → gptoss", "model gptoss → qwen"]);
+        let h = model_row_words(&a).1;
+        assert!(!h.contains("sonnet") && !h.contains("opus") && !h.contains("fable"), "{h}");
+        for r in &a.vs.sheet.as_ref().unwrap().rows {
+            assert!(!r.words().contains("local:"), "a row shows `local:`: {}", r.words());
+        }
+    }
+
+    /// **A LOCAL THREAD GOING BACK TO CLAUDE SAYS IT RETURNS TO ITS SESSION**
+    /// (the other lane direction), and a local → local change crosses nothing.
+    #[tokio::test]
+    async fn the_lane_hint_reads_both_directions() {
+        // LM4: crossing is the "runs on" row's; the model row stays on its
+        // resource.
+        let (mut a, _out) = model_sheet("local:gptoss");
+        let i = store::sheet_row_for(a.vs.sheet.as_ref().unwrap(), SheetAct::RunsOn).unwrap();
+        a.on_intent(Intent::SheetAct(i));
+        let v = a.vs.sheet.as_ref().unwrap();
+        let w = v.rows[i].words();
+        assert!(v.rows[i].stem.starts_with("runs on local inference (this Mac) → Claude Code"), "{w}");
+        assert!(w.contains("moves the thread back to Claude Code") && w.contains("resumes its Claude session"), "{w}");
+        assert_eq!(model_row_words(&a).0, "model sonnet");
+        let (mut a, _out) = model_sheet("local:qwen");
+        cycle_model_row(&mut a);
+        let (stem, hint) = model_row_words(&a);
+        assert_eq!(stem, "model qwen → gptoss");
+        assert!(!hint.contains("moves the thread"), "{hint}");
+        assert_eq!(lane_change_hint(Some("opus"), "sonnet"), None);
     }
 
     /// The `ActDone` one half of the model act in flight would post.
@@ -12124,20 +12918,21 @@ mod tests {
         assert_eq!(job.kind(), "set_thread_model");
     }
 
-    /// **THE MODEL CYCLE VISITS EVERY MODEL AND COMES BACK**. Once the
-    /// cycle went Fable → `None`, which patched only the AUI; the
+    /// **THE MODEL CYCLE VISITS EVERY MODEL AND COMES BACK**. Once
+    /// the cycle went Fable → `None`, which patched only the AUI; the
     /// daemon stayed on Fable, so the next press computed `None` again and the
     /// thread could never leave Fable. Here each press is answered the way the
-    /// daemon answers a patch — its row now reports the model — and four
-    /// presses go sonnet → opus → fable → sonnet → opus, every one of them a
-    /// model the DAEMON is told.
+    /// daemon answers a patch — its row now reports the model — and six
+    /// presses go sonnet → opus → fable → each offered local model (the
+    /// default `TUI_LOCAL_MODELS`, which no test sets) → sonnet → opus, every
+    /// one of them a model the DAEMON is told.
     ///
     /// FORCED RED by putting `aui_wire::Model::cycle_opt` back in `act_for`.
     #[tokio::test]
     async fn the_model_cycle_visits_every_model_and_comes_back() {
         let (mut a, _out) = model_sheet("sonnet");
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..6 {
             a.last_daemon_wire = None;
             press_model_row(&mut a);
             let Some(acts::Wire::Daemon(acts::Verb::Model { model: m, .. })) = a.last_daemon_wire.clone() else {
@@ -12146,7 +12941,11 @@ mod tests {
             daemon_reports_model(&mut a, &m);
             seen.push(m);
         }
-        assert_eq!(seen, ["opus", "fable", "sonnet", "opus"], "the cycle did not come back");
+        assert_eq!(
+            seen,
+            ["opus", "fable", "sonnet", "opus", "fable", "sonnet"],
+            "the cycle did not come back, or left Claude Code"
+        );
         // And the pure step, over every input including an unrecognised model.
         use aui_wire::Model;
         assert_eq!(next_thread_model(None), Model::Sonnet);
@@ -15351,5 +16150,124 @@ mod tests {
         assert_eq!(a.store.open_id(), Some("c-a"), "enter did not ENTER the node");
         assert!(tree_ids(&a).iter().any(|(id, d, _)| id == "g-1" && *d == 2), "enter did not EXPAND it");
         assert_eq!(a.vs.tree.rows[0].id, TreeId::Thread("t1".into()), "entering re-rooted the tree");
+    }
+}
+
+#[cfg(test)]
+mod local_model_tests {
+    use super::*;
+
+    #[test]
+    fn headless_keys_parse_every_step_and_refuse_the_rest() {
+        use ratatui::crossterm::event::KeyCode;
+        let k = parse_keys("n;tab;text:hi there;enter;wait:500;esc").unwrap();
+        let codes: Vec<String> = k
+            .iter()
+            .map(|s| match s {
+                HeadlessKey::Key(e) => format!("{:?}", e.code),
+                HeadlessKey::Wait(d) => format!("wait {}", d.as_millis()),
+            })
+            .collect();
+        assert_eq!(codes[0], format!("{:?}", KeyCode::Char('n')));
+        assert_eq!(codes[1], format!("{:?}", KeyCode::Tab));
+        assert_eq!(codes.len(), 2 + "hi there".len() + 3);
+        assert!(codes.contains(&"wait 500".to_string()));
+        assert!(parse_keys("ctrl-zz").is_err());
+        assert!(parse_keys("wait:soon").is_err());
+    }
+
+    fn locals() -> Vec<String> {
+        vec!["local:qwen".into(), "local:gptoss".into()]
+    }
+
+    /// **THE CYCLE**: Sonnet → Opus → Fable → each local model → Sonnet.
+    #[test]
+    fn the_model_cycle_reaches_every_local_model_and_comes_back() {
+        // LM4: each cycle stays on its resource; crossing is next_runs_on_step.
+        use aui_wire::Model;
+        let l = locals();
+        assert_eq!(next_model_step(Some("sonnet"), &l), ModelStep::Claude(Model::Opus));
+        assert_eq!(next_model_step(Some("opus"), &l), ModelStep::Claude(Model::Fable));
+        assert_eq!(next_model_step(Some("fable"), &l), ModelStep::Claude(Model::Sonnet));
+        assert_eq!(next_model_step(Some("local:qwen"), &l), ModelStep::Local("local:gptoss".into()));
+        assert_eq!(next_model_step(Some("local:gptoss"), &l), ModelStep::Local("local:qwen".into()));
+        assert_eq!(next_model_step(Some("local:unknown"), &l), ModelStep::Local("local:qwen".into()));
+        assert_eq!(next_model_step(None, &l), ModelStep::Claude(Model::Sonnet));
+        assert_eq!(next_runs_on_step(Some("opus"), &l), Some(ModelStep::Local("local:qwen".into())));
+        assert_eq!(next_runs_on_step(Some("local:gptoss"), &l), Some(ModelStep::Claude(Model::Sonnet)));
+        assert_eq!(next_runs_on_step(Some("opus"), &[]), None, "no registered model: no local inference");
+    }
+
+    /// **NO MODEL LIST HOLDS A LOCAL ENTRY** (the public line's test, LM4):
+    /// for no registered model and for two, and for every model a thread can
+    /// be on: each resource's model list is its own (the Claude list is
+    /// exactly sonnet, opus, fable; local inference's holds no Claude model
+    /// and nothing starting `local`); six steps of every model cycle (the
+    /// chat face's and the Threads tab's) never change resource; and no row
+    /// of the new-thread boxes says `local:` or "local model".
+    #[test]
+    fn no_model_list_holds_a_local_entry() {
+        let two = locals();
+        let offers: [&[String]; 2] = [&[], &two];
+        for l in offers {
+            let claude = models_of(RunsOn::Claude, l);
+            assert_eq!(claude, vec!["sonnet", "opus", "fable"]);
+            for r in resources_for(l) {
+                for m in models_of(r, l) {
+                    assert!(!m.to_ascii_lowercase().starts_with("local") && !m.contains(':'), "{r:?} offers {m:?}");
+                    if r == RunsOn::Local {
+                        assert!(!claude.contains(&m), "a Claude model among local inference's: {m}");
+                    }
+                }
+            }
+            let mut starts: Vec<String> = claude.clone();
+            starts.extend(l.iter().cloned());
+            for start in starts {
+                let on = RunsOn::of(&start);
+                let mut a = start.clone();
+                for _ in 0..6 {
+                    a = model_step_id(&next_model_step(Some(&a), l));
+                    assert_eq!(RunsOn::of(&a), on, "the chat face's cycle crossed from {start} to {a}");
+                }
+                // The Threads tab's box (0.1.22's design): the models of one
+                // resource are that resource's only.
+                use crate::cauldron::threads as ct;
+                let lm: Vec<ct::LocalModel> = l.iter().map(|x| {
+                    let k = tui_render::local_model_name(x).unwrap_or_else(|| x.clone());
+                    ct::LocalModel { key: k.clone(), name: k }
+                }).collect();
+                let r = if on == RunsOn::Local { ct::Resource::Local } else { ct::Resource::Claude };
+                for m in ct::models_of(r, &lm) {
+                    assert_eq!(RunsOn::of(&ct::daemon_model(r, &m)), on, "the Threads tab's {r:?} list holds {m}");
+                    assert!(!m.to_ascii_lowercase().starts_with("local"), "{m}");
+                }
+                for row in new_thread_rows(Some(&start), l) {
+                    let w = row.words();
+                    assert!(!w.contains("local:") && !w.contains("local model"), "{w:?}");
+                    if row.act == SheetAct::Model && on == RunsOn::Claude {
+                        assert!(!w.contains("qwen") && !w.contains("gptoss"), "a local inference model on the Claude list: {w}");
+                    }
+                    if row.act == SheetAct::Model && on == RunsOn::Local {
+                        assert!(!w.contains("sonnet") && !w.contains("opus") && !w.contains("fable"), "{w}");
+                    }
+                }
+            }
+            for row in new_thread_rows(None, l) {
+                assert!(!row.words().contains("local:"), "{}", row.words());
+            }
+        }
+    }
+
+    #[test]
+    fn the_offered_local_models_come_from_the_environment() {
+        assert_eq!(parse_local_models(None), locals());
+        assert_eq!(parse_local_models(Some("")), Vec::<String>::new());
+        assert_eq!(
+            parse_local_models(Some(" local:a , opus, local:, local:b ")),
+            vec!["local:a".to_string(), "local:b".to_string()]
+        );
+        assert!(is_local_model("local:qwen") && is_local_model("LOCAL:x") && !is_local_model("opus"));
+        assert!(describe(&ThreadAct::SetLocalModel("local:qwen".into())).contains("not for code that ships"));
+        assert_eq!(describe(&ThreadAct::SetLocalModel("local:qwen".into())).split(" (").next(), Some("model qwen · local inference"));
     }
 }

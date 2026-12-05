@@ -213,6 +213,21 @@ fn plain_id(a: &Map<String, Value>, k: &str) -> Result<String, Refusal> {
     Ok(v.to_string())
 }
 
+/// **WHERE THE RIPPLE'S MODEL RAN** (LM4 R3, L17i F5): `resource`
+/// (`claude_code` or `local_inference`) beside the model's own name in
+/// `meta.ripple`, when the ripples service says it. Absent from an older
+/// service; anything else is refused.
+fn with_resource(mut ripple: Value, a: &Map<String, Value>) -> Result<Value, Refusal> {
+    match a.get("resource") {
+        None | Some(Value::Null) => Ok(ripple),
+        Some(Value::String(r)) if r == "claude_code" || r == "local_inference" => {
+            ripple["resource"] = Value::String(r.clone());
+            Ok(ripple)
+        }
+        Some(_) => Err(usage("`resource` is `claude_code` or `local_inference`")),
+    }
+}
+
 fn run(door: &Door, verb: &str, a: &Map<String, Value>) -> Result<Value, Refusal> {
     let t = door.ripple_target(s(a, "cauldron")?)?;
     match verb {
@@ -351,6 +366,7 @@ fn rput(door: &Door, t: &Target, a: &Map<String, Value>) -> Result<Value, Refusa
         "run": run,
         "model": plain_id(a, "model")?,
     });
+    let ripple = with_resource(ripple, a)?;
     let records: Vec<Value> = match a.get("records") {
         Some(Value::Array(r)) => r.clone(),
         _ => return Err(usage("`records` must be a list")),
@@ -699,6 +715,7 @@ fn rcheck(door: &Door, t: &Target, a: &Map<String, Value>) -> Result<Value, Refu
         "run": run,
         "model": plain_id(a, "model")?,
     });
+    let ripple = with_resource(ripple, a)?;
     let records: Vec<Value> = match a.get("records") {
         Some(Value::Array(r)) => r.clone(),
         _ => return Err(usage("`records` must be a list")),

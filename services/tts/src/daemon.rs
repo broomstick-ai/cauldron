@@ -37,7 +37,20 @@ pub async fn run(se: ServiceEnv) -> Result<()> {
     std::fs::create_dir_all(&store).with_context(|| format!("creating {}", store.display()))?;
     seam::attach_sink(&config::warnings_dir(&se.data_dir));
     let cfg = Config::load(&store.join("config.toml"))?;
+    let mut cfg = cfg;
     let listener = server::bind(cfg.ws_addr(&se.env)?).await?;
+    // THE DOOR IS CLOSED BY DEFAULT: with no secret configured, every client
+    // presents the key in `<data dir>/door.secret` (0600, kept across
+    // restarts). A face that cannot read it set `secret` in `store/config.toml`
+    // (or `$TTS_SECRET`) to the same value it presents. Presented in PLAIN
+    // form (`{"type":"auth","secret":…}`): tts does not take the door key's
+    // challenge-response v2 that the threads door requires (`shapewire::door`),
+    // because its only clients are outside this tree. A process holding tts's
+    // port can collect this key; moving tts to v2 is a client change first.
+    if cfg.effective_secret().is_none() {
+        let p = se.data_dir.join("door.secret");
+        cfg.door_key = Some(env::door_keys::ensure(&p).with_context(|| format!("the door key {}", p.display()))?);
+    }
     let manager = build_manager(store.clone(), cfg)?;
     match manager.boot_sweep() {
         Ok(report) => tracing::info!(%report, "boot sweep"),

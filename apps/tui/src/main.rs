@@ -156,6 +156,13 @@ fn main() -> Result<()> {
         // coherent; this face never probes it.
         std::env::set_var("TUI_THREADS_PORT", &port);
     }
+    // THE DOOR KEY, handed to the seam the same way: a path (never the key)
+    // in a variable the seam reads at each connection.
+    if std::env::var_os("TUI_THREADS_SECRET_FILE").is_none() {
+        if let Some(p) = tui::cauldron_env::door_key_file() {
+            std::env::set_var("TUI_THREADS_SECRET_FILE", p);
+        }
+    }
     tui::cauldron_env::set_resolved(resolved);
     if pool {
         return tui::pool::cli::main(pool_argv);
@@ -295,6 +302,7 @@ impl Args {
         let mut it = argv.peekable();
         let hl = |h: &mut Option<app::Headless>| -> app::Headless {
             h.clone().unwrap_or(app::Headless {
+                keys: Vec::new(),
                 thread: None,
                 seconds: 20,
                 width: 120,
@@ -314,6 +322,12 @@ impl Args {
                 "--every" => {
                     let mut h = hl(&mut headless);
                     h.every = true;
+                    headless = Some(h);
+                }
+                "--keys" => {
+                    let v = it.next().ok_or_else(|| anyhow::anyhow!("tui: --keys needs a value"))?;
+                    let mut h = hl(&mut headless);
+                    h.keys = app::parse_keys(&v).map_err(|e| anyhow::anyhow!("tui: --keys: {e}"))?;
                     headless = Some(h);
                 }
                 "--thread" | "--seconds" | "--size" | "--out" => {
@@ -363,7 +377,7 @@ impl Args {
                          accepts: no endpoint arguments — the daemon is named by \
                          $TUI_THREADS_CHASSIS_PORT (default {})\n  \
                          and: --headless [--thread ID] [--seconds N] [--size WxH] \
-                         [--out PATH] [--every]\n  \
+                         [--out PATH] [--every] [--keys STEPS]\n  \
                          and: --resolve — print the environment and threads address, and exit\n  \
                          and: --build-stamp — print the commit this binary was built from, and exit \
                          (first argument only)\n  \

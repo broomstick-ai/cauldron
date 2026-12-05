@@ -21,8 +21,386 @@ Planned, and not released yet. Ripples and the soup engine arrive in 0.2.0.
 ### Not yet scheduled to a release
 
 - **Fix: re-login re-enables a disabled account.** A verified login will lift
-  the disable and trigger a fresh usage reading. Through 0.1.25, only an
+  the disable and trigger a fresh usage reading. Through 0.1.26, only an
   explicit enable clears it.
+
+## [0.1.26] — 2026-12-05
+
+Threads on local inference. A thread can run on this Mac, on a model the
+`inference` service registered, with no Claude account and no login: local
+inference is where a thread runs (its resource), and the model is chosen
+beside it. The Threads tab's new-thread box offers it once a model is
+registered (`cauldron inference models pull|add`), on the default root too,
+and a local turn runs the real Claude Code CLI inside a deny-by-default
+sandbox that reaches only the model's own port. The threads daemon's door
+now needs a key, proved and never sent. In 0.1.22 to 0.1.25 the box's
+local-inference choice did not work (see the correction under 0.1.22);
+in this release it does. Going back to 0.1.25 or earlier leaves local
+threads refused there, never run on Claude (see "Going back").
+
+### Added
+
+- **Threads on local inference.** Local inference is where a thread runs,
+  never a model or an account: its model is one registered with `cauldron
+  inference models add|pull` (`qwen`). A thread has two settings: where it
+  runs (`resource`: `claude_code` or `local_inference`) and its model, by
+  its own name (`qwen`, `gpt-oss`, `opus`, `sonnet`). `threads/create` takes
+  `settings: {cwd, resource, model}`, `threads/{id}/update` takes `patch:
+  {resource?, model?}`, and MCP `agents_spawn` takes optional `resource` and
+  `model`; a child that names neither takes its parent's pair. With no
+  resource the model decides: a name registered for local inference runs
+  there, any other name is a Claude Code model, and a name both offer is
+  refused as ambiguous. A thread on local inference has no account, and
+  pinning one on it is refused; no account list shows local inference. Its turns run the
+  `claude` CLI against the inference service's `llama-server` on loopback:
+  credentials, provider and proxy variables removed, and every `THREADS_*`
+  and `CAULDRON_*` variable too; a dedicated empty config directory;
+  settings restricted so a repository's `.claude/settings.json` cannot
+  redirect the turn or run a hook; non-essential traffic off; the endpoint
+  checked to be loopback when it is handed over and again at launch. No
+  `/mcp` door; cost $0; charged to no account. Measured on an earlier build
+  of this feature with twenty small file tasks: Qwen3.6-35B-A3B 19 of 20,
+  gpt-oss-120b 15 of 20, no malformed tool call from either.
+- **The local turn's sandbox denies by default** (`(deny default)` and an
+  allow list, each entry with its reason, in
+  `services/threads/src/local_sandbox.rs`; `threads local-sandbox-profile
+  <dir>` prints the profile). Measured on this release from inside a real
+  turn and under `sandbox-exec`:
+  - one outbound connection, to the leased `llama-server`'s port; every
+    other port on the Mac, every other host, name lookups, UDP, unix
+    sockets and listening refused;
+  - `open` (an app built in the working directory, `open -a Terminal`),
+    `osascript`, `launchctl`, a launchd job submitted by a compiled program,
+    `at`, `crontab`, setuid programs and `sandbox-exec` refused, and every
+    system service but user lookups, notifications and logging (no
+    LaunchServices, Apple Events, security server, pasteboard or
+    preferences);
+  - reads: the system, toolchains, the `claude` program and the turn's own
+    directories; the rest of the home directory refused; cauldron's root,
+    data and store, other threads' config directories, `~/.ssh`, `~/.aws`,
+    `~/.config/gh`, `~/.netrc`, `~/.claude*`, keychains, browser profiles
+    and the other credential paths refused even when the working directory
+    contains them;
+  - writes: the working directory, a per-turn temporary directory and the
+    thread's own config directory only; inside the working directory a
+    named, tested table of files that run later with more power is refused
+    (`.claude/`, `CLAUDE.md`, `.mcp.json`, everything in a `.git` but what
+    git writes in ordinary work, so `commondir`, `info/`, config, hooks,
+    worktrees and alternates cannot redirect it, any new `.git`, `.envrc`,
+    editor tasks, `.cargo/config.toml`, `.npmrc`, …);
+  - a working directory at `/`, at or above the home directory, inside
+    cauldron's files, a toolchain directory, `~/Library`, `~/.config` or
+    `~/.local`, or one containing cauldron's files or credentials refuses
+    the turn;
+  - the turn cannot rename or replace its working, temporary or config
+    directory; the daemon checks the working and config directories are
+    the ones the thread had before every turn, never follows a link a turn
+    left in its config directory (cleared after every turn; files there
+    read and written `O_NOFOLLOW`), and keeps the settings file with the
+    model's key in the store;
+  - every process a turn starts is killed when the turn ends, is cancelled
+    or the daemon stops (a `nohup`, `setsid` and double-forked process
+    included), and at the daemon's next start after it was killed;
+  - no `sandbox-exec`, a profile that does not load, or a process sweep
+    that cannot be proved: the turn is refused.
+  In 22 small tasks through the daemon on Qwen (files, git, Python, Node,
+  `cargo build`, `make`, `cc`), 21 passed under it in each of two runs; no
+  miss was a sandbox refusal (`cargo` absent from the daemon's `PATH`;
+  once the CLI exiting after a ToolSearch call), and each missed task
+  passed three times of three on rerun.
+- **What a local turn leaves cannot run later with more power, where
+  cauldron is the one running it.** Outside a `.git`, the names that make
+  git take a directory for a repository (`HEAD`, `commondir`, `gitdir`) are
+  refused at any depth, so `git status` in a subdirectory a turn wrote runs
+  nothing it planted. A working directory at, in or above a directory the
+  install loads declarations or builds from (declaration directories, a
+  checkout build's workspace, any `[build] workspace`) is refused. A Claude
+  turn in a directory a local turn ran in loads no project settings,
+  hooks, project MCP servers, `CLAUDE.md` or overlapping plugin directory
+  until `cauldron local-threads --reviewed <dir>`; the `claude` it runs is
+  never found through a relative `PATH` entry or one inside the directory.
+  Reading and writing files a turn could have left (a plugin manifest, a
+  ported or shadowed transcript, `threads import` ids, `env create --from`)
+  never follows a link, opens a fifo or takes a path-walking id.
+- **Nothing of a local turn outlives it, and the daemon touches nothing of
+  it while anything might.** The sweep freezes each marked process, then
+  kills them all, so fork chains cannot outrun it; every turn also carries
+  its thread's mark, swept before the thread's next launch. A thread with a
+  survivor is quarantined: none of its files is touched and its turns are
+  refused until nothing of it lives. Every file the daemon reads, writes or
+  removes where a turn can write is reached from `/` without following a
+  link at any component and acted on through the opened handle; a fifo
+  never blocks it. `local-threads --reviewed` is refused while any local
+  turn has not been shown to be over (a token written before anything of
+  the turn is spawned, removed only by a sweep that proves it gone) or a
+  process of one runs. The sweep also climbs the newest pids after each
+  listing, so a sweep preempted between listing and looking still reaches a
+  fork chain, and it never shortcuts on one scan.
+- **A cauldron checkout is never a local turn's working directory**, known to
+  the install or not: a working directory at, in, above or below one is
+  refused.
+- **Nothing that runs later can be staged elsewhere and moved in.** The
+  persistence, git-repository and `.git` rules hold in the turn's
+  temporary and config directories too. Rebase and sequencer state, and renaming the objects directory, are
+  refused (`git rebase` and `git am` fail inside a local turn).
+- **A local turn writes only its own temporary directory.** Nothing in
+  your user's system temporary directory is readable or writable from a
+  turn (the `tmp.*` names there belong to every program you run). macOS's
+  `mktemp` ignores `TMPDIR` and uses that directory, so a plain `mktemp`
+  fails inside a local turn; `mktemp "$TMPDIR/name.XXXXXX"` works.
+- **No earlier release can send a local thread to Anthropic.** Every
+  published threads daemon (0.1.19 to 0.1.25) knows no local inference, and
+  given a local thread stored as before, with a Claude account logged in, it
+  put the thread on that account and ran `claude --model qwen` there. A
+  thread on local inference is now stored with the account
+  `"local_inference"`, which each of them refuses: the thread is still
+  listed, a message to it answers ``json: unknown variant `local_inference`,
+  expected `auto` or `named` ``, and nothing is launched (shown against the
+  published bundles, with a recording stand-in for `claude`). The daemon
+  stores every local thread so when it starts; `"local_inference"` is not an
+  account a client may send.
+- **A spawn refused because nothing would be sent stays refused.** A child
+  on a Claude model, under a parent with no Claude account, is refused
+  ("nothing is sent anywhere") before it is written; one already written is
+  settled failed, so a restart or an account added later never runs it.
+- **No escape sequence reaches your terminal.** The terminal interface
+  scrubs every frame at its one door to the terminal (control characters,
+  so ESC, BEL, CSI, OSC clipboard/title/link writes and DCS, plus
+  bidirectional overrides), whatever field the text came from; the
+  headless dump and copying to the clipboard too. Its open key refuses a
+  file macOS would run when opened (`.app`, `.command`, `.terminal`,
+  `.fileloc`, …). The inference crash-log tail drops control characters.
+- **The first local thread in a directory says what the sandbox does not
+  stop**: a warning on the thread (and under `cauldron local-threads`) that
+  the files a thread on local inference changes there run with your full access if you
+  later run them, so review them first in a project you do not trust.
+- **Each local thread has its own CLI config directory**
+  (`<store>/local/claude-config/<thread>`); the daemon writes its settings
+  before every turn, a turn cannot change them or leave instructions there
+  (`CLAUDE.md`, agents, commands, hooks), and no thread reads another's.
+- **The gate.** A thread runs on local inference if and only if its
+  resource is local inference, asked for or decided by a model registered
+  there: a Claude model is never placed on local inference, a local
+  inference model never on a Claude account, and when local inference
+  cannot serve a turn it fails with the reason and the command that fixes
+  it — never a fallback. With local inference configured but off, a name
+  that is not a Claude model is refused saying local inference is off. A
+  running turn keeps the resource, model and account it started with; a
+  waiting retry keeps its resource; the fused spelling `local:qwen` and
+  look-alikes are refused, the refusal saying to send
+  `{"resource":"local_inference","model":"qwen"}`; settings changes on one
+  thread are serialised; a pass through local inference returns the thread
+  to its Claude account and session.
+- **Inference leases.** `LEASE`, `RENEW`, `RELEASE` and `WITHDRAW` on the
+  inference service's seam: the model is loaded for a holder and its
+  loopback endpoint and per-load key handed over; a leased model is never
+  unloaded for idleness or swapped; holders are told when someone waits; a
+  lease not renewed expires; `UNLOAD` refuses a leased model unless forced;
+  `STATUS` lists the leases. The lease verbs answer only the lease key
+  (`lease.secret`, which only the threads daemon reads), a lease is renewed
+  or released only by the holder that took it, and a lease whose answer
+  could not be delivered is released at once.
+- **No Claude account.** The daemon boots and serves with an empty pool. A
+  new thread asking for the default gets Sonnet on Claude Code while a
+  Claude account can take it, and local inference with a registered model
+  when none can; a Claude model is refused at create and at a model change,
+  naming local inference's models; with neither, the refusal says exactly
+  what to do. The account board shows no account for local inference; `threads
+  accounts status` shows local inference on its own line.
+- **The chat face** (`cauldron tui --chat`): `n`'s name box shows where
+  the new thread runs and its model, and `tab` changes them; a thread's
+  options have a "runs on" row (Claude Code, or local inference (this Mac)
+  when models are registered) and a "model" row cycling only that
+  resource's models, previewed and sent when the presses stop; the change
+  goes to the threads daemon, not to the audio interface; each reply is
+  headed by the model its turn ran on; rows of threads on local inference
+  carry a `local` tag.
+- **`tui --headless --keys '<steps>'`**, a test and automation hook: it
+  presses keys into the chat face with no terminal, and dials only an
+  address a harness hands it (`CAULDRON_ISOLATED_PORTS`), never a normal
+  install's ports.
+- **`cauldron --env <env> local-threads [--resource claude_code]`** (the
+  pinned `threads` build's `local-threads`, with the environment's store,
+  door key and port filled in): list the threads on local inference
+  (`resource=local_inference  model=qwen  returns-to=...`), and move them
+  back to Claude Code with `--resource claude_code` (alias `--backend
+  claude_code`; `--to-claude` still works). A clean stop leaves `local-threads-at-stop.json`
+  saying whether a rollback is safe.
+- **`threads local-sandbox-profile <dir> [--port N]`** prints the sandbox
+  profile a local turn in `<dir>` would get, from the daemon's settings.
+- **`cauldron inference status`** reports the `claude` CLI local threads
+  run (found, which version; no login needed), and lists it under what is
+  missing when it is not found. `threads --self-check` reports it too.
+
+### Fixed
+
+- **A thread's name holds no control character.** A name pasted or typed
+  into the new-thread box loses them, and the threads daemon refuses a
+  `threads/create` whose name holds a control character, an escape or a
+  bidi override, before anything is made.
+- A refused new thread reopens its box with the name and model kept and
+  the daemon's whole answer in it; the daemon's refusal points to Settings
+  → Accounts, not the retired Config tab. With local inference chosen and the
+  `inference` service not running, the box says so before Enter.
+  `--keys answer:` also ends on a turn that ran and ended without a reply.
+
+### Changed
+
+- **The new-thread box runs a thread on local inference for real.** In
+  0.1.22 to 0.1.25 the Threads tab's box offered local inference, but its daemon has
+  no local lane: a thread so made ran on a Claude account with a model
+  Anthropic does not have (and with no account, was refused). Now the box
+  sends where it runs and the model as two fields (`resource`, `model`),
+  never `local:<key>`; the models it offers for local inference are the
+  ones the `inference` service registered (`cauldron inference models
+  pull|add`), and those of a hand-written `local.toml`; with no Claude
+  account seen it offers local inference at once, without waiting for the
+  account list (which a daemon with no account never sends), and with no
+  model registered either it says plainly that there is nothing to run on
+  and how to register one; with local inference chosen and the `inference`
+  service not running, it says so before Enter. The Threads tab's
+  connection presents the threads daemon's door key, as the chat face does.
+  On the default root (`~/.cauldron`) a cauldron's directory is inside
+  `~/.cauldron`, which a local turn may never read, so every local thread
+  from the box was refused there; a thread on local inference started from
+  a cauldron now works in `~/cauldron-local-threads/<cauldron>` (made when
+  missing) and is listed in that cauldron (`threads/cauldron-list` keys take
+  `also_under`). A thread on Claude Code still works in
+  `data/<cauldron>/workspace`.
+- **An upgrade moves an `inference` or `ripples` service you turned on.**
+  `install --replace-running` installs a pinned `inference` (and
+  `ripples`) from the new release and re-pins it, as it does `threads` and
+  `mcp`: this release's threads daemon leases its model from the inference
+  service, which one from 0.1.18 cannot do. Without the flag the pin is
+  left, and the install says so with the two commands. A service you never
+  turned on stays off.
+- **The threads daemon's door is closed by default.** With no secret
+  configured, the daemon mints a key at its first start
+  (`data/<env>/threads/door.secret`, 0600 in a 0700 directory, kept across
+  restarts) and answers no command until a client proves it holds it. A
+  key file the daemon did not mint (written before its first start, or
+  swapped in later) is replaced, not adopted. The terminal interface, the
+  ripples service and the daemon's own command line read it;
+  `THREADS_SECRET` or `secret` in its `config.toml` still wins when set.
+- **The key is proved, never sent.** The welcome carries a fresh challenge
+  and lists its auth methods (`auth_methods: ["proof-v2"]`); the client
+  answers with an HMAC over the daemon's nonce and its own, and the daemon
+  proves the key back before the client sends anything. A client never
+  sends its key to a listener that offers no challenge, says it needs no
+  key, or cannot prove the key: measured against three impostors on the
+  daemon's port, `cauldron local-threads` sent no key and no request to
+  any. A client older than this release, which sends the key itself, is
+  refused with a sentence naming `door.secret`
+  (`services/threads/docs/door-key.md`).
+- **An older `threads` is not launched where the door key exists.** Once a
+  threads of this release has run in an environment, cauldron refuses to launch a
+  build without the door key or local support there however it was chosen
+  (`pin`, `rollback`, the automatic rollback, a hand edit of `env.toml`
+  and `start`/`restart`, the holding daemon's own launches), with the same
+  message and commands as the `pin` refusal; `--allow-downgrade` asks for
+  it by name.
+- **No web page can drive a loopback door.** The threads daemon's (and
+  every shapewire producer's) door, its health door and the tts door
+  refuse, with 403, a request that carries an `Origin` header or a `Host`
+  that names a domain.
+- **The supervisor's commands need its key.** `STOP`, `RESTART`, `MCP_CALL`
+  and `MCP_SLEEP` on the holding daemon's seam answer only a line that
+  starts with the key it mints at each start
+  (`data/<env>/supervisor.secret`, 0600); the command line and the threads
+  daemon present it. `STATUS`, `MCP_TOOLS` and `MCP_STATUS` still answer
+  anyone.
+- **The tts door is closed by default.** With no secret configured, tts
+  mints `data/<env>/tts/door.secret` and requires it; a face that cannot read
+  it sets the same value as `secret` in tts's `store/config.toml` (or
+  `TTS_SECRET`).
+- **A downgrade of `threads` never strands a local thread.** `cauldron pin
+  threads <older>` and `cauldron rollback threads` refuse while any thread
+  is on local inference and the target has no local support, printing the
+  commands that move them. The supervisor's automatic rollback moves them
+  back to their Claude models first when a Claude account exists; with no
+  account, or when the move does not finish, it does not roll back and
+  parks the service instead.
+- **A cancelled turn stops waiting for its model.** A local turn cancelled
+  while another lease holds the model gives up within a quarter second,
+  withdraws its request and loads nothing.
+- **An unregistered model unloads nothing.** A lease or a completion for a
+  name nobody registered is refused before the loaded model is unloaded;
+  `QWEN` on local inference says which names are registered.
+- **Claude Code needs to be logged in only for Claude models.** The
+  README's requirement now says so.
+- **The thread sheet's model change is the threads daemon's act.** It used
+  to go only to the audio interface, which the public release does not
+  ship.
+- **The README says what the Cauldron tab reads.** The passage that said
+  the terminal interface does not read a cauldron's soup is rewritten.
+- A `tui --cauldron --dump` of the Cauldron tab, and each key of `--keys`
+  on it, waits for the soups' reads to answer before the frame is drawn
+  (at most `--settle`, and at least 20 s); the live face never waits.
+
+### Known limitations
+
+- **A Claude thread's tools are not sandboxed.** They run without asking,
+  can read the threads daemon's key like any program you run, and its
+  `/mcp` door starts and messages threads by design.
+- **The tools of a local thread run without asking** (a thread's
+  `permission_mode` on the daemon's API changes that; the terminal
+  interface has no control for it yet). In its working directory a command
+  can change any ordinary file, a `Makefile` or a `package.json` script
+  included, and whatever later runs it outside the sandbox (you, an
+  editor, a Claude thread) runs it with your access: review the changes of
+  a thread on local inference before running them. A path's metadata (`stat`) outside
+  the denied paths is readable, and so are the list of processes on the Mac
+  and their command lines (not their environments): the sandbox cannot
+  refuse those. Cauldron passes no key on a command line. Tools that need the network (`npm install`,
+  `cargo` fetching a new crate) fail. If the threads daemon is killed
+  outright, a turn's processes run until it next starts.
+- **A local turn cannot `git init`, `git clone`, `git config` or `git
+  worktree add`** (git's config, hooks and any new `.git` are on the
+  refused list).
+- **The tts door still takes its key in plain form**: its clients are
+  outside this tree.
+- One request at a time on the local server (`--parallel 1`): a second
+  local thread on the same model waits, and a thread on another model waits
+  until the first model's lease is released.
+- A thread moved between Claude Code and local inference does not carry
+  its conversation across; the thread says whether the next turn continues
+  that side's own conversation or starts fresh.
+- gpt-oss-120b at a 32,768-token context fills its window in a few dozen
+  tool calls; Qwen at 131,072 has room.
+- A bare completion (the `completion` setting) does not run on local
+  inference; it is refused.
+- A local thread started from the chat face outside a project runs in the
+  bucket (`~/.aui/miscellaneous`), which no local turn may read, so its turn
+  is refused with the reason; the chat face's name box says so before Enter,
+  and to press `n` inside a project. A thread started from the Threads tab
+  runs in its cauldron's directory (on the default root,
+  `~/cauldron-local-threads/<cauldron>`: see Changed).
+
+### Going back to 0.1.25 or earlier
+
+- **A local thread stays refused there; it never runs on Claude.** Going
+  back by installing an older release's bundle (0.1.25 or earlier) leaves
+  each thread on local inference listed, but every message to it is
+  refused (``json: unknown variant `local_inference`, expected `auto` or
+  `named` ``) and nothing is launched, on a Claude account or anywhere.
+  Come forward again and the thread, its settings and its messages are as
+  they were. To use them on the older release, move them to Claude Code
+  first (`cauldron --env <env> local-threads --resource claude_code`, with a
+  Claude account logged in) or delete them.
+- **The installers refuse to go back unless asked.** This release's
+  installer and those of 0.1.23 to 0.1.25 call a go-back a DOWNGRADE and
+  refuse it without `--allow-downgrade`; installers before 0.1.23 compare
+  no versions and do not stop it.
+- **The door key does not go back with you.** No published threads has a
+  door key: after installing an older bundle, its daemon serves the
+  threads door with no key again, to every program running as you, as
+  0.1.25 does. Installing an older bundle whole is not stopped by this
+  release's refusal to launch an older `threads`: the daemon holding the
+  environment is then the older one. This release's clients refuse a
+  daemon that needs no key.
+- **What older releases show.** They list a thread on local inference
+  with the account `local`, and its history keeps that account on its
+  start events.
 
 ## [0.1.25] — 2026-12-04
 
@@ -3556,7 +3934,8 @@ The first public release.
   paths ship) and `scripts/check-no-personal-data.sh` (what the shipped files
   say).
 
-[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.25...HEAD
+[Unreleased]: https://github.com/broomstick-ai/cauldron/compare/v0.1.26...HEAD
+[0.1.26]: https://github.com/broomstick-ai/cauldron/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/broomstick-ai/cauldron/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/broomstick-ai/cauldron/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/broomstick-ai/cauldron/compare/v0.1.22...v0.1.23

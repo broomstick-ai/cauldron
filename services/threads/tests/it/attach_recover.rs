@@ -145,7 +145,7 @@ fn spawn_daemon(scratch: &Path, data_dir: &Path, port: u16) -> Daemon {
     )
     .unwrap();
     let log = scratch.join(format!("daemon-{port}.log"));
-    let child = Command::new(env!("CARGO_BIN_EXE_threads"))
+    let child = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .arg("--config")
         .arg(&cfg)
         .env_remove("THREADS_CHASSIS_PORT")

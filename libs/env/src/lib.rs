@@ -51,6 +51,7 @@ pub use cauldron::{Cauldron, CauldronKind, CauldronMeta, CauldronSource, Fallbac
 // R9.CFG1 (E18-19): `[cli] interface` — which binary PATH's `cauldron` runs.
 pub mod cli_config;
 pub mod decl;
+pub mod door_keys;
 pub mod egress;
 // V1.2c: which cauldron the CAULDRON face opens — one rule for router and face.
 pub mod face;

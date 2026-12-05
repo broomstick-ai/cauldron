@@ -2437,7 +2437,38 @@ macro_rules! agents_rows {
 /// `Intent::SheetCommit` — the SAME intent the sheet's rename row commits
 /// through, so there is one mutation and not two. `esc` is `Intent::Back` and
 /// changes nothing at all.
-const RENAME_MODAL_ROWS: [Binding; 16] = [
+const RENAME_MODAL_ROWS: [Binding; 19] = [
+    // **A NEW THREAD'S TWO ROWS** (LM4): `↓`/`↑` where it runs (the daemon's
+    // default, Claude Code, local inference), `tab` its model among that
+    // resource's models only; a rename ignores both. Not text: a thread's
+    // name has no tab or arrow in it.
+    Binding {
+        keys: KeySet::These(&[Key::Tab]),
+        mode: Mode::RenameModal,
+        intent: Intent::SwapView,
+        act: "a new thread: change its model, among the models of where it runs",
+        short: "model",
+        footer_rank: None,
+        needs: Need::Always,
+    },
+    Binding {
+        keys: KeySet::These(&[Key::Down]),
+        mode: Mode::RenameModal,
+        intent: Intent::ScrollDown,
+        act: "a new thread: change where it runs (Claude Code or local inference)",
+        short: "runs on",
+        footer_rank: None,
+        needs: Need::Always,
+    },
+    Binding {
+        keys: KeySet::These(&[Key::Up]),
+        mode: Mode::RenameModal,
+        intent: Intent::ScrollUp,
+        act: "a new thread: change where it runs (Claude Code or local inference)",
+        short: "runs on",
+        footer_rank: None,
+        needs: Need::Always,
+    },
     Binding {
         keys: KeySet::These(&[Key::Enter]),
         mode: Mode::RenameModal,
@@ -4094,6 +4125,9 @@ pub const BINDINGS: &[Binding] = &{
         RENAME_MODAL_ROWS[13],
         RENAME_MODAL_ROWS[14],
         RENAME_MODAL_ROWS[15],
+        RENAME_MODAL_ROWS[16],
+        RENAME_MODAL_ROWS[17],
+        RENAME_MODAL_ROWS[18],
     ]
 };
 

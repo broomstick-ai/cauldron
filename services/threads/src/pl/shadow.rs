@@ -293,8 +293,12 @@ impl Shadow {
             let mut report = TurnReport::default();
             let loc = active_location(&inner.store, thread_id)?
                 .ok_or_else(|| Error::Store(format!("protoledger shadow: {thread_id} has no active projection")))?;
-            if let Some(native) = native.filter(|p| p.is_file()) {
-                let real = std::fs::read_to_string(native).map_err(|e| Error::Store(format!("reading {}: {e}", native.display())))?;
+            // Never through a link, a fifo or an unbounded file (SA1 E5: a
+            // local thread's transcript lives where its turn could write).
+            if let Some(native) = native.filter(|p| std::fs::symlink_metadata(p).map(|m| m.file_type().is_file()).unwrap_or(false)) {
+                let real = crate::local_sandbox::read_nofollow(native, 1 << 30)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .map_err(|e| Error::Store(format!("reading {}: {e}", native.display())))?;
                 let shadow = std::fs::read_to_string(&loc).map_err(|e| Error::Store(format!("reading {}: {e}", loc.display())))?;
                 let add = carry(&shadow, &real);
                 if !add.is_empty() {

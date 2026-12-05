@@ -267,6 +267,13 @@ pub fn restart_args(env: &str) -> Vec<String> {
     vec!["--env".into(), env.into(), "start".into(), SERVICE.into()]
 }
 
+/// **The threads daemon's door key file** for the environment this face
+/// resolves to (`env::door_keys::threads_key_path`): the daemon answers only
+/// a client that presents the key, and the seam reads it from this file.
+pub fn door_key_file() -> Option<PathBuf> {
+    Environment::resolve().ok().map(|e| env::door_keys::threads_key_path(&e))
+}
+
 /// The resolution this process made at startup, for the down page.
 static RESOLVED: std::sync::OnceLock<Resolved> = std::sync::OnceLock::new();
 

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Fake `claude` for tests/it/local_inference.rs. NEVER a real invocation, and it
+# talks to nothing but the URL in ANTHROPIC_BASE_URL (the fake llama-server).
+#
+# The prompt (stdin) carries `capture=<path>`. It records argv and the
+# environment the daemon handed it, asks the endpoint for one message exactly as
+# a client of /v1/messages would, keeps a transcript under CLAUDE_CONFIG_DIR
+# (so `--resume` is decidable), and streams a minimal stream-json turn whose
+# usage claims a cost the daemon must zero.
+set -u
+# The daemon asks `--version` before a local turn (the CLI must be installed).
+if [[ "${1:-}" == "--version" ]]; then echo "9.9.9 (fake)"; exit 0; fi
+PROMPT="$(cat)"
+CAPTURE="$(printf '%s' "$PROMPT" | sed -n 's/.*capture=\([^ ]*\).*/\1/p')"
+# Optional: `sleep=<s>` holds the turn open after init (so a settings
+# change can land mid-turn); `cost=<usd>` is the cost the result claims.
+SLEEP="$(printf "%s" "$PROMPT" | sed -n "s/.*sleep=\([0-9.]*\).*/\1/p")"
+COST="$(printf "%s" "$PROMPT" | sed -n "s/.*cost=\([0-9.]*\).*/\1/p")"
+[[ -z "$COST" ]] && COST="0.0548"
+MODEL="" ; SESSION="" ; MODE="" ; prev=""
+for a in "$@"; do
+  [[ "$prev" == "--model" ]] && MODEL="$a"
+  [[ "$prev" == "--session-id" ]] && { SESSION="$a"; MODE="fresh"; }
+  [[ "$prev" == "--resume" ]] && { SESSION="$a"; MODE="resume"; }
+  prev="$a"
+done
+if [[ -n "$CAPTURE" ]]; then
+  printf '%s\n' "$@" > "$CAPTURE.argv"
+  env > "$CAPTURE.env"
+  printf '%s' "$MODE" > "$CAPTURE.mode"
+fi
+case "${ANTHROPIC_BASE_URL:-http://127.0.0.1:1}" in http://127.0.0.1:*) ;; *) echo "fake-claude-local: refusing a non-loopback base url" >&2; exit 97;; esac
+REPLY="$(curl -s -m 5 -H "Authorization: Bearer ${ANTHROPIC_AUTH_TOKEN:-}" -H 'content-type: application/json' \
+  -d "{\"model\":\"$MODEL\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
+  "${ANTHROPIC_BASE_URL:-http://127.0.0.1:1}/v1/messages")"
+TEXT="$(printf '%s' "$REPLY" | sed -n 's/.*"text": *"\([^"]*\)".*/\1/p')"
+[[ -z "$TEXT" ]] && TEXT="no reply: $REPLY"
+mkdir -p "${CLAUDE_CONFIG_DIR}/projects/-fake"
+echo '{"type":"user","message":{"role":"user","content":"x"}}' >> "${CLAUDE_CONFIG_DIR}/projects/-fake/${SESSION}.jsonl"
+[[ -n "$CAPTURE" ]] && : > "$CAPTURE.done"
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SESSION\",\"cwd\":\"/tmp\",\"model\":\"$MODEL\",\"tools\":[],\"mcp_servers\":[],\"permissionMode\":\"bypassPermissions\",\"slash_commands\":[],\"apiKeySource\":\"ANTHROPIC_AUTH_TOKEN\",\"agents\":[]}"
+[[ -n "$SLEEP" ]] && sleep "$SLEEP"
+echo "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_l1\",\"model\":\"$MODEL\",\"content\":[{\"type\":\"text\",\"text\":\"$TEXT\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}"
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":$COST,\"num_turns\":1,\"duration_ms\":50,\"stop_reason\":\"end_turn\",\"modelUsage\":{\"$MODEL\":{\"inputTokens\":11,\"outputTokens\":5,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0,\"costUSD\":$COST}},\"session_id\":\"$SESSION\"}"
+exit 0

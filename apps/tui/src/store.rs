@@ -2296,7 +2296,7 @@ fn shape(ev: &ThreadEvent, expanded: bool, ctx: &Ctx) -> Shape {
             }
         }
         ThreadEvent::ThreadStarted { model, cwd, .. } => {
-            Shape::Rule(format!("thread started · {model} · {cwd}"))
+            Shape::Rule(format!("thread started · {} · {cwd}", tui_render::shown_model(model)))
         }
         // Collapsed it is the three facts he would want at a glance; expanded
         // it is the tool roster, which is the reason `0047` marked this kind
@@ -2311,7 +2311,7 @@ fn shape(ev: &ThreadEvent, expanded: bool, ctx: &Ctx) -> Shape {
             Severity::Calm,
             format!(
                 "session init · {} · {}{}{}",
-                model.as_deref().unwrap_or("?"),
+                model.as_deref().map(tui_render::shown_model).unwrap_or_else(|| "?".into()),
                 cwd.as_deref().unwrap_or("?"),
                 permission_mode
                     .as_deref()
@@ -2804,6 +2804,19 @@ fn shape(ev: &ThreadEvent, expanded: bool, ctx: &Ctx) -> Shape {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+        ),
+        // THE DAEMON SAYING A THREAD CROSSED BETWEEN A CLAUDE MODEL AND A
+        // LOCAL ONE, and whether the conversation came with it.
+        ThreadEvent::Custom { event_type, data } if event_type == "local_inference" => Shape::Lane(
+            '·',
+            if data.get("resumes").and_then(Value::as_bool) == Some(false)
+                || data.get("warn").and_then(Value::as_bool) == Some(true)
+            {
+                Severity::Warn
+            } else {
+                Severity::Calm
+            },
+            data.get("note").and_then(Value::as_str).unwrap_or("model lane changed").to_string(),
         ),
         ThreadEvent::Custom { event_type, data } => Shape::Lane(
             '·',
@@ -3451,6 +3464,7 @@ fn live_block(b: &Blk, api_id: Option<&str>) -> Block {
             // none, and inventing a row to fill the space would be honesty
             // rule 1.
             meta: Vec::new(),
+            model: None,
             key: Some((b.thread.clone(), b.seq)),
             // A live block shows every word it has — there is nothing behind it
             // to open, so it is neither expandable nor open and draws no mark.
@@ -3657,9 +3671,31 @@ fn project<'a>(
     // One assembly per thread. The fleet lane interleaves threads and their
     // streams are independent; the open thread has exactly one entry here.
     let mut asm: HashMap<String, Asm> = HashMap::new();
+    // the model of each thread's CURRENT TURN in the tail, from
+    // that turn's own `system_init`. Every assistant box a row pushes is
+    // stamped with it at the top of the next row (and after the loop), so a
+    // past Claude reply on a thread now on local inference is still `claude`.
+    let mut turn_model: HashMap<&str, String> = HashMap::new();
+    let mut stamped = 0usize;
+    let mut stamp_thread: Option<&str> = None;
+    let stamp = |out: &mut Vec<Option<Block>>, stamped: &mut usize, m: Option<&String>| {
+        for b in out[*stamped..].iter_mut().flatten() {
+            if let Block::Message { sender: Who::Assistant, model, .. } = b {
+                if model.is_none() {
+                    *model = m.cloned();
+                }
+            }
+        }
+        *stamped = out.len();
+    };
 
     for (row_ix, (thread_id, r)) in rows.iter().enumerate() {
         let thread_id = *thread_id;
+        stamp(&mut out, &mut stamped, stamp_thread.and_then(|t| turn_model.get(t)));
+        stamp_thread = Some(thread_id);
+        if let ThreadEvent::SystemInit { model: Some(m), .. } = &r.event {
+            turn_model.insert(thread_id, m.clone());
+        }
         let kind = r.event.kind();
         let key: tui_render::model::RowKey = (thread_id.to_string(), r.seq);
         // **PER-ROW EXPANSION** — `x` opens everything, and a row he opened
@@ -3811,6 +3847,7 @@ fn project<'a>(
                     text,
                     note: None,
                     meta,
+                    model: None,
                     key: Some(key.clone()),
                     expandable,
                     open,
@@ -3984,6 +4021,7 @@ fn project<'a>(
         }
         let _ = kind;
     }
+    stamp(&mut out, &mut stamped, stamp_thread.and_then(|t| turn_model.get(t)));
     out.into_iter().flatten().collect()
 }
 
@@ -4596,6 +4634,7 @@ pub fn thread_blocks(
                         .to_string(),
                     ),
                     meta: Vec::new(),
+                    model: None,
                     key: None,
                     expandable: false,
                     open: true,
@@ -5161,6 +5200,7 @@ pub fn sheet(
     thread_id: &str,
     cursor: usize,
     field: Option<SheetField>,
+    pending_model: Option<&str>,
     owners: Owners<'_>,
 ) -> Option<SheetView> {
     let t = &store.sheet_header(project, thread_id)?;
@@ -5218,13 +5258,60 @@ pub fn sheet(
     };
 
     let unpinned = || Some("pin it to the root first".to_string());
-    let rows = vec![
-        SheetRow {
-            act: SheetAct::Model,
-            stem: format!("model {model}"),
-            hint: Some("click to change".into()),
-            avail: daemon(None),
+    // **WHERE IT RUNS, THEN WHICH MODEL — TWO ROWS** (LM4). The runs-on row
+    // changes the resource; the model row lists only that resource's models
+    // (`app::models_of`), so no list on this sheet holds a model of local
+    // inference beside the Claude ones. A previewed choice is drawn as one:
+    // `model fable → opus` until it is sent.
+    let shown = pending_model.unwrap_or(&model);
+    let (now_on, next_on) = (crate::app::RunsOn::of(&model), crate::app::RunsOn::of(shown));
+    let locals = crate::app::local_models();
+    let runs_on_row = SheetRow {
+        act: SheetAct::RunsOn,
+        stem: if now_on == next_on {
+            format!("runs on {}", now_on.words())
+        } else {
+            format!("runs on {} → {}", now_on.words(), next_on.words())
         },
+        hint: Some(match crate::app::lane_change_hint(Some(&model), shown) {
+            Some(lane) => format!("sent when you stop · {lane}"),
+            None => match now_on {
+                crate::app::RunsOn::Claude => format!("click to run it on {}", crate::app::RunsOn::Local.words()),
+                crate::app::RunsOn::Local => format!("click to run it on {}", crate::app::RunsOn::Claude.words()),
+            },
+        }),
+        // Local inference is offered only when it has a registered model;
+        // going back to Claude Code always is.
+        avail: daemon(match (now_on == next_on, now_on, locals.is_empty()) {
+            (true, crate::app::RunsOn::Claude, true) => Some(crate::app::NO_LOCAL_INFERENCE.to_string()),
+            _ => None,
+        }),
+    };
+    let name = |m: &str| tui_render::local_model_name(m).unwrap_or_else(|| m.to_string());
+    let model_row = SheetRow {
+        act: SheetAct::Model,
+        stem: match pending_model {
+            Some(next) if crate::app::RunsOn::of(next) == now_on => format!("model {} → {}", name(&model), name(next)),
+            // A pending change of resource: the new resource's model.
+            Some(next) => format!("model {}", name(next)),
+            None => format!("model {}", name(&model)),
+        },
+        hint: Some({
+            let mut h = match pending_model {
+                Some(_) => "press again to keep cycling · sent when you stop".to_string(),
+                None => format!("click to change · {}: {}", next_on.words(), crate::app::models_of(next_on, &locals).join(", ")),
+            };
+            if next_on == crate::app::RunsOn::Local {
+                h.push_str(" · ");
+                h.push_str(crate::app::LOCAL_USE_NOTE);
+            }
+            h
+        }),
+        avail: daemon(None),
+    };
+    let rows = vec![
+        runs_on_row,
+        model_row,
         SheetRow {
             act: SheetAct::Interrupt,
             stem: "interrupt the running turn".into(),
@@ -5577,7 +5664,12 @@ pub fn header(store: &Store, mode: tui_render::Mode) -> tui_render::Header {
             // the status is the subtree's (UI-b), so a parent whose children
             // run already reads `active` without it. `label_of` never answers
             // empty and never answers a path.
-            format!("{} · {}", store.label_of(id), header_status(store, id)),
+            // **A LOCAL THREAD'S PAGE SAYS SO IN ITS TITLE**, the one
+            // part of a thread page's header that is never withheld or dropped.
+            match store.model_of(id).filter(|m| crate::app::is_local_model(m)) {
+                Some(m) => format!("{} · {} · {}", store.label_of(id), header_status(store, id), tui_render::shown_model(m)),
+                None => format!("{} · {}", store.label_of(id), header_status(store, id)),
+            },
             store.cwd_of(id),
             store.account_of(id),
             store.queued(Some(id)),
@@ -5754,6 +5846,8 @@ pub fn header(store: &Store, mode: tui_render::Mode) -> tui_render::Header {
         // deciding it first would be the collapse happening one layer early.
         warnings: store.daemon_warnings,
         warning_errors: store.daemon_warning_errors,
+        // The open thread's model, for the assistant run header.
+        model: open.as_deref().and_then(|id| store.model_of(id)).map(str::to_string),
     }
 }
 
@@ -6116,6 +6210,56 @@ mod tests {
                 task_names: &names,
             },
         )
+    }
+
+    /// **THE DAEMON'S LANE-CHANGE NOTE IS SAID, NOT DUMPED**: the note's own
+    /// sentence, warned when the conversation did not come with it.
+    #[test]
+    fn a_local_inference_note_reads_as_its_sentence() {
+        let ev = ThreadEvent::Custom {
+            event_type: "local_inference".into(),
+            data: serde_json::json!({"lane": "local", "resumes": false, "note": "This thread now runs locally; it starts a FRESH conversation."}),
+        };
+        match shape(&ev, false) {
+            Shape::Lane(_, sev, text) => {
+                assert_eq!(sev, Severity::Warn);
+                assert_eq!(text, "This thread now runs locally; it starts a FRESH conversation.");
+            }
+            _ => panic!("not a lane row"),
+        }
+    }
+
+    /// **LOCAL INFERENCE IS WHERE A TURN RAN, NOT ITS MODEL**: the session
+    /// init line of a turn the daemon labels `local:qwen` (its stored
+    /// spelling) reads `qwen · local inference`, never `local:qwen`.
+    #[test]
+    fn a_local_turns_session_init_names_its_model_and_where_it_ran() {
+        let init = ThreadEvent::SystemInit { model: Some("local:qwen".into()), cwd: Some("/x".into()), tools: Vec::new(), permission_mode: Some("bypassPermissions".into()) };
+        match shape(&init, false) {
+            Shape::Lane(_, _, text) => {
+                assert!(text.contains("session init · qwen · local inference"), "{text}");
+                assert!(!text.contains("local:"), "{text}");
+            }
+            _ => panic!("not a lane row"),
+        }
+    }
+
+    /// **THE FIRST LOCAL THREAD IN A DIRECTORY**: the daemon's sentence about
+    /// what the sandbox does not stop is shown as a warning, word for word.
+    #[test]
+    fn the_first_local_thread_in_a_directory_note_is_a_warning() {
+        let sentence = "A thread on local inference runs commands confined to this directory that cannot reach the network or your private files, but files it changes here (build scripts, Makefiles, package scripts) run with your full access if you later run them: review its changes before running them in a project you do not trust.";
+        let ev = ThreadEvent::Custom {
+            event_type: "local_inference".into(),
+            data: serde_json::json!({"lane": "local", "first_in_directory": true, "warn": true, "note": sentence}),
+        };
+        match shape(&ev, false) {
+            Shape::Lane(_, sev, text) => {
+                assert_eq!(sev, Severity::Warn);
+                assert_eq!(text, sentence);
+            }
+            _ => panic!("not a lane row"),
+        }
     }
 
     /// A project the face would have read off disk, built from literals. Goes
@@ -6652,6 +6796,30 @@ mod tests {
         let h = header(&s, tui_render::Mode::Thread(tui_render::Region::Composer));
         assert!(h.title.starts_with("untitled · "), "{}", h.title);
         assert!(!h.title.contains("miscellaneous"), "the header named the thread by its path: {}", h.title);
+    }
+
+    /// **A LOCAL THREAD'S PAGE SAYS SO, AND ITS REPLIES ARE HEADED BY THE
+    /// LOCAL MODEL**: the title carries `local:qwen` (the one part of
+    /// a thread page's header never withheld), `Header::model` carries the
+    /// daemon's model for the run header, and its row carries the model the
+    /// renderer tags. A Claude thread's title is unchanged.
+    #[test]
+    fn a_local_thread_is_named_local_on_its_page_and_rows() {
+        let mut s = store();
+        s.adopt_projects(vec![project("harness", &[("t1", "summaries", false)])]);
+        s.open("t1");
+        let mode = tui_render::Mode::Thread(tui_render::Region::Composer);
+        s.apply(threads_ev(vec![json!({"thread_id": "t1", "model": "opus"})]), now());
+        let h = header(&s, mode);
+        assert!(!h.title.contains("local"), "{}", h.title);
+        assert_eq!(h.model.as_deref(), Some("opus"));
+        assert_eq!(tui_render::speaker_of(h.model.as_deref()), "claude");
+        s.apply(threads_ev(vec![json!({"thread_id": "t1", "model": "local:qwen"})]), now());
+        let h = header(&s, mode);
+        assert!(h.title.ends_with(" · qwen · local inference"), "{}", h.title);
+        assert_eq!(tui_render::speaker_of(h.model.as_deref()), "qwen · local inference");
+        let rows = project_list(&s, 0, 0, None);
+        assert!(rows.recent.iter().any(|r| r.id == "t1" && tui_render::is_local_model(&r.model)), "the row lost the model");
     }
 
     /// **A RENAME THAT ARRIVES WHILE HE IS LOOKING AT THE THREAD CHANGES ITS
@@ -9097,6 +9265,42 @@ mod tests {
         // …and the fleet lane shows both, prefixed.
         let a = texts(&activity_blocks(&s, false, false)).join("\n");
         assert!(a.contains("mine") && a.contains("theirs"), "{a}");
+    }
+
+    /// **EACH REPLY CARRIES ITS OWN TURN'S MODEL**: a Claude
+    /// turn, then a local one, on a thread now on `local:qwen`. The first
+    /// reply is stamped with the Sonnet turn's `system_init.model`, the second
+    /// with `local:qwen`, so the renderer names each by its own turn and not by
+    /// the thread's current model. FORCED RED by not stamping (every reply
+    /// `None`, i.e. named by the header's model).
+    #[test]
+    fn each_reply_carries_its_own_turns_model() {
+        let mut s = store();
+        opened(&mut s, "t1");
+        let rows = [
+            json!({"kind":"system_init","model":"claude-sonnet-4-5","cwd":"/x","tools":[]}),
+            json!({"kind":"assistant_text","text":"a sonnet answer"}),
+            json!({"kind":"user_message","text":"now locally"}),
+            json!({"kind":"system_init","model":"local:qwen","cwd":"/x","tools":[]}),
+            json!({"kind":"assistant_text","text":"a local answer"}),
+        ];
+        for (i, r) in rows.iter().enumerate() {
+            s.apply(ev("t1", i as u64 + 1, r.clone()), now());
+        }
+        let models: Vec<(String, Option<String>)> = thread_blocks(&s, false, false)
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Message { sender: Who::Assistant, text, model, .. } => Some((text, model)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                ("a sonnet answer".to_string(), Some("claude-sonnet-4-5".to_string())),
+                ("a local answer".to_string(), Some("local:qwen".to_string())),
+            ]
+        );
     }
 
     /// The same event arriving live and again as a replay is ONE row: `seq` is

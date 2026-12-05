@@ -37,6 +37,7 @@ pub mod keys;
 pub mod md;
 pub mod model;
 pub mod palette;
+pub mod scrub;
 mod render;
 pub mod select;
 
@@ -54,6 +55,7 @@ pub use model::{
     SheetView, StandIn, SubagentClass, SubagentState, ThreadList, ThreadRow, TreeId, TreeRow,
     ViewState, Viewport, BAND_ROWS, COMPOSER_MAX_ROWS, COMPOSER_MIN_ROWS, FOOTER_ROWS,
     HEADER_ROWS, PINNED_EMPTY, PROJECTS_EMPTY, RECENT_EMPTY,
+    is_local_model, local_model_name, shown_model, speaker_of, LOCAL_INFERENCE,
 };
 pub use palette::Severity;
 /// `frame` draws the rows; `bands` says how they divide. **The shell reads

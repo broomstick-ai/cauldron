@@ -317,8 +317,13 @@ pub struct Written {
     pub dump: Option<String>,
     /// The run that wrote it (the writing transaction's initiator).
     pub run: String,
-    /// `meta.ripple.model`, when present (display only).
+    /// `meta.ripple.model`, when present (display only), by its own name: a
+    /// record an earlier build wrote as `local:<name>` reads as `<name>`.
     pub model: Option<String>,
+    /// Where it ran (LM4 R3, L17i F5): `meta.ripple.resource`, else read off
+    /// the published `local:<name>` spelling (`local_inference`), else
+    /// `claude_code` for a Claude model; `None` when the record cannot say.
+    pub resource: Option<String>,
     /// When the writing transaction landed.
     pub at: String,
     pub order: i64,
@@ -408,7 +413,8 @@ pub fn written(t: &Target) -> Result<Vec<Written>> {
                 edges,
                 dump: cited_dump(&n.fields),
                 run: tx.run.clone(),
-                model: meta["ripple"]["model"].as_str().map(str::to_string),
+                model: meta["ripple"]["model"].as_str().map(shown_model),
+                resource: resource_of_record(&meta["ripple"]),
                 at: tx.at.clone(),
                 order: tx.order,
                 approved: reads::approved(&n.fields),
@@ -506,6 +512,7 @@ fn item(w: &Written) -> Value {
         "regions": w.regions,
         "edges": w.edges.iter().map(|(k, to)| json!({"kind": k, "to": to})).collect::<Vec<_>>(),
         "model": w.model,
+        "resource": w.resource,
         "written_at": w.at,
         "unreviewed": true,
     });
@@ -522,6 +529,45 @@ fn item(w: &Written) -> Value {
 /// `inference` service on this machine), else `threads`.
 pub fn backend_of(model: Option<&str>) -> Option<&'static str> {
     model.map(|m| if m.starts_with("local:") { "local" } else { "threads" })
+}
+
+/// The backend word for where a record's model ran (`resource`).
+pub fn backend_of_resource(resource: Option<&str>) -> Option<&'static str> {
+    match resource {
+        Some("local_inference") => Some("local"),
+        Some("claude_code") => Some("threads"),
+        _ => None,
+    }
+}
+
+/// **WHERE A RIPPLE RECORD'S MODEL RAN** (LM4 R3, L17i F5), from its
+/// `meta.ripple`: `resource` when the record says it; else the published
+/// `local:<name>` spelling says local inference; else a Claude model name
+/// says Claude Code; else the record cannot say.
+pub fn resource_of_record(ripple: &Value) -> Option<String> {
+    if let Some(r) = ripple["resource"].as_str() {
+        return Some(r.to_string());
+    }
+    let m = ripple["model"].as_str()?;
+    if m.starts_with("local:") {
+        return Some("local_inference".into());
+    }
+    let l = m.to_ascii_lowercase();
+    (["opus", "sonnet", "fable", "haiku"].iter().any(|a| l == *a) || l.contains("claude")).then(|| "claude_code".to_string())
+}
+
+/// **A RIPPLE RECORD'S MODEL, AS A PERSON READS IT** (LM4): the model by its
+/// own name (a record keeps `local:<name>` as published since 0.1.11).
+pub fn shown_model(model: &str) -> String {
+    model.strip_prefix("local:").unwrap_or(model).to_string()
+}
+
+/// Where a ripple record's model ran, as a person reads it.
+pub fn place_of_backend(backend: &str) -> &'static str {
+    match backend {
+        "local" => "on local inference",
+        _ => "on Claude Code",
+    }
 }
 
 /// **The queue**: the unreviewed records a ripple wrote, grouped by `(dump,
@@ -639,11 +685,13 @@ pub fn queue_within(t: &Target, o: &QueueOpts, max: usize) -> Result<Value> {
             None => {
                 let records = &by[*k];
                 let model = records.iter().find_map(|w| w.model.clone());
+                let resource = records.iter().find_map(|w| w.resource.clone());
                 trial.push(json!({
                     "dump": k.0,
                     "run": k.1,
                     "model": model,
-                    "backend": backend_of(model.as_deref()),
+                    "resource": resource,
+                    "backend": backend_of_resource(resource.as_deref()),
                     "written_at": records.iter().map(|w| w.at.as_str()).max(),
                     "records_total": records.len(),
                     "commands": commands(t, k.0.as_deref(), &k.1),
@@ -832,8 +880,8 @@ pub fn text(doc: &Value) -> String {
             "\n{} · run {short}{} · {}{} · {} · {total} record{}{}",
             grp["dump"].as_str().map(one_line).unwrap_or_else(|| "(no dump cited)".into()),
             if run.chars().count() > 12 { "…" } else { "" },
-            grp["model"].as_str().map(one_line).unwrap_or_else(|| "model unknown".into()),
-            grp["backend"].as_str().map(|b| format!(" ({})", one_line(b))).unwrap_or_default(),
+            grp["model"].as_str().map(|m| one_line(&shown_model(m))).unwrap_or_else(|| "model unknown".into()),
+            grp["backend"].as_str().map(|b| format!(" ({})", place_of_backend(b))).unwrap_or_default(),
             grp["written_at"].as_str().map(one_line).unwrap_or_else(|| "?".into()),
             if total == 1 { "" } else { "s" },
             if here < total { format!(" ({here} of {total} shown here; the commands below decide all {total})") } else { String::new() }

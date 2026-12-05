@@ -36,7 +36,7 @@ use threads::{accounts, config, import, Budgets, Config, Store};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  threads [--config <path>]          run the daemon\n  threads --self-check                       preflight: prove this binary loads and is this daemon (reads/writes nothing)\n  threads --build-stamp                      WHAT COMMIT IS THIS FILE BUILT FROM: the commit compiled into this image, whether it was PINNED by whoever shipped it or sniffed from git at build time, and whether the tree was dirty. Reads/writes nothing; `promote` reads it back off the product it signed\n  threads import <path> [--config <path>]    full import of AUI thread stores\n  threads reconcile <path> [--config <path>]  delta reconciliation (same as import)\n  threads image [--json] [--config <path>]   WHICH BINARY IS ACTUALLY RUNNING: the running image's cdhash, signing identity and whether it is signed or ad-hoc, its text inode vs the inode at the launch path (a divergence means the file was replaced under the running process), its build, and whether the on-disk image would be absorbed. Asks the daemon; exit 3 = diverged, exit 4 = daemon unreachable (prints the on-disk half)\n  threads cutover <thread_id> [--config <path>]  cut a thread over to the projected ledger (offline; refuses until a raw per-account copy is staged; exit 2 = refused)\n  threads accounts add <name> --clone-session [--config <path>]    SNAPSHOT the current login into <name> by CLONING its session (shared refresh token; refused without the flag)\n  threads accounts adopt <name> [--config <path>]  register an already-captured <data_dir>/accounts/<name>/ (no re-capture)\n  threads accounts list [--config <path>]          list registered accounts\n  threads accounts show <name> [--config <path>]   print an account's restore command\n  threads accounts status [--json] [--config <path>]  per-account activity: executing / parked / queued threads\n  threads accounts health [--json] [--config <path>]  per-account LOGIN health: live / clone / expired, days left, rotation plan\n  threads accounts rename <old> <new> [--config <path>]  rename a slot: dir, keychain item, manifest and registry together\n  threads accounts delete <name> [--force] [--config <path>]  remove a slot, its keychain item and its registry entry (local only; revokes nothing)\n  threads accounts recheck <name> [--json] [--config <path>]  ask the daemon to re-check every flag on <name> now (trusted identity read + slot probe); exit 4 = daemon unreachable\n\n  (there is no `logout`, deliberately — see `threads accounts logout`)\n  For the interactive account manager, run `scripts/claude-accounts`."
+        "usage:\n  threads [--config <path>]          run the daemon\n  threads --self-check [--config <path>]     preflight: prove this binary loads and is this daemon; config.toml must parse (exit 1 otherwise), local.toml is reported (writes nothing)\n  threads --build-stamp                      WHAT COMMIT IS THIS FILE BUILT FROM: the commit compiled into this image, whether it was PINNED by whoever shipped it or sniffed from git at build time, and whether the tree was dirty. Reads/writes nothing; `promote` reads it back off the product it signed\n  threads import <path> [--config <path>]    full import of AUI thread stores\n  threads reconcile <path> [--config <path>]  delta reconciliation (same as import)\n  threads local-threads [--resource claude_code | --to-claude] [--config <path>]  BEFORE A DAEMON ROLLBACK: list every thread that runs on local inference (read-only); exit 3 if any — a daemon without local support RE-PLACES them on a Claude account and sends their prompts to Anthropic. --resource claude_code (alias --backend claude_code; --to-claude is the same) moves every one to its remembered Claude model and account through the running daemon (idempotent; prints counts; exit 0 when none is left, 4 = daemon unreachable)\n  threads local-sandbox-profile <cwd> [--port N] [--config <path>]  print the sandbox profile a local turn in <cwd> would run under (nothing is run)\n  threads image [--json] [--config <path>]   WHICH BINARY IS ACTUALLY RUNNING: the running image's cdhash, signing identity and whether it is signed or ad-hoc, its text inode vs the inode at the launch path (a divergence means the file was replaced under the running process), its build, and whether the on-disk image would be absorbed. Asks the daemon; exit 3 = diverged, exit 4 = daemon unreachable (prints the on-disk half)\n  threads cutover <thread_id> [--config <path>]  cut a thread over to the projected ledger (offline; refuses until a raw per-account copy is staged; exit 2 = refused)\n  threads accounts add <name> --clone-session [--config <path>]    SNAPSHOT the current login into <name> by CLONING its session (shared refresh token; refused without the flag)\n  threads accounts adopt <name> [--config <path>]  register an already-captured <data_dir>/accounts/<name>/ (no re-capture)\n  threads accounts list [--config <path>]          list registered accounts\n  threads accounts show <name> [--config <path>]   print an account's restore command\n  threads accounts status [--json] [--config <path>]  per-account activity: executing / parked / queued threads\n  threads accounts health [--json] [--config <path>]  per-account LOGIN health: live / clone / expired, days left, rotation plan\n  threads accounts rename <old> <new> [--config <path>]  rename a slot: dir, keychain item, manifest and registry together\n  threads accounts delete <name> [--force] [--config <path>]  remove a slot, its keychain item and its registry entry (local only; revokes nothing)\n  threads accounts recheck <name> [--json] [--config <path>]  ask the daemon to re-check every flag on <name> now (trusted identity read + slot probe); exit 4 = daemon unreachable\n\n  (there is no `logout`, deliberately — see `threads accounts logout`)\n  For the interactive account manager, run `scripts/claude-accounts`."
     );
     std::process::exit(2);
 }
@@ -66,21 +66,68 @@ fn parse_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
 
 /// `threads --self-check` — the PREFLIGHT VERB (intent item 64).
 ///
-/// Answered before logging is initialised, before any config is resolved and
-/// before any file is opened, because it is run against a CANDIDATE binary that
-/// is about to become the live daemon: it must prove the image loads and is this
-/// program, and it must not be able to touch the operator's data on the way. It
-/// reads nothing, writes nothing, and creates nothing.
+/// Answered before logging is initialised and before any store is opened,
+/// because it is run against a CANDIDATE binary that is about to become the
+/// live daemon: it must prove the image loads and is this program, and it must
+/// not be able to touch the user's data on the way. It writes nothing and
+/// creates nothing.
+///
+/// **IT READS THE TWO CONFIG FILES, READ-ONLY**, because a
+/// candidate that passes here and then dies parsing `config.toml` at boot is
+/// exactly what this check exists to stop: `config.toml` (resolved as the
+/// daemon resolves it: `--config`, `$THREADS_CONFIG`, `$THREADS_HOME`) must
+/// parse, or this exits 1 — a syntax error there stops this daemon AND a
+/// daemon without local support from booting. `local.toml` beside it is
+/// reported, never failed on: a broken one only turns local inference off.
+/// A config path that cannot be resolved (no `HOME`) is reported and passes,
+/// as the bare check always did.
 ///
 /// `update::self_check` requires exit 0 and [`threads::update::SELF_CHECK_OK`]
 /// on stdout; anything else means DO NOT restart into this file.
-fn self_check() -> ! {
+fn self_check(args: &[String]) -> ! {
+    let explicit = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let mut notes = Vec::new();
+    match config::resolve_config_path(explicit.as_deref()) {
+        Err(e) => notes.push(format!("config: not resolved ({e}); no config file was read")),
+        Ok(path) => match Config::load(&path) {
+            Err(e) => {
+                println!(
+                    "threads self-check FAILED: {e} ({}) — a daemon would not boot on this file, \
+                     and neither would a daemon without local support; fix or remove it",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+            Ok(c) => {
+                notes.push(format!(
+                    "config: {} {}",
+                    path.display(),
+                    if path.exists() { "parses" } else { "absent (defaults)" }
+                ));
+                notes.push(c.local_source().describe());
+                // Local threads run the real `claude` CLI against the local
+                // model: say whether it is here (a login is not needed).
+                let bin = match std::env::var("THREADS_CLAUDE_BIN") {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => c.claude_bin.clone().unwrap_or_else(|| "claude".into()),
+                };
+                notes.push(threads::local::claude_cli_line(&bin));
+            }
+        },
+    }
     println!(
         "{} version {} proto {}",
         threads::update::SELF_CHECK_OK,
         env!("CARGO_PKG_VERSION"),
         threads::protocol::PROTO,
     );
+    for n in notes {
+        println!("{n}");
+    }
     std::process::exit(0);
 }
 
@@ -105,7 +152,7 @@ fn build_stamp() -> ! {
 async fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == threads::update::SELF_CHECK_FLAG) {
-        self_check();
+        self_check(&args);
     }
     if args.iter().any(|a| a == "--build-stamp") {
         build_stamp();
@@ -199,6 +246,177 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        // **BEFORE A ROLLBACK TO A DAEMON WITHOUT LOCAL SUPPORT**. Lists every thread on
+        // a local model (or still on the `local` account), read-only. Exit 3
+        // when there is any: such a daemon RE-PLACES each one on a Claude
+        // account and sends its prompt to Anthropic (`local::OLD_DAEMON_DOES`)
+        // — it does not park them. `--to-claude` moves every one back to its
+        // remembered Claude model and account THROUGH THE RUNNING DAEMON;
+        // idempotent. `--park-for-rollback` is refused with the reason: there
+        // is no state this daemon can leave that an older one would park.
+        // **WHAT A LOCAL TURN IN <cwd> WOULD RUN UNDER**: the sandbox profile
+        // this daemon's settings build for it, printed (nothing is run).
+        // `--port N` for the model's port (default 1).
+        Some("local-sandbox-profile") => {
+            let port = parse_flag(&mut args, "--port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(1);
+            let Some(cwd) = args.get(1) else {
+                eprintln!("usage: threads local-sandbox-profile <cwd> [--port N]");
+                std::process::exit(2);
+            };
+            let data_dir = match config.resolved_data_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("threads: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let cfg = match config.local_source() {
+                threads::config::LocalSource::Table { table, .. } => {
+                    match threads::local::LocalConfig::from_value(&table) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("threads: [local]: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                threads::config::LocalSource::Broken { why, .. } => {
+                    eprintln!("threads: local inference is off: {why}");
+                    std::process::exit(1);
+                }
+                threads::config::LocalSource::Absent => threads::local::LocalConfig::default(),
+            };
+            let base = cfg
+                .config_dir
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| data_dir.join("local").join("claude-config"));
+            let claude = std::env::var("THREADS_CLAUDE_BIN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| config.claude_bin.clone())
+                .unwrap_or_else(|| "claude".to_string());
+            match threads::local::preview_profile(&data_dir, &cfg, &base, std::path::Path::new(cwd), port, &claude) {
+                Ok(p) => print!("{p}"),
+                Err(e) => {
+                    eprintln!("threads: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("local-threads") => {
+            let data_dir = match config.resolved_data_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("threads: {e}");
+                    std::process::exit(1);
+                }
+            };
+            // `--reviewed <dir>`: the user reviewed what local turns changed in
+            // <dir>; Claude turns there load the project's settings again.
+            if let Some(i) = args.iter().position(|a| a == "--reviewed") {
+                let Some(dir) = args.get(i + 1) else {
+                    eprintln!("threads local-threads --reviewed <dir>: name the directory you reviewed");
+                    std::process::exit(2);
+                };
+                let n = match threads::local_sandbox::clear_touched(&data_dir, std::path::Path::new(dir)) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("threads local-threads --reviewed: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                println!(
+                    "{n} record(s) cleared: Claude turns in {dir} load the project's settings, hooks, MCP servers and \
+                     CLAUDE.md again, until a local turn runs there (checked at {at} ms since the epoch: no local turn \
+                     unfinished, no process of one running)"
+                );
+                return;
+            }
+            if args.iter().any(|a| a == "--park-for-rollback") {
+                eprintln!(
+                    "threads local-threads: --park-for-rollback cannot be done: {}. Run \
+                     `threads local-threads --resource claude_code` (with this daemon running) to move every \
+                     thread on local inference back to its Claude model and account, then check that \
+                     `threads local-threads` exits 0.",
+                    threads::local::OLD_DAEMON_DOES
+                );
+                std::process::exit(2);
+            }
+            let store = match threads::Store::open_read_only(data_dir.join("threads.db")) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("threads local-threads: opening the store read-only: {e}");
+                    std::process::exit(1);
+                }
+            };
+            println!("{}", config.local_source().describe());
+            if let Ok(text) = std::fs::read_to_string(data_dir.join(threads::local::STOP_MARKER)) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    match v["state"].as_str() {
+                        Some("stopped") => println!(
+                            "at the last clean stop ({}): {} thread(s) on local inference",
+                            v["at"].as_str().unwrap_or("?"),
+                            v["local_threads"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+                        ),
+                        Some("running") => println!(
+                            "the daemon that last opened this store has not stopped cleanly since {} (it is running, or it crashed)",
+                            v["since"].as_str().unwrap_or("?")
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            let rows = match store.local_threads() {
+                Ok(rows) => rows,
+                Err(e) => {
+                    eprintln!("threads local-threads: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if to_claude_code(&args) {
+                drop(store);
+                local_threads_to_claude(&config, &data_dir, rows).await;
+                return;
+            }
+            // `--json`: the census a downgrade reads (`cauldron pin` and the
+            // supervisor's rollback): how many threads are on a local model
+            // and how many Claude accounts could take them back. Exit 3 when
+            // any thread is local, as below.
+            if as_json {
+                let accounts = load_pool(&data_dir)
+                    .map(|p| p.entries.iter().filter(|e| e.name != threads::local::LOCAL_ACCOUNT).count())
+                    .unwrap_or(0);
+                println!(
+                    "{}",
+                    serde_json::json!({"local_threads": rows.len(), "claude_accounts": accounts, "ids": rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>()})
+                );
+                std::process::exit(if rows.is_empty() { 0 } else { 3 });
+            }
+            if rows.is_empty() {
+                println!("no thread runs on local inference: a rollback to a daemon without local support strands nothing");
+                return;
+            }
+            println!(
+                "{} thread(s) run on local inference. Do NOT roll the daemon back yet: {}.\n\
+                 Move them first, with this daemon running: `cauldron --env <env> local-threads --resource claude_code` \
+                 (this command, `threads local-threads --resource claude_code`, when run by hand with THREADS_HOME set)",
+                rows.len(),
+                threads::local::OLD_DAEMON_DOES
+            );
+            for r in &rows {
+                println!(
+                    "  {}  resource=local_inference  model={}  returns-to={} {}",
+                    r.id,
+                    shown_model(&r.model),
+                    r.claude_account.as_deref().unwrap_or("(a new placement)"),
+                    r.claude_model.as_deref().unwrap_or(LOCAL_DEFAULT_CLAUDE_MODEL)
+                );
+            }
+            println!("\n{}", threads::local::FIRST_IN_DIRECTORY);
+            std::process::exit(3);
         }
         // **WHICH BINARY IS ACTUALLY RUNNING** — the CLI form of `daemon.image`.
         //
@@ -741,6 +959,11 @@ fn accounts_status(data_dir: &std::path::Path, as_json: bool) {
         println!("{}", accounts::activity_json(&rows));
         return;
     }
+    // **LOCAL INFERENCE IS A RESOURCE, NOT AN ACCOUNT** (LM4): its row (the
+    // store's placement token for it is `local`) leaves the account table and
+    // is one line of its own.
+    let (local_rows, rows): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|r| r.account == threads::local::LOCAL_ACCOUNT);
 
     println!(
         "{:<24} {:>7} {:>5} {:>9} {:>8} {:>5} {:>6}",
@@ -761,7 +984,14 @@ fn accounts_status(data_dir: &std::path::Path, as_json: bool) {
         );
     }
 
-    let totals = accounts::activity_json(&rows);
+    for r in &local_rows {
+        println!(
+            "\nlocal inference: {} thread(s), {} executing, {} queued message(s), {} retrying — runs on this Mac, no account",
+            r.threads, r.executing, r.queued_messages, r.retrying
+        );
+    }
+    // The totals count every thread, local inference's included.
+    let totals = accounts::activity_json(&[rows.clone(), local_rows.clone()].concat());
     println!(
         "\ntotal: {} executing, {} parked, {} queued message(s) across {} thread(s) — {}",
         totals["totals"]["executing"],
@@ -787,11 +1017,12 @@ fn accounts_status(data_dir: &std::path::Path, as_json: bool) {
             }
         }
         for t in threads {
-            println!(
-                "  {} (last on {})",
-                t["thread_id"].as_str().unwrap_or("?"),
-                t["last_account"].as_str().unwrap_or("?")
-            );
+            let last = match t["last_account"].as_str() {
+                Some(a) if a == threads::local::LOCAL_ACCOUNT => "local inference".to_string(),
+                Some(a) => a.to_string(),
+                None => "?".to_string(),
+            };
+            println!("  {} (last on {last})", t["thread_id"].as_str().unwrap_or("?"));
         }
     }
 
@@ -890,6 +1121,152 @@ fn accounts_status(data_dir: &std::path::Path, as_json: bool) {
         if let Some(a) = axes {
             println!("  gauge (already known, not polled): {a}");
         }
+    }
+}
+
+/// The Claude model `--to-claude` gives a local thread that never ran on one
+/// (created local): the cheapest, said in the output.
+const LOCAL_DEFAULT_CLAUDE_MODEL: &str = "sonnet";
+
+/// **`threads local-threads --to-claude`**: every thread on a local
+/// model (or still on the `local` account) goes back to its remembered Claude
+/// model — the one it left for a local model, else `sonnet` — through the
+/// RUNNING daemon's own `threads/{id}/update`, so the daemon's placement puts
+/// it back on the Claude account it left (`threads.claude_account`; a pin
+/// still wins; none remembered is a fresh placement) and resumes its session.
+/// Never writes the store itself. Idempotent: a second run finds nothing.
+/// A thread with a local turn running keeps that turn; its move lands when
+/// the turn ends (reported as pending). Exit 0 when no thread is left on a
+/// local model, 3 when some are, 4 when the daemon cannot be reached.
+/// **`--resource claude_code`** (LM4; `--backend claude_code` and the older
+/// `--to-claude` are the same request): move every thread on local inference
+/// to Claude Code. Any other resource is refused: this verb only empties
+/// local inference.
+fn to_claude_code(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--to-claude") {
+        return true;
+    }
+    let Some(i) = args.iter().position(|a| a == "--resource" || a == "--backend") else {
+        return false;
+    };
+    match args.get(i + 1).map(|w| threads::local::Resource::parse(w)) {
+        Some(Ok(Some(threads::local::Resource::ClaudeCode))) => true,
+        Some(Ok(_)) => {
+            eprintln!(
+                "threads local-threads: {} {}: this verb only moves threads off local inference; the one resource it \
+                 moves them to is claude_code",
+                args[i],
+                args[i + 1]
+            );
+            std::process::exit(2);
+        }
+        Some(Err(why)) => {
+            eprintln!("threads local-threads: {why}");
+            std::process::exit(2);
+        }
+        None => {
+            eprintln!("threads local-threads: {} needs a resource (claude_code)", args[i]);
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The model by its own name (a row an unreleased build wrote may still
+/// carry the internal id).
+fn shown_model(model: &str) -> String {
+    let p = threads::local::Placement::of_settings(model, Some("local_inference"));
+    if p.model.is_empty() { "(none)".into() } else { p.model }
+}
+
+async fn local_threads_to_claude(config: &Config, data_dir: &std::path::Path, rows: Vec<threads::store::LocalThreadRow>) {
+    if rows.is_empty() {
+        println!("to-claude: nothing to move — no thread runs on local inference (moved 0, remaining 0)");
+        return;
+    }
+    let door = threads::daemon_link::Door { url: daemon_url(config), secret: config.client_secret() };
+    let mut link = match threads::daemon_link::Link::open(&door).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "threads local-threads --resource claude_code: the daemon at {} is not reachable ({e}); nothing was \
+                 changed. Run this with the daemon that has local support running.",
+                door.url
+            );
+            std::process::exit(4);
+        }
+    };
+    let (mut asked, mut defaulted, mut refused) = (0usize, 0usize, Vec::new());
+    for r in &rows {
+        // Every row listed runs on local inference (the store's placement
+        // token); it goes to its remembered Claude model, else the default.
+        let model = match &r.claude_model {
+            Some(m) => m.clone(),
+            None => {
+                defaulted += 1;
+                LOCAL_DEFAULT_CLAUDE_MODEL.to_string()
+            }
+        };
+        match link
+            .call(
+                &format!("threads/{}/update", r.id),
+                serde_json::json!({"patch": {"resource": "claude_code", "model": model}}),
+            )
+            .await
+        {
+            Ok(Ok(_)) => {
+                asked += 1;
+                println!(
+                    "  {}  {} on local inference -> {} on Claude Code  (account {})",
+                    r.id,
+                    shown_model(&r.model),
+                    model,
+                    r.claude_account.as_deref().unwrap_or("a new placement")
+                );
+            }
+            Ok(Err(e)) => refused.push(format!("{}: {e}", r.id)),
+            Err(e) => {
+                link.close().await;
+                eprintln!("threads local-threads --resource claude_code: the connection failed after {asked} move(s): {e}");
+                std::process::exit(4);
+            }
+        }
+    }
+    link.close().await;
+    // Re-read the store: the daemon's word is what it wrote, not what it said.
+    // A thread whose local turn is still running moves when the turn ends.
+    let mut left = Vec::new();
+    for _ in 0..20 {
+        left = threads::Store::open_read_only(data_dir.join("threads.db"))
+            .and_then(|s| s.local_threads())
+            .unwrap_or_default();
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    println!(
+        "to claude_code: {} thread(s) on local inference found; moved {asked} ({defaulted} with no remembered Claude model, set to {LOCAL_DEFAULT_CLAUDE_MODEL}); refused {}; remaining on local inference: {}",
+        rows.len(),
+        refused.len(),
+        left.len()
+    );
+    for r in &refused {
+        println!("  refused: {r}");
+    }
+    for r in &left {
+        println!(
+            "  still on local inference: {}  model={} ({})",
+            r.id,
+            shown_model(&r.model),
+            if refused.iter().any(|x| x.starts_with(&r.id)) {
+                "its move was refused, above"
+            } else {
+                "a local turn may still be running; its move lands when it ends — run this again"
+            }
+        );
+    }
+    if !left.is_empty() {
+        std::process::exit(3);
     }
 }
 
@@ -1080,7 +1457,7 @@ async fn accounts_recheck(config: &Config, account: &str, as_json: bool) {
     let url = daemon_url(config);
     let out = match ask_daemon(
         &url,
-        config.effective_secret().as_deref(),
+        config.client_secret().as_deref(),
         &format!("accounts/{account}/recheck"),
         serde_json::json!({}),
     )
@@ -1158,7 +1535,7 @@ async fn accounts_pool_share(
         }
         let out = match ask_daemon(
             &url,
-            config.effective_secret().as_deref(),
+            config.client_secret().as_deref(),
             &format!("accounts/{account}/pool_share_set"),
             params,
         )
@@ -1481,7 +1858,7 @@ async fn image_verb(config: &Config, as_json: bool) {
     use serde_json::{json, Value};
 
     let url = daemon_url(config);
-    let secret = config.effective_secret();
+    let secret = config.client_secret();
 
     // The launch path we fall back to reporting on if the daemon is not
     // answering. It is THIS process's executable, which is the daemon's launch
@@ -1617,23 +1994,28 @@ async fn ask_daemon(
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
 
-    // The Welcome frame says whether auth is required.
+    // The Welcome frame says whether auth is required. The door key is
+    // PROVED against its challenge, never sent (`shapewire::door`), and the
+    // daemon proves it back before any request goes out.
     let welcome = next_frame(&mut ws, deadline).await?;
-    if welcome.get("auth_required").and_then(Value::as_bool) == Some(true) {
-        let Some(s) = secret else {
-            return Err(
-                "the daemon requires a shared secret and none is configured (set `secret` in \
-                 the config or $THREADS_SECRET)"
-                    .to_string(),
-            );
-        };
-        ws.send(Message::Text(json!({"type":"auth","secret":s}).to_string().into()))
+    let at = shapewire::door::listener_of(url);
+    let answer = match shapewire::door::respond(&welcome, secret) {
+        Ok(a) => a,
+        Err(shapewire::door::DoorError::NoKey) => {
+            return Err(format!(
+                "the daemon requires its door key and none was found (it is {}, written by the \
+                 daemon at its first start; or set `secret` in the config or $THREADS_SECRET)",
+                threads::door_key::FILE
+            ))
+        }
+        Err(e) => return Err(e.explain(at)),
+    };
+    if let Some(answer) = answer {
+        ws.send(Message::Text(answer.auth_frame(json!({})).to_string().into()))
             .await
             .map_err(|e| format!("{e}"))?;
         let ack = next_frame(&mut ws, deadline).await?;
-        if ack.get("type").and_then(Value::as_str) == Some("auth_failed") {
-            return Err("the daemon refused the shared secret".to_string());
-        }
+        answer.check_ack(&ack).map_err(|e| e.explain(at))?;
     }
 
     let correlate = format!("{method}-1");

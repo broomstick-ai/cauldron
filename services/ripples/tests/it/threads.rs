@@ -27,6 +27,12 @@ pub(crate) enum Mode {
     Stuck,
     /// Sends a stream of unrelated frames and never answers a request.
     Chatty,
+    /// Not threads: asks for the key in plain form (no v2 challenge), the
+    /// welcome a 0.1.18-RC daemon or a port squatter sends.
+    PlainWelcome,
+    /// Not threads: offers a challenge, accepts any proof, and cannot prove
+    /// it holds the key (a wrong `server_mac`).
+    Unproven,
 }
 
 /// A fake chassis: answers every request, records them, and hands out
@@ -47,7 +53,14 @@ impl Fake {
     }
 
     fn methods(&self) -> Vec<String> {
-        self.seen.lock().unwrap().iter().filter_map(|f| f["method"].as_str().map(|m| m.replace("t-fake", "<t>"))).collect()
+        // Requests only: the `auth` frame names its auth method too.
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f["type"] != "auth")
+            .filter_map(|f| f["method"].as_str().map(|m| m.replace("t-fake", "<t>")))
+            .collect()
     }
 
     fn frame(&self, method: &str) -> Value {
@@ -74,7 +87,13 @@ pub(crate) fn fake_gen(secret: Option<&'static str>, gen: Gen, mode: Mode) -> Fa
             std::thread::spawn(move || {
                 let mut ws = tungstenite::accept(stream).unwrap();
                 let send = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, v: Value| ws.send(tungstenite::Message::Text(v.to_string())).is_ok();
-                send(&mut ws, json!({"type": "welcome", "proto": 1, "daemon": "threads", "daemon_version": "0", "boot_id": "b", "auth_required": secret.is_some()}));
+                // Speaks the door key's v2 challenge, as threads does.
+                let challenge = shapewire::door::Challenge::fresh();
+                let mut welcome = json!({"type": "welcome", "proto": 1, "daemon": "threads", "daemon_version": "0", "boot_id": "b", "auth_required": secret.is_some()});
+                if secret.is_some() && mode != Mode::PlainWelcome {
+                    welcome["challenge"] = json!(challenge);
+                }
+                send(&mut ws, welcome);
                 let mut handed = false;
                 let mut given = 0usize;
                 loop {
@@ -82,8 +101,20 @@ pub(crate) fn fake_gen(secret: Option<&'static str>, gen: Gen, mode: Mode) -> Fa
                     let f: Value = serde_json::from_str(&t).unwrap();
                     log.lock().unwrap().push(f.clone());
                     if f["type"] == "auth" {
-                        let ok = Some(f["secret"].as_str().unwrap_or("")) == secret;
-                        send(&mut ws, json!({"type": "auth_ack", "ok": ok}));
+                        let proof: Option<shapewire::door::Proof> = serde_json::from_value(f["proof"].clone()).ok();
+                        let ok = match (secret, &proof) {
+                            _ if mode == Mode::Unproven => true,
+                            (Some(k), Some(p)) => f.get("secret").is_none() && shapewire::door::verify_proof(k, &challenge, p),
+                            _ => false,
+                        };
+                        let mut ack = json!({"type": "auth_ack", "ok": ok});
+                        if mode == Mode::Unproven {
+                            ack["server_mac"] = json!("00".repeat(32));
+                        }
+                        if let (true, Some(k), Some(p), false) = (ok, secret, &proof, mode == Mode::Unproven) {
+                            ack["server_mac"] = json!(shapewire::door::server_mac(k, &challenge.server_nonce, &p.client_nonce));
+                        }
+                        send(&mut ws, ack);
                         if !ok {
                             return;
                         }
@@ -199,7 +230,10 @@ fn t1_the_request_is_a_bare_completion_and_its_tokens_are_counted_once() {
     assert_eq!(out.usage.cost_usd, Some(0.05));
     assert_eq!(out.model, "claude-sonnet-x");
     let seen = f.seen.lock().unwrap().clone();
-    assert_eq!(seen[0], json!({"type": "auth", "secret": "s3cret-for-the-fake"}));
+    assert_eq!(seen[0]["type"], "auth");
+    assert!(seen[0].get("secret").is_none(), "the door key is proved, never sent: {}", seen[0]);
+    assert!(!seen[0].to_string().contains("s3cret-for-the-fake"));
+    assert_eq!(seen[0]["proof"]["v"], 2);
     assert_eq!(f.methods(), ["threads/create", "threads/list", "threads/<t>/send", "threads/<t>/history"], "the read-back comes before the send");
 
     let s = &f.frame("threads/create")["params"]["settings"];
@@ -420,4 +454,28 @@ fn t3_the_service_runs_a_dump_through_the_threads_backend() {
     let cwd = f.frame("threads/create")["params"]["settings"]["cwd"].as_str().unwrap().to_string();
     assert!(cwd.contains("cauldron-ripple-") && !std::path::Path::new(&cwd).exists(), "{cwd}");
     assert!(!cwd.starts_with(&s.ripples_dir().display().to_string()), "never the service's directory: {cwd}");
+}
+
+/// **A LISTENER THAT IS NOT THREADS LEARNS NOTHING.** One that asks for the
+/// key in plain form gets no `auth` frame at all; one that takes the proof but
+/// cannot prove itself back gets no request. Both refusals say so.
+#[test]
+fn ripples_never_sends_the_key_and_refuses_a_listener_that_cannot_prove_itself() {
+    let f = fake_with(Some("s3cret-for-the-fake"), vec![], Mode::PlainWelcome);
+    let t = Threads::new(&f.addr.to_string(), Some("s3cret-for-the-fake".into()), None, Duration::from_secs(10));
+    match t.call(&req()) {
+        Err(Failure::Unavailable(m)) => assert!(m.contains("offered no v2") && m.contains("nothing was sent"), "{m}"),
+        other => panic!("{:?}", other.map(|r| r.output)),
+    }
+    assert!(f.seen.lock().unwrap().is_empty(), "nothing at all was sent: {:?}", f.seen.lock().unwrap());
+
+    let f = fake_with(Some("s3cret-for-the-fake"), vec![], Mode::Unproven);
+    let t = Threads::new(&f.addr.to_string(), Some("s3cret-for-the-fake".into()), None, Duration::from_secs(10));
+    match t.call(&req()) {
+        Err(Failure::Unavailable(m)) => assert!(m.contains("could not prove it holds the door key; nothing was sent"), "{m}"),
+        other => panic!("{:?}", other.map(|r| r.output)),
+    }
+    let seen = f.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "only the proof, no request: {seen:?}");
+    assert!(!seen[0].to_string().contains("s3cret-for-the-fake"));
 }

@@ -904,6 +904,58 @@ pub fn search_paths(root_services: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// **WHERE THIS INSTALL READS DECLARATIONS AND BUILDS FROM** — every
+/// directory whose files run with the user's full access without a
+/// further step from them: the service declaration directories
+/// ([`search_paths`]), the MCP tool declaration directories (`<root>/mcp`
+/// and the shipped one beside them), the source workspace a checkout build
+/// came from (its `build.rs` and sources run at the next `cauldron build`),
+/// and every `[build] workspace` a declaration names. The supervisor hands
+/// this list to every service it launches (`CAULDRON_TRUSTED_DIRS`), and the
+/// threads daemon keeps local turns out of all of it.
+pub fn trusted_dirs(root: &Path) -> Vec<PathBuf> {
+    let services = root.join("services");
+    let mut v = search_paths(&services);
+    v.push(root.join("mcp"));
+    #[cfg(cauldron_release_bundle)]
+    {
+        v.push(release_share_dir("mcp"));
+        v.push(root.join("share/cauldron"));
+    }
+    #[cfg(not(cauldron_release_bundle))]
+    {
+        if let Ok(w) = shipped_workspace() {
+            v.push(w.join("mcp"));
+            v.push(w);
+        }
+    }
+    for dir in search_paths(&services) {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("toml") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            if let Some(w) = text
+                .parse::<toml::Value>()
+                .ok()
+                .and_then(|t| t.get("build")?.get("workspace")?.as_str().map(PathBuf::from))
+            {
+                v.push(w);
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// [`trusted_dirs`] as one environment value (`CAULDRON_TRUSTED_DIRS`).
+pub fn trusted_dirs_env(root: &Path) -> std::ffi::OsString {
+    std::env::join_paths(trusted_dirs(root)).unwrap_or_default()
+}
+
 /// **A RELEASE BUNDLE'S BINARY HAS NO SOURCE TREE.** `scripts/build-release-bundle`
 /// compiles with `--cfg cauldron_release_bundle`, and such a binary looks for
 /// what ships with it beside itself: `<dir of this executable>/../share/cauldron/<what>`
@@ -2250,5 +2302,23 @@ mod manifest_lock_c7f5_tests {
         let back = Manifest::load(&p).unwrap();
         assert_eq!(back.services.get("s1").map(|p| p.version.as_str()), Some("v1"), "the existing pin was overwritten");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod trusted_dirs_tests {
+    /// **SA1 U3**: the supervisor's list of where the install reads
+    /// declarations and builds from names the root's `services/` and `mcp/`
+    /// and every `[build] workspace` a declaration names.
+    #[test]
+    fn trusted_dirs_name_the_declaration_dirs_and_declared_workspaces() {
+        let root = std::env::temp_dir().join(format!("env-trusted-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services/x.toml"), "name = \"x\"\n[build]\nworkspace = \"/opt/elsewhere/ws\"\n").unwrap();
+        let v = super::trusted_dirs(&root);
+        assert!(v.contains(&root.join("services")), "{v:?}");
+        assert!(v.contains(&root.join("mcp")), "{v:?}");
+        assert!(v.contains(&std::path::PathBuf::from("/opt/elsewhere/ws")), "{v:?}");
+        assert!(!super::trusted_dirs_env(&root).is_empty());
     }
 }

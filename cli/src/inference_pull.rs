@@ -46,7 +46,8 @@ use serde_json::json;
 /// One model this release offers to fetch.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
-    /// The name it is registered under (`--model <name>`, `local:<name>`).
+    /// The name it is registered under (`--model <name>`; a thread on local
+    /// inference names it as its model).
     pub name: &'static str,
     /// The longer id, accepted too, and the name of its directory.
     pub id: &'static str,

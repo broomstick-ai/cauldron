@@ -72,11 +72,21 @@ impl Handle {
 
 /// The secret, if one is set: `TUI_THREADS_SECRET`, then `THREADS_SECRET`
 /// (the chat face's seam reads the same two).
+/// Else the door key, read from the file `TUI_THREADS_SECRET_FILE` (set
+/// by `main` from the environment) or `THREADS_SECRET_FILE` names.
 fn secret() -> Option<String> {
     ["TUI_THREADS_SECRET", "THREADS_SECRET"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.trim().is_empty())
+        .or_else(|| {
+            ["TUI_THREADS_SECRET_FILE", "THREADS_SECRET_FILE"]
+                .iter()
+                .filter_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+                .filter_map(|p| std::fs::read_to_string(p).ok())
+                .map(|t| t.trim().to_string())
+                .find(|t| !t.is_empty())
+        })
 }
 
 /// Start the connection task. Frames and link changes arrive on `events`.
@@ -165,19 +175,35 @@ async fn session(
         };
     }
 
-    // welcome, then auth if asked for
-    let welcome = loop {
-        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
-            Err(_) => return Err("no welcome within 10s".into()),
-            Ok(None) => return Err("closed before welcome".into()),
-            Ok(Some(Err(e))) => return Err(format!("read: {e}")),
-            Ok(Some(Ok(Message::Text(t)))) => break serde_json::from_str::<Value>(&t).unwrap_or(Value::Null),
-            Ok(Some(Ok(_))) => continue,
+    // welcome, then the door key PROVED if asked for (`shapewire::door`): the
+    // key never crosses the wire, and the daemon proves it holds the key too
+    // before anything is subscribed or requested.
+    macro_rules! next_text {
+        ($what:expr) => {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+                    Err(_) => return Err(format!("no {} within 10s", $what)),
+                    Ok(None) => return Err(format!("closed before {}", $what)),
+                    Ok(Some(Err(e))) => return Err(format!("read: {e}")),
+                    Ok(Some(Ok(Message::Text(t)))) => break serde_json::from_str::<Value>(&t).unwrap_or(Value::Null),
+                    Ok(Some(Ok(_))) => continue,
+                }
+            }
+        };
+    }
+    let welcome = next_text!("welcome");
+    let at = shapewire::door::listener_of(url);
+    let answer = match shapewire::door::respond(&welcome, secret().as_deref()) {
+        Ok(a) => a,
+        Err(shapewire::door::DoorError::NoKey) => {
+            return Err("the daemon requires its door key (door.secret) and none is set".into())
         }
+        Err(e) => return Err(e.explain(at)),
     };
-    if welcome["auth_required"] == true {
-        let Some(s) = secret() else { return Err("the daemon requires a secret and none is set".into()) };
-        send!(json!({"type": "auth", "secret": s}));
+    if let Some(answer) = answer {
+        send!(answer.auth_frame(json!({})));
+        let ack = next_text!("auth_ack");
+        answer.check_ack(&ack).map_err(|e| e.explain(at))?;
     }
 
     let a = subscribe(&mut n, &mut subs, ACCOUNTS, None);

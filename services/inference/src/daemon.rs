@@ -27,6 +27,7 @@ pub fn run(se: ServiceEnv) -> Result<()> {
         tracing::warn!(left = %v, "a llama-server child of an earlier start was found and stopped");
     }
     let key = crate::key::mint(&dir)?;
+    let lease_key = crate::key::mint_named(&dir, crate::key::LEASE_FILE)?;
     match sup.check_runtime() {
         Ok(r) => tracing::info!(path = %r.path.display(), build = r.build, "llama-server checked"),
         Err(m) => tracing::warn!(problem = %m, "llama-server is not usable; every load is refused until it is"),
@@ -52,7 +53,7 @@ pub fn run(se: ServiceEnv) -> Result<()> {
             sup.idle_tick();
         })?;
     }
-    let state = std::sync::Arc::new(State { sup, key });
+    let state = std::sync::Arc::new(State { sup, key, lease_key });
     let started_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs().to_string();
     let attested = env::warnings::attest_warnings!(InferenceSeam);
     let reg = shapewire::Registration::from_env();

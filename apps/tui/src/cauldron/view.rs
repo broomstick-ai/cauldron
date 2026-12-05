@@ -24,14 +24,15 @@ pub const GRABBER: &str = "⣿";
 
 /// **ONE FRAME, AND THE ONE DOOR TO THE TERMINAL.** Whatever a page drew,
 /// from wherever its text came (a soup's records, the threads daemon, a
-/// file), every cell is passed through [`look::scrub`] before the frame is
-/// handed to the terminal: no control character, escape sequence, C1 byte
-/// or bidi override reaches it. This is the choke point; no page sanitises
-/// on its own.
+/// model's reply, a file), every cell passes `tui_render::scrub` before the
+/// frame is handed to the terminal: no control character, escape sequence,
+/// C1 byte or bidi override reaches it. This is the choke point; no page
+/// sanitises on its own.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_face(frame, app);
-    // #34: the frame as drawn is what a drag selects; the selection is
-    // painted over it.
+    tui_render::scrub::scrub(frame.buffer_mut());
+    // #34: the frame as drawn (and scrubbed) is what a drag selects; the
+    // selection is painted over it.
     crate::cauldron::select::draw(app, frame.buffer_mut());
     // N3i B2: no control character of any drawn text reaches the terminal.
     look::scrub(frame.buffer_mut());
@@ -1541,7 +1542,7 @@ fn draw_modal_body(frame: &mut Frame, app: &mut App, area: Rect) {
             form_buttons(app, &mut lines, inner, "rename");
             frame.render_widget(Paragraph::new(lines).style(palette::base()), inner);
         }
-        Modal::NewThread { name, error, .. } => {
+        Modal::NewThread { name, error, inference_down, .. } => {
             // The box's text width: what `modal_box` leaves inside its two
             // borders and their margins.
             let tw = 56usize;
@@ -1570,6 +1571,19 @@ fn draw_modal_body(frame: &mut Frame, app: &mut App, area: Rect) {
                 ]));
                 for row in wrap_plain(&m.words, tw) {
                     lines.push(Line::from(Span::styled(row, palette::ink2())));
+                }
+                let local = m.resource == Some(crate::cauldron::threads::Resource::Local);
+                if inference_down && local {
+                    for row in wrap_plain(&app.inference_down_words(), tw) {
+                        lines.push(Line::from(Span::styled(row, palette::amber())));
+                    }
+                }
+                // The directory it would run in is one a local turn may never
+                // use (under ~/.aui): said before Enter.
+                if let Some(words) = local.then(|| app.local_cwd_words()).flatten() {
+                    for row in wrap_plain(&words, tw) {
+                        lines.push(Line::from(Span::styled(row, palette::amber())));
+                    }
                 }
             }
             if let Some(err) = &error {

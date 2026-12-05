@@ -12,6 +12,7 @@ test_isolation::install!();
 
 // Shared fixtures, used by more than one module through `crate::<name>`.
 mod face;
+mod frame_scrub;
 mod fake;
 mod fake9010;
 mod live_fixture;

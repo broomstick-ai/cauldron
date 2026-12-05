@@ -63,6 +63,10 @@ pub struct Config {
     /// Shared secret for the websocket. `$TTS_SECRET` wins over it.
     #[serde(default)]
     pub secret: Option<String>,
+    /// The door key the daemon minted (`<data dir>/door.secret`) when no
+    /// secret is configured; never read from the file.
+    #[serde(skip)]
+    pub door_key: Option<String>,
     /// Read only to be REFUSED: a `config.toml` that still names a data dir is
     /// a file written for the substrate daemon, and silently ignoring the line
     /// would leave a reader believing the store is somewhere it is not.
@@ -102,6 +106,7 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| self.secret.clone().filter(|s| !s.is_empty()))
+            .or_else(|| self.door_key.clone())
     }
 
     /// The websocket address for environment `env`.

@@ -302,7 +302,13 @@ fn homed_lines(homed: &[Homed], _now: DateTime<Utc>) -> Vec<Line<'static>> {
 
 pub const HINTS: &str = " j/k move · 1-9 pick · d disable/reactivate · s set machine login · S share · q quit";
 
+/// The one door to the terminal for the pool face (`tui_render::scrub`).
 pub fn draw(f: &mut Frame, app: &App) {
+    draw_all(f, app);
+    tui_render::scrub::scrub(f.buffer_mut());
+}
+
+fn draw_all(f: &mut Frame, app: &App) {
     let b = app.board();
     let area = f.area();
     let [top, body, foot] =
@@ -317,12 +323,12 @@ pub fn draw(f: &mut Frame, app: &App) {
     lines.push(Line::from(""));
     let sel = app.selected_index(&b);
     let mut sel_line = 0usize;
-    if b.cards.is_empty() {
-        let msg = if !b.exported {
-            " ◌ waiting for the daemon's first export…"
-        } else {
-            " the daemon's accounts fold holds no accounts"
-        };
+    if b.cards.is_empty() && !b.exported {
+        lines.push(Line::from(Span::styled(" ◌ waiting for the daemon's first export…", palette::muted())));
+    } else if b.cards.is_empty() {
+        // No Claude account at all: said plainly, with what local inference
+        // offers (it needs none), never as a login prompt.
+        let msg = format!(" {}", crate::app::no_claude_accounts_line(&crate::app::local_models()));
         lines.push(Line::from(Span::styled(msg, palette::muted())));
     }
     let wide = area.width >= 100;
@@ -351,7 +357,13 @@ pub fn draw(f: &mut Frame, app: &App) {
         },
     };
     f.render_widget(
-        Paragraph::new(vec![status, Line::from(Span::styled(HINTS, palette::muted()))]),
+        Paragraph::new(vec![
+            status,
+            Line::from(Span::styled(
+                HINTS,
+                palette::muted(),
+            )),
+        ]),
         foot,
     );
 }
@@ -396,6 +408,35 @@ mod tests {
 
     fn text(l: &Line<'_>) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// **LOCAL INFERENCE IS NEVER AN ACCOUNT CARD.** The daemon lists its
+    /// local-inference pseudo-account `local` in the `accounts` shape (its
+    /// wire and stored spelling); the board holds accounts only, so it draws
+    /// no card for it, and a Claude card keeps its gauge.
+    #[test]
+    fn local_inference_is_never_an_account_card() {
+        let mut accounts = Fold::new("accounts");
+        accounts.rows.insert(
+            "local".into(),
+            json!({"registered": true, "share": {"share": 1.0}, "pressure": {"pressure": 0.5},
+                   "gauge": {"session": {"observed_pct": 42.0}}}),
+        );
+        accounts.rows.insert("acct".into(), json!({"gauge": {"session": {"observed_pct": 42.0}}}));
+        let b = project(&accounts, &Fold::new(NON_IDLE), &Fold::new(THREADS), &Fold::new(SUMMARY), Utc::now());
+        let labels: Vec<&str> = b.cards.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["acct"], "an account list holds accounts only");
+        let drawn: String = card_lines(&b.cards[0], 2, false, Utc::now(), true).iter().map(text).collect();
+        assert!(drawn.contains('%'), "a Claude card keeps its gauge: {drawn}");
+        // Only `local`: no card, and the board's line names local inference
+        // as where threads can run, by its models' own names.
+        let mut only = Fold::new("accounts");
+        only.rows.insert("local".into(), json!({"registered": true}));
+        let b = project(&only, &Fold::new(NON_IDLE), &Fold::new(THREADS), &Fold::new(SUMMARY), Utc::now());
+        assert!(b.cards.is_empty(), "{:?}", b.cards.iter().map(|c| &c.label).collect::<Vec<_>>());
+        let line = crate::app::no_claude_accounts_line(&["local:qwen".to_string(), "local:gptoss".to_string()]);
+        assert!(line.contains("local inference (this Mac): qwen, gptoss"), "{line}");
+        assert!(!line.contains("local:"), "{line}");
     }
 
     fn homed<'a>(b: &'a Board, id: &str) -> &'a Homed {

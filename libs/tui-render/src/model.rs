@@ -195,6 +195,57 @@ pub struct Header {
     /// `ViewState::mode` naming the overlay. A thread page's header is its name
     /// and its status and nothing else in every one of those states.
     pub thread_page: bool,
+    /// **THE OPEN THREAD'S MODEL, AS THE DAEMON REPORTS IT**, or
+    /// `None` when no thread is open or the daemon has not said. Read by the
+    /// assistant run header: a local thread's replies are headed by the local
+    /// model (`local:qwen`), never by `claude`.
+    pub model: Option<String>,
+}
+
+/// **IS THIS DAEMON MODEL STRING A LOCAL MODEL?** — `local` or `local:<name>`,
+/// any case. The same rule as the daemon's gate (`threads::local::lane_of`)
+/// and the shell's `app::is_local_model`.
+pub fn is_local_model(m: &str) -> bool {
+    let l = m.trim().to_ascii_lowercase();
+    l == "local" || l.starts_with("local:")
+}
+
+/// **LOCAL INFERENCE IS A RESOURCE, NOT A MODEL.** The threads daemon spells
+/// "this thread runs on local inference, model `<name>`" as the one model
+/// string `local:<name>`, on its wire and in its store (a format this face
+/// does not change). These are the face's only decoders of that spelling;
+/// nothing a person reads shows it. `Some(name)` for `local:<name>` (`""`
+/// for a bare `local`), `None` for any other model.
+pub fn local_model_name(m: &str) -> Option<String> {
+    let t = m.trim();
+    if !is_local_model(t) {
+        return None;
+    }
+    Some(t.split_once(':').map(|(_, n)| n.trim().to_string()).unwrap_or_default())
+}
+
+/// What runs a local thread's turns, as a person reads it: the words for
+/// the resource, never a model.
+pub const LOCAL_INFERENCE: &str = "local inference";
+
+/// **A MODEL AS A PERSON READS IT**: a local-inference model as its own name
+/// and where it runs (`qwen · local inference`); any other model as it is.
+pub fn shown_model(m: &str) -> String {
+    match local_model_name(m) {
+        Some(n) if n.is_empty() => LOCAL_INFERENCE.to_string(),
+        Some(n) => format!("{n} · {LOCAL_INFERENCE}"),
+        None => m.trim().to_string(),
+    }
+}
+
+/// **WHO THE ASSISTANT IS, FOR THE RUN HEADER**: the model and where it runs
+/// when the open thread runs on local inference, `claude` otherwise (a
+/// Claude model, or unknown).
+pub fn speaker_of(model: Option<&str>) -> String {
+    match model.map(str::trim) {
+        Some(m) if is_local_model(m) => shown_model(m),
+        _ => "claude".to_string(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +422,13 @@ pub enum Block {
         expandable: bool,
         /// See [`Block::Lane::open`].
         open: bool,
+        /// **THE MODEL OF THE TURN THIS MESSAGE BELONGS TO** — that turn's own
+        /// `system_init.model`. The run header names the
+        /// speaker from it, so a past Claude turn on a thread now on a local
+        /// model still reads `claude`. `None` when the turn's init is not in
+        /// the tail (and on the user's side): the header falls back to the thread's
+        /// current model, as before.
+        model: Option<String>,
     },
     /// An annotation BETWEEN speech acts: the third lane. Left-aligned,
     /// distinct muted style, one line, glyph-prefixed — not centred and not
@@ -1480,7 +1538,11 @@ pub struct DraftOffer {
 /// binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SheetAct {
-    /// Cycle the model override. `None` -> Sonnet -> Opus -> Fable -> `None`.
+    /// **WHERE THE THREAD RUNS** (LM4): Claude Code, or local inference on
+    /// this Mac. Its own row, so the model row lists only the models of the
+    /// resource chosen here.
+    RunsOn,
+    /// Cycle the model WITHIN the thread's resource.
     Model,
     Interrupt,
     /// Opens the instructions field.

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(cfg: &Path, id: &str) -> (i32, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_threads"))
+    let out = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .args(["cutover", id, "--config"])
         .arg(cfg)
         .env_remove("THREADS_CONFIG")

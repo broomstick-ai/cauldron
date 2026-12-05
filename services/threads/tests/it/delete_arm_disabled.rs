@@ -239,7 +239,7 @@ async fn ws_delete_arm_deletes_a_disabled_account_unread_and_reads_the_enabled_o
 // ── 2. the CLI door ─────────────────────────────────────────────────────────
 
 fn cli_delete(cfg: &Path, label: &str) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_threads"))
+    let out = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .args(["accounts", "delete", label, "--config"])
         .arg(cfg)
         .env_remove("THREADS_CONFIG")

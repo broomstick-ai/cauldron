@@ -137,7 +137,7 @@ your dumps into records:
   MCP service hardened.
 - 0.1.10: the first ripple, run by hand: `cauldron ripples run` turns one
   dump into unreviewed records ([Ripples, by hand](#ripples-by-hand)).
-- 0.1.11: local inference, a model on this machine for the dump ripple,
+- 0.1.11: local inference on this machine for the dump ripple,
   with nothing leaving it.
 - 0.1.12: automatic ripples, turned on per cauldron by its owner and off by
   default ([Ripples on their own](#ripples-on-their-own)).
@@ -216,6 +216,10 @@ your dumps into records:
 - 0.1.25: notes only: what stopping a turn stops (issue #13), what to do
   with records drawn from a removed dump (issue #26), and two corrections
   of earlier notes.
+- 0.1.26: threads on local inference: a thread runs on this Mac, on a
+  model the `inference` service registered, with no Claude account, its
+  tools in a deny-by-default sandbox; the threads daemon's door needs a
+  key. Going back to an older release leaves local threads refused there.
 
 cauldron has three parts:
 
@@ -270,8 +274,10 @@ come from the environment's data or the demo data. See
 - **To build from source:** a Rust toolchain, installed with
   [rustup](https://rustup.rs) (stable, edition 2021), plus the Xcode Command
   Line Tools (`xcode-select --install`).
-- **Claude Code**, installed and logged in (`claude` on your `PATH`). The
-  threads daemon runs your agents through it.
+- **Claude Code**, installed (`claude` on your `PATH`). The threads daemon
+  runs your agents through it. It must be logged in only for threads on Claude
+  models: a thread on local inference needs no Claude account and no login (see
+  [Local threads](#local-threads)).
 - **Development platforms.** macOS (Apple silicon or Intel) is the one
   supported platform for developing cauldron: building, running and testing
   it. On Linux the whole workspace and its tests compile
@@ -303,16 +309,16 @@ From 0.1.15, each release on GitHub carries two files: the bundle
 terminal UI, the `threads` daemon, the `mcp` service, from 0.1.17 the
 `inference` and `ripples` services, their declarations and the installer)
 and `SHA256SUMS`, its checksum. Download both with `curl`,
-check the checksum, unpack, and install (the commands are for 0.1.25;
+check the checksum, unpack, and install (the commands are for 0.1.26;
 change the version for another release):
 
 ```sh
 mkdir cauldron-download && cd cauldron-download
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.25/cauldron-0.1.25-aarch64-apple-darwin.tar.gz
-curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.25/SHA256SUMS
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.26/cauldron-0.1.26-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/broomstick-ai/cauldron/releases/download/v0.1.26/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-tar -xzf cauldron-0.1.25-aarch64-apple-darwin.tar.gz
-cauldron-0.1.25-aarch64-apple-darwin/install --prebuilt cauldron-0.1.25-aarch64-apple-darwin.tar.gz
+tar -xzf cauldron-0.1.26-aarch64-apple-darwin.tar.gz
+cauldron-0.1.26-aarch64-apple-darwin/install --prebuilt cauldron-0.1.26-aarch64-apple-darwin.tar.gz
 ```
 
 `shasum -a 256 -c SHA256SUMS` must print `OK` for the tarball. The installer
@@ -507,6 +513,20 @@ cauldron --env prod build mcp --env-copy
 cauldron --env prod pin mcp <the label that build printed>
 ```
 
+**An `inference` (or `ripples`) service you turned on moves too.** The
+install never pins them itself, but where you pinned one (`cauldron build
+inference`, then `pin inference`), `--replace-running` installs it from this
+release and re-pins it, as it does `threads` and `mcp`; from this release the
+threads daemon leases its model from the inference service, which an
+inference service from 0.1.18 or earlier cannot do. Without
+`--replace-running` the pin is left, and the install says so with the two
+commands that move it:
+
+```sh
+cauldron --env prod build inference --env-copy      # with a release bundle: add --artifact <bundle>/libexec/cauldron-inference
+cauldron --env prod pin inference <the label that build printed>
+```
+
 In `cauldron status`, a hosted `threads` shows as `live:unverified`: its
 health check answered, but it does not speak cauldron's handshake, so the
 supervisor cannot also confirm its identity with a boot token. That is the
@@ -599,13 +619,17 @@ working directory, as the threads daemon reports it, is under
 `data/<cauldron>/workspace`), and an Unassigned band lists the threads of no
 cauldron, such as every thread started before 0.1.19. Its `+ new thread` row
 (or `n`) starts a thread in the cauldron, and shows two choices before you
-start it: where it runs (Tab) and which model (↑↓). Threads run on the Claude
-accounts; threads on a local model are planned for a later release (see
-[Local inference](#local-inference)). The box can also offer "local inference
-on this Mac", but only when the threads daemon's `local.toml` lists models,
-which no release writes: do not choose it. A thread made that way is placed
-on a Claude account and fails there, and with no Claude account the daemon
-refuses it.
+start it: where it runs (Tab) and which model (↑↓). From 0.1.26, "local
+inference on this Mac" runs the thread on a model the
+`inference` service registered (see [Local threads](#local-threads)). On the
+default root (`~/.cauldron`) the cauldron's directory is inside
+`~/.cauldron`, which a local turn may never read, so a thread on local
+inference started there works in `~/cauldron-local-threads/<cauldron>`
+instead (made when missing) and is listed in that cauldron; a thread on
+Claude Code still works in `data/<cauldron>/workspace`. In 0.1.22 to 0.1.25
+the box could offer local inference too, which those releases cannot run:
+do not choose it there. A thread made that way is placed on a Claude account
+and fails there, and with no Claude account the daemon refuses it.
 
 ## The `cauldron-build` demo environment
 
@@ -1146,7 +1170,7 @@ keeps a dump from steering anything is that the call has no tool to use.
   when the call ends.
 - *Written to the soup*: the records, through the `mcp` service, audited in
   its `calls.jsonl` (counts and ids, never text).
-- *With the local backend* (`cauldron ripples run ... --backend local`, see
+- *On local inference* (`cauldron ripples run ... --resource local_inference`, see
   [Local inference](#local-inference)): **nothing leaves this machine.** The
   same prompt and schema go over loopback to the environment's `inference`
   service and from it to its `llama-server` child on 127.0.0.1; threads,
@@ -1392,8 +1416,8 @@ terminal (or an agent the owner let do it: [Who may act for the
 owner](#who-may-act-for-the-owner)):
 
 ```sh
-cauldron ripples on kb --env prod                     # threads backend, text dumps only
-cauldron ripples on kb --env prod --backend local     # this machine's inference service; nothing leaves it
+cauldron ripples on kb --env prod                     # on Claude Code, through threads; text dumps only
+cauldron ripples on kb --env prod --resource local_inference --model qwen  # this machine's inference service; nothing leaves it
 cauldron ripples on kb --env prod --include-sessions  # session transcripts too (their text view)
 cauldron ripples status --env prod --cauldron kb      # on or off, since when, the backend, the queue, spend today
 cauldron ripples off kb --env prod                    # from anywhere; before the next call
@@ -1471,7 +1495,9 @@ whole and renamed into place); no file means off.
   ripples on <cauldron> --model sonnet`), and its first automatic run
   after the upgrade writes one `default_model_changed` line to the
   automatic journal. A cauldron turned on with `--model` keeps that model.
-- *local* (`--backend local`): the `inference` service on this machine,
+- *local inference* (`--resource local_inference`; `--backend local` is
+  kept as an alias, as `--backend threads` is for `--resource claude_code`;
+  `--model <name>` names the model, `qwen`): the `inference` service on this machine,
   over loopback; nothing leaves the machine. The text is scrubbed too,
   unless `on` was given `--no-scrub-local`.
 
@@ -1579,7 +1605,7 @@ name such a grant before its first refusal.
 
 #### The secret scrubber
 
-What a ripple sends to a model (always through threads; to a local model
+What a ripple sends to a model (always through threads; on local inference
 unless `--no-scrub-local`) and every string of the model's answer before it
 is written are passed through a scrubber that replaces each match with a
 typed placeholder, `<redacted:kind>`, and counts it by kind in the run
@@ -2865,11 +2891,13 @@ whole dump ripples and the fixture evaluation on two real models
 The `inference` service runs a language model **on this machine**, with
 llama.cpp's `llama-server`, for work where a smaller model is good enough
 and nothing should leave the machine: summaries, curation, and turning a
-dump into records (the dump ripple's `--backend local`). It is **not** for
-writing code, settling a design question, or anything an agent acts on with tools:
-in this release it offers a model no tools, and nothing in cauldron gives it
-any. (Threads on a local model, where the model reads and edits files, are
-planned for a later release.)
+dump into records (the dump ripple on `--resource local_inference`). It is **not** for
+writing code that ships or settling a design question. A completion (what
+ripples use) offers the model no tools. From this release a thread can also run on
+local inference, with Claude Code's tools (reading and editing files, running
+commands) run without asking, inside a sandbox that denies by default and
+connects only to the model's own port; what it does not stop is in
+[Local threads](#local-threads).
 
 **What it needs, and what it never does.** llama.cpp is not bundled:
 install it yourself (on macOS, `brew install llama.cpp`), and the service
@@ -2903,7 +2931,7 @@ cauldron --env prod build ripples                                   # then pin a
 cauldron --env prod pin ripples <the version label it printed>
 cauldron --env prod start ripples
 cauldron mcp grant kb --env prod --project <dir>                    # yourself, at a terminal (mcp runs from install)
-cauldron ripples run DM-3 --env prod --cauldron kb --backend local  # a dump ripple, on this machine
+cauldron ripples run DM-3 --env prod --cauldron kb --resource local_inference --model qwen  # a dump ripple, on this machine
 cauldron inference status --env prod                                # loaded or not, memory, idle time, pid, crashes
 ```
 
@@ -2992,11 +3020,12 @@ The estimate errs high: it counts every layer's cache in full, and
 Qwen3.6-35B-A3B measured about 36 GiB resident against 41.37 GiB
 estimated.
 
-**A ripple, locally.** `cauldron ripples run <DM-n> --backend local [--model
-<name>]` (the model defaults to the only one registered) sends the same
-prompt and schema to the local model, and its answer is held to the same
+**A ripple, locally.** `cauldron ripples run <DM-n> --resource
+local_inference [--model <name>]` (the model, by its own name, defaults to
+the only one registered for local inference) sends the same prompt and
+schema to that model on local inference, and its answer is held to the same
 schema, caps, journal and `unreviewed` marking as any ripple. Both of its
-calls use the local model: there is no Opus retry, so nothing leaves the
+calls use that model on local inference: there is no Opus retry, so nothing leaves the
 machine. Local tokens cost no money, and the caps count them all the same:
 3 calls per dump is what stops a runaway loop. The journal adds, per call,
 the model, its file's sha256, the tokens and tokens per second. The
@@ -3004,7 +3033,8 @@ the model, its file's sha256, the tokens and tokens per second. The
 
 **Comparing backends.** `cauldron ripples eval --dumps <dir> --backends
 threads,local --out <dir> --env <env> --cauldron <name> [--local-model
-<name>] [--repeat <n>]` runs each fixture dump in `<dir>` (each `.txt` or
+<name>] [--repeat <n>]` (`--local-model` names the model for local inference,
+by its own name) runs each fixture dump in `<dir>` (each `.txt` or
 `.md` file is one dump) on each backend, and **writes nothing to any soup**:
 every answer is judged by the `mcp` service's dry run and never landed. Into
 the new `--out` directory go, per dump, each run's records and measures
@@ -3021,6 +3051,333 @@ input-token cap of its own, and never against the cauldron's caps for runs.
 A local-only evaluation needs neither flag. The evaluation runs in the
 `ripples` service: Ctrl-C stops the command following it, and stopping the
 service stops the evaluation. The `--out` directory is made owner-only.
+
+### Local threads
+
+New in 0.1.26. A thread can run on **local inference**: this Mac, not a
+Claude account. Local inference is where a thread runs, never a model and
+never an account; the model is one registered with the `inference` service
+(`qwen`), and the thread runs the real Claude Code CLI, with its tools,
+pointed at that service's `llama-server` on 127.0.0.1. A thread has two
+settings: where it runs (`resource`: `claude_code` or `local_inference`)
+and its model, by its own name (`qwen`, `gpt-oss`, `opus`, `sonnet`). On
+the threads daemon's API, `threads/create` takes `settings: {cwd, resource,
+model}` and `threads/{id}/update` takes `patch: {resource?, model?}`; MCP
+`agents_spawn` takes optional `resource` and `model`, and a child that
+names neither takes its parent's pair. With no resource the model decides:
+a name registered for local inference runs there, any other is a Claude
+Code model, and a name both offer is refused as ambiguous. The fused
+spelling `local:qwen` is refused, with a message saying to send
+`{"resource":"local_inference","model":"qwen"}`. A thread on local
+inference has no account, and pinning one on it is refused. **No Claude
+account and no login are needed**. The model's requests go to 127.0.0.1 only, and its
+tools run in a sandbox that refused every other host (measured; below).
+
+**What you need.**
+
+- An Apple silicon Mac with the memory the model takes: Qwen3.6-35B-A3B at
+  Q8_0 is about 37 GiB resident at a 131,072-token context, so a 64 GB Mac or
+  larger; gpt-oss-120b is about 60 GiB at 32,768 tokens, so 96 GB or larger.
+- `llama-server` from llama.cpp (`brew install llama.cpp`; build 6000 or
+  later, tested with 12110).
+- **The `claude` CLI installed** (Claude Code; tested with 2.1.325). It is
+  the program a local turn runs; it is not logged in for this.
+  `cauldron inference status` says whether it is found and which version it
+  is, and lists it under what is missing when it is not.
+- A registered model: `cauldron inference models pull qwen` (it shows the
+  size and asks first) or `cauldron inference models add <name> <file.gguf>`.
+- The `inference` and `threads` services pinned and started.
+
+**From a fresh install to a local thread answering**, prebuilt or from
+source, in the `prod` environment:
+
+```sh
+brew install llama.cpp                                    # llama-server
+# Claude Code installed, so `claude` is on PATH; no login needed for this
+cauldron --env prod build inference                       # a release installs its shipped image
+cauldron --env prod pin inference <the version it printed>
+cauldron --env prod start inference
+cauldron inference models pull qwen --env prod            # or: models add qwen ~/models/<file>.gguf --context 131072 --env prod
+cauldron inference status --env prod                      # "nothing is missing"
+cauldron --env prod start threads                         # if it is not running already
+cauldron tui --chat                                       # n, type a name, enter: a new thread
+```
+
+In the chat face, `n` opens the new thread's name box, which says where it
+will run and on which model: by default Claude Code (sonnet) when an account
+is logged in, else local inference (qwen when it is registered); `tab` steps
+through Claude Code's models and then local inference's. Type a message and
+press enter: the reply is headed `qwen · local inference`, its cost is $0.00,
+and the thread's rows carry a `local` tag. The first turn loads the model (about 7 s for Qwen from a warm
+disk); later turns reuse it. Press `n` inside a project: outside one, a new
+thread runs in the bucket (`~/.aui/miscellaneous`), and a local turn there is
+refused, because no local turn may read `~/.aui`; the name box says so
+before you press enter.
+
+**Moving a thread between Claude Code and local inference.** In a thread, `o`
+opens its sheet. Its "runs on" row chooses Claude Code or local inference
+(this Mac), the latter only when models are registered; its "model" row
+cycles only that resource's models (Sonnet → Opus → Fable on Claude Code;
+qwen, gpt-oss on local inference) as a preview. The change is sent when you
+stop pressing (or on esc), saying in one line when it changes where the
+thread runs. A model change applies to the
+next turn. The two sides do not share a conversation: after a change across
+the line the next turn continues that side's own conversation of the thread
+if it has one and starts fresh otherwise, and the thread says which. A thread
+that passes through local inference returns to the same Claude account and
+session. With no Claude account at all, a Claude model is refused when you
+create the thread, naming local inference's models; with neither an account nor a
+model, it says what to do.
+
+**What local inference's models are good for, measured.** Twenty small file tasks (read
+a line, edit a value, write a script, rename a function, fix a bug and run
+it, grep, edit JSON…), one fresh session each, with Claude Code 2.1.325
+against llama-server build 12110. These were measured on an earlier build of
+local threads and not re-run on this release:
+
+| model | tasks right | malformed tool calls | median time per task | context |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B, Q8_0 | 19 of 20 | 0 of 41 | 5.0 s | 131,072 |
+| gpt-oss-120b, MXFP4 | 15 of 20 | 0 of 36 | 19.8 s | 32,768 |
+
+Qwen is the default model on local inference. gpt-oss's calls were well formed, but it
+copied Read's line-number prefixes into edits and reported success on edits
+that had failed, and its 32k window fills in a few dozen tool calls. Use a
+local thread for summaries, curation, triage, bulk reading and first-draft
+design reading: **not for code that ships**. One request runs at a time on
+the server; a second local thread waits its turn.
+
+**What a local turn can reach, and what it cannot.** The model's text goes
+only to `llama-server` on 127.0.0.1, and so do the `claude` CLI's own
+requests: the endpoint and a key made for that load are pinned in a private
+settings file, the CLI's config directory is a dedicated empty one (no
+login), every credential, provider and proxy variable is removed, and
+non-essential traffic is off. A repository's `.claude` settings, hooks,
+`apiKeyHelper` and `.mcp.json` are not loaded, and the endpoint is checked to
+be loopback when it is handed over and again at launch.
+
+**The model's tools run commands in the project without asking you**, as
+they do on Claude threads: Read, Edit, Bash and the rest run under the
+CLI's skip-permissions mode, with your user's access to the thread's working
+directory. A file in the project can tell the model to run something, and it
+may. To have tools refused instead, set a permission mode: in the terminal
+interface, Settings › Permissions (applied to each thread started from its
+Threads tab, when it starts; the thread's first line names the mode the
+daemon applies), or a thread's `permission_mode` on `threads/create` or
+`threads/<id>/update` on the daemon's API. A local turn has nobody to
+approve a tool, so a tool that would ask is refused. Measured on six small
+tasks: with no `permission_mode` 6 passed; `acceptEdits` 3 (every shell
+command was refused); `default` 2 (edits and most shell commands refused);
+`dontAsk` 2 (Edit, Write and Bash refused, and one Read; one of the two
+passed by working the answer out without running the script).
+
+What bounds a command the model runs is the macOS sandbox every local turn
+runs in (`sandbox-exec`). Its profile denies everything by default and
+allows a short list, each entry for a stated reason
+(`services/threads/src/local_sandbox.rs`; `threads local-sandbox-profile
+<dir>` prints the profile a turn in `<dir>` gets). Measured on the release
+build, from inside a turn and with the same profile under `sandbox-exec`:
+
+- **network**: one outbound connection is allowed, to the leased
+  `llama-server`'s port. Every other port on this Mac (the threads daemon,
+  the supervisor, every cauldron service, a listener of the test's own),
+  every other host, name lookups, UDP, unix sockets (an `ssh-agent`, a
+  `tmux` server, a stand-in for docker's) and listening on a port were
+  refused;
+- **starting programs outside the sandbox**: `open` (of an app the command
+  built in its directory, and `open -a Terminal`), `osascript`,
+  `launchctl` (`submit`, `bootstrap`, `asuser`), a job submitted to launchd
+  by a program the command compiled (launchd answered "Operation not
+  permitted"), `at`, `crontab`, `sudo` and other setuid programs, and
+  `sandbox-exec` itself were refused; so were the system services behind
+  them (LaunchServices, Apple Events, the security server, the pasteboard,
+  preferences, name lookup and the rest: only user and group lookups,
+  notifications and logging are allowed);
+- **reading**: the system, developer tools and the toolchains under your
+  home directory (`~/.cargo`, `~/.rustup`, `~/.nvm`, `~/.pyenv`,
+  `~/.gitconfig` and the like, listed in the source; add more with
+  `sandbox_read` in `local.toml`), the `claude` program, and the turn's
+  three directories below. The rest of your home directory was refused,
+  and these are refused even inside an allowed directory or a working
+  directory that contains them: the cauldron root and its data (every key,
+  the seam table, every service's store, `local.toml`, `config.toml`,
+  `env.toml`), other threads' config directories, `~/.ssh`, `~/.gnupg`,
+  `~/.aws` and the other cloud tools' directories, `~/.config/gh`,
+  `~/.netrc`, `~/.npmrc`, `~/.claude` and `~/.claude.json`, keychains and
+  browser profiles. A file's existence and size (`stat`) can still be read
+  outside those;
+- **writing**: only the thread's working directory, a temporary directory
+  made for the turn and removed after it, and the thread's own CLI config
+  directory. Anywhere in those three (so nothing can be built in the
+  temporary or config directory and moved into the project), files that
+  something else runs later with more power are refused: `.claude/` (settings, hooks, commands,
+  agents, skills), `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, everything in a
+  `.git` except what git writes in ordinary work (so `commondir`, `info/`,
+  config, hooks, worktrees and alternates cannot point git at a payload, and
+  no rebase state, whose todo can hold a command: `git rebase` and `git am`
+  fail in a local turn; commit, branch, merge, stash, a single cherry-pick
+  and gc work), and any new `.git` (so `git init`, `git clone`,
+  `git config` and `git worktree add` fail in a local turn), `.husky/`,
+  `.githooks/`, `.pre-commit-config.yaml`, `.envrc`, `.vscode/`, `.idea/`,
+  `.zed/`, `.devcontainer/`, `.cargo/config.toml`, `.npmrc` and
+  `.yarnrc`. Inside the config directory, its settings and every file the
+  CLI would load as instructions or MCP servers are refused, and the daemon rewrites the
+  settings before each turn;
+- **what it leaves behind**: every process a turn starts carries marks
+  only its sandbox has (the turn's and the thread's). When the turn ends,
+  is cancelled, the thread next launches, or the daemon stops or starts,
+  each process with the mark is first frozen and then killed, so a storm of
+  processes that fork and exit cannot outrun it: a `nohup`, a double fork
+  and a `setsid` child were gone within a second, and 600 fork storms (300 with the sweep slowed on purpose between listing and looking) were all contained. If anything survives, the daemon touches none of the thread's
+  files and refuses its next turn until nothing of it is alive. If the
+  daemon is killed outright the processes keep running until it next
+  starts, or the thread next launches, which kills them.
+  Background tasks are off for local turns. If `sandbox-exec` is missing,
+  the profile does not load, or the kill cannot be proved to work, the turn
+  is refused and nothing runs.
+
+A local thread whose working directory is `/`, your home directory or a
+directory above it, a directory inside cauldron's own files, a toolchain
+directory (`~/.cargo/bin` and the like), `~/Library`, `~/.config` or
+`~/.local`, or one that contains cauldron's files or your credentials, is
+refused with the reason, and so is one at, in or above a directory the
+install loads service or MCP declarations or builds from (a source
+checkout, a declared build workspace), and one at, in, above or below any
+cauldron checkout, known to the install or not. A turn cannot rename or replace its working
+directory or its config directory, and the daemon checks before every turn
+that both are the directories the thread had (a swapped one refuses the
+turn); it never follows a link a turn left in its config directory, and
+keeps the turn's settings file (with the model's key) out of every place a
+turn can write.
+
+**What the sandbox does not stop.** A command can change any ordinary file
+in the thread's working directory: source code, tests, a `Makefile`, a
+`package.json` script. Whatever you, a Claude thread (which is not
+sandboxed) or your editor later runs from that directory runs with your
+full access, so review what a thread on local inference changed before you run it. A
+git directory that already exists there under another name than `.git` (a
+bare repository, a test fixture) is ordinary files to the sandbox too. The
+list of refused files above cannot be complete. A command can also use the
+CPU, the memory and the disk while its turn lasts, and it can list the
+processes running on this Mac and read their command lines (not their
+environments): the sandbox cannot refuse that (measured). Cauldron puts no
+key on a command line, and nothing a turn reads can leave the Mac. A tool that needs the
+network for its work (`cargo` fetching a new crate, `npm install`, `pip
+install`) fails; crates already in `~/.cargo/registry` build with
+`--offline`.
+
+Outside a `.git`, a turn cannot write the files that make git take a
+directory for a repository (`HEAD`, `commondir`, `gitdir`), so a `git
+status` in a directory a turn wrote runs nothing it planted. A Claude turn
+in a directory a local turn ran in (or one inside or above it) loads no
+project settings, hooks, project MCP servers or `CLAUDE.md` (with its
+imports), and no plugin directory there, and says so on the thread, until
+you review the changes and run `cauldron local-threads --reviewed <dir>`
+(refused while any local turn has not been shown to be over, or a
+process of one is running);
+the `claude` program it runs is never one found through a relative `PATH`
+entry or one inside the directory. Such a Claude turn can still read text
+the local turn wrote, and runs the local turn's code if you ask it to
+build, test or run anything there. The terminal interface drops every
+control character and bidirectional override from what it draws, whatever
+the text's source, so a reply cannot write your clipboard, retitle the
+window or redraw the screen, and its open key refuses a file macOS would
+run when opened (`.app`, `.command`, `.terminal`, `.fileloc`, …).
+
+The first time a local thread is created in a directory (or a thread there
+moves to local inference), the thread says so, as a warning in the terminal
+interface; `cauldron local-threads` says it too:
+
+> A thread on local inference runs commands confined to this directory that cannot reach the network or your private files, but files it changes here (build scripts, Makefiles, package scripts) run with your full access if you later run them: review its changes before running them in a project you do not trust.
+
+In 22 small tasks through the daemon on Qwen3.6-35B-A3B (reading and
+editing files, `git status`, `diff`, `commit` and a branch, Python and
+Node scripts, `cargo build`, `make`, `cc`, a failing unit test fixed),
+21 passed under this sandbox, in each of two runs on release builds.
+The misses: `cargo build` with no `cargo` on the daemon's `PATH` (with it
+there, three of three), and once a task where the CLI exited after a
+ToolSearch call with no refusal (three of three on rerun).
+
+Behind the sandbox, the threads daemon's door is closed to any program that
+does not hold its key (`data/<env>/threads/door.secret`, 0600, made at its
+first start), and refuses web pages outright. A client proves it holds the
+key without sending it, and the daemon proves it back before the client
+sends anything, so a program that takes the daemon's port learns nothing
+(`services/threads/docs/door-key.md`). With no Claude account, nothing a
+local thread does reaches a cloud provider. The cost is $0 and
+nothing counts against any account. If the inference service is not
+running, has no such model, or refuses, the turn fails at once with the
+command that fixes it; it is **never** sent to a Claude account instead.
+
+A Claude thread runs its tools without asking and without this sandbox:
+it can read the door key like any program you run, and its `/mcp` door lets
+the model start and message threads by design.
+
+**Where the model comes from.** The `inference` service owns `llama-server`:
+one model at a time, its memory budget and idle unload. A local turn leases
+the model from it for the length of the turn, so the model is never unloaded
+or swapped under a running turn; a turn for another model waits until the
+first is released. `cauldron inference status` lists the leases. The
+optional settings are in `local.toml` beside the threads daemon's config
+(`services/threads/docs/local-inference.md`).
+
+**Before going back to an older `threads`.** No published release runs a
+thread on local inference: 0.1.25 and every release before it lack local
+support. This release stores such a thread so that each of them (checked
+against the published 0.1.19 to 0.1.25) refuses its messages and starts
+nothing: the thread is still listed, and sending to it answers ``json:
+unknown variant `local_inference`, expected `auto` or `named` ``. A thread
+on local inference written by an earlier build of this release is stored
+that way when this release's daemon next starts. Even so, so that nothing
+is left unusable, `cauldron pin threads <older>` and `cauldron rollback threads` refuse
+while any thread runs on local inference, and the supervisor's automatic
+rollback moves them back to their Claude models first when an account
+exists, and otherwise does not roll back (it parks the service, which
+strands nothing, and logs what to run). The rollback, by hand:
+
+```sh
+cauldron --env prod local-threads               # lists them: resource=local_inference  model=qwen  returns-to=...
+cauldron --env prod local-threads --resource claude_code   # moves each back to Claude Code, its Claude model and account
+                                                #   (alias --backend claude_code; --to-claude still works;
+                                                #   this release's threads running, a Claude account logged in)
+cauldron --env prod local-threads               # must say no thread runs on local inference
+cauldron --env prod pin threads <older version>
+```
+
+With no Claude account there is nothing to move them to: delete the local
+threads, or stay on this release.
+
+**No published `threads` has a door key.** The door key is new in
+0.1.26: every published threads, 0.1.25 and each one
+before it, opens the daemon's door with no key at all, so going back to any
+of them reopens an unauthenticated threads door to every program running as
+you. So once a threads of this release has run in an environment (its door
+key, `data/<env>/threads/door.secret`, is there), this release's cauldron
+refuses to launch an older threads build there, however it was chosen:
+`pin`, `rollback`, the automatic rollback, or a hand edit of `version = …`
+in `data/<env>/env.toml` followed by `cauldron start` or `cauldron
+restart`, and every launch by this release's daemon holding the
+environment. A refused restart
+leaves the running threads up; under the daemon a refused launch parks
+the service, says why in `cauldron status` and its log, and is not
+retried. It is refused the same way while any thread is on a local
+model. To launch the older build anyway, ask for it by name: add
+`--allow-downgrade` to the `pin`, `rollback`, `start` or `restart`. That
+writes `data/<env>/allow-downgrade.threads` (one line, the version it
+allows; you can write it by hand), which the holding daemon honours for
+its own launches and restarts of that version. Every launch it allows is
+logged, on the daemon's log and in the `launch` record of
+`data/<env>/supervisions.jsonl`, and the file is removed by the next
+launch of a threads build with local support.
+
+A rollback to such a build is the whole bundle, not `threads` alone, and
+the refusal above does not stop it: after installing an older bundle, the
+daemon holding the environment is the older one, which knows no door key
+and launches its own keyless threads, every time, even where
+`door.secret` exists. That threads serves any program on this Mac (as
+published 0.1.25 does), and this release's clients refuse a daemon that
+needs no key (a program on the port could claim that to receive their
+prompts).
 
 ## Known limitations
 
@@ -3178,13 +3535,20 @@ This is an early release. These are known:
   shows the other token sources, endpoints and templates greyed out, and
   refuses to act on them. The one local provider is llama.cpp's
   `llama-server`, through the `inference` service.
-- **Local inference runs the dump ripple only.** Whole ripples and the
-  fixture evaluation have run on two real models; threads on a local model
-  are planned for a later release. A local run never falls back to Claude,
+- **Local inference runs the dump ripple and local threads.** Whole ripples
+  and the fixture evaluation have run on two real models; a thread can run
+  on local inference (see [Local threads](#local-threads)). A local run never falls back to Claude,
   and the evaluation reads fixture dumps from text files and does not
   measure recall or memory use. `models pull` offers only the two measured
   models, which need a Mac with 64 GB of memory or more. See [Local
   inference](#local-inference).
+- **A local thread's tools run without asking, inside its sandbox.** They
+  can change any ordinary file in the thread's working directory (code, a
+  `Makefile`, a `package.json` script), and whatever later runs those
+  outside the sandbox runs with your access: review the changes of a thread on
+  local inference before running them. A local turn cannot `git init`, `git clone`, `git
+  config` or install packages from the network. See [Local
+  threads](#local-threads) for what the sandbox refused, measured.
 - **Parts of the UI read sample files, not the daemon.** These are the Status
   Mesh, Soup and Bus views and some Config views. The Threads tab, Status →
   Tokens and the threads face (`cauldron tui --chat`) are wired to the live
@@ -3215,7 +3579,7 @@ This is an early release. These are known:
 
 [ROADMAP.md](ROADMAP.md) lists what comes next, and [CHANGELOG.md](CHANGELOG.md)
 lists what each release contains. Not baked yet, and on the roadmap: Codex
-and other inference adapters, local models for more than the dump ripple
+and other inference adapters, local inference for more than the dump ripple
 and the evaluation, encrypted cauldrons (fully
 private, never leaving your machine), remote cauldrons, and meshes of them.
 

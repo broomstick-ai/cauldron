@@ -313,7 +313,7 @@ impl State {
         let lines = journal::read(self.ctx.journal.path());
         if let Some(run) = a.get("run").and_then(Value::as_str) {
             if active.as_ref().is_some_and(|(r, _, _)| r == run) {
-                let steps: Vec<Value> = lines.iter().filter(|l| l["run"] == run).map(|l| json!({"at": l["at"], "event": l["event"], "model": l["model"]})).collect();
+                let steps: Vec<Value> = lines.iter().filter(|l| l["run"] == run).map(|l| json!({"at": l["at"], "event": l["event"], "model": l["model"].as_str().map(crate::local::name_of)})).collect();
                 return json!({"ok": true, "run": run, "state": "running", "steps": steps});
             }
             if let Some(r) = self.results.lock().unwrap_or_else(|p| p.into_inner()).get(run) {
@@ -399,7 +399,19 @@ impl State {
 pub fn local_model(e: &env::Environment, given: Option<String>) -> Result<String, Value> {
     let prefix = crate::local::PREFIX;
     if let Some(m) = given {
-        let name = m.strip_prefix(prefix).unwrap_or(&m).to_string();
+        // LM4 R3 (L17i F5): the model by its own name only. `local:<name>`
+        // fuses where it runs into the name; it is refused, never read.
+        if m.trim().to_ascii_lowercase().starts_with(prefix) {
+            return Err(State::refuse(
+                "usage",
+                format!(
+                    "`{m}` is not a model name: send the model by its own name (`{}`) with backend `local` \
+                     (`--resource local_inference`)",
+                    crate::local::name_of(m.trim())
+                ),
+            ));
+        }
+        let name = m.to_string();
         if !inference_registry::name_ok(&name) {
             return Err(State::refuse("usage", format!("`{m}` is not a registered model's name (`cauldron inference models list`)")));
         }

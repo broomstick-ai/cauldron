@@ -192,7 +192,9 @@ spine = { path = "../../libs/spine" }
 # look like a target-dir race. Check a face with the face's own packages only.
 # `ledger` (no dependencies of its own): Settings › Storage shows its
 # LEDGER_MAX_BYTES as the warnings cap, read from the source, not copied.
-shapewire = { path = "../../libs/shapewire", default-features = false, features = ["ledger"] }
+# `door` (sha2 + uuid, no runtime): the door key's challenge-response — both
+# links PROVE the key against the welcome's challenge and never send it.
+shapewire = { path = "../../libs/shapewire", default-features = false, features = ["ledger", "door"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

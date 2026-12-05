@@ -452,7 +452,7 @@ impl Handle {
             } => self.create(&thread, settings, name.as_deref()).await,
             Verb::Name { thread, name } => self.name(&thread, &name).await,
             Verb::Model { thread, model } => {
-                seam::commands::update(&self.seam, &thread, json!({ "model": model }))
+                seam::commands::update(&self.seam, &thread, crate::acts::model_patch(&model))
                     .await
                     .map_err(refusal)
             }
@@ -2072,6 +2072,17 @@ fn header_row(h: &held::Held, id: &str) -> Value {
         for (from, to) in [("cwd", "cwd"), ("model", "model"), ("updated_at", "updated_at")] {
             if let Some(v) = hd.get(from).and_then(Value::as_str) {
                 r[to] = json!(v);
+            }
+        }
+    }
+    // **WHERE IT RUNS** (LM4): the one field of the settings blob this face
+    // reads. A thread on local inference is held inside the face by the
+    // daemon's internal id, made here, so every label decodes it the same way
+    // (`tui_render::shown_model`); nothing shows it.
+    if let Some(s) = view::settings(h, id).known() {
+        if s.get("resource").and_then(Value::as_str) == Some("local_inference") {
+            if let Some(m) = r.get("model").and_then(Value::as_str).filter(|m| !m.to_ascii_lowercase().starts_with("local:")) {
+                r["model"] = json!(format!("local:{m}"));
             }
         }
     }

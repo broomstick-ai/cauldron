@@ -38,6 +38,15 @@ use crate::server::{DAEMON_NAME, WS_METHODS};
 
 type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+/// **WHAT A CLIENT OLDER THAN THIS DAEMON READS** when it sends the door key in
+/// plain form. Names `door.secret`, because that is the file a user looks
+/// for.
+pub const PLAIN_SECRET_REFUSED: &str =
+    "unauthorized: this client sent the threads door key in plain form, and this daemon accepts \
+     it only as a proof; the client is older than the daemon. The key is unchanged \
+     (data/<env>/threads/door.secret, or the configured `secret` / THREADS_SECRET): update the \
+     client to the daemon's release, or roll the whole bundle back together";
+
 /// This daemon, as the chassis sees it.
 pub struct ThreadsProducer {
     manager: Arc<ThreadManager>,
@@ -175,6 +184,20 @@ impl Producer for ThreadsProducer {
         self.secret.clone()
     }
 
+    /// **THE DOOR KEY IS PROVED, NEVER SENT** (`shapewire::door`): the
+    /// welcome carries a fresh v2 challenge, a client answers with an HMAC,
+    /// and the ack carries the daemon's own proof. A plain `secret` is refused
+    /// — a listener squatting this port must learn nothing from a client.
+    fn door(&self) -> shapewire::server::Door {
+        shapewire::server::Door::Proof
+    }
+
+    /// What a client older than this daemon (one that sends the key itself)
+    /// reads on its refused `auth_ack`.
+    fn plain_secret_refusal(&self) -> Refusal {
+        Refusal::new(shapewire::envelope::codes::UNAUTHORIZED, PLAIN_SECRET_REFUSED)
+    }
+
     fn names(&self) -> &'static [&'static str] {
         WS_METHODS
     }
@@ -185,6 +208,14 @@ impl Producer for ThreadsProducer {
     /// so reading it takes no `RequestPermit` and cannot make itself busy.
     fn health_extras(&self) -> std::collections::BTreeMap<String, Value> {
         let mut m = self.manager.update.health_extras();
+        // whether local inference is on, where its settings came from,
+        // and why it is off. Absent when local inference is not configured at
+        // all, so such a daemon's `/health` is byte-for-byte what it was.
+        // A lane with no settings file (on, leasing from the inference
+        // service) adds nothing here, so `/health` is unchanged for it.
+        if let Some(lane) = self.manager.local_lane().filter(|l| !l.is_default()) {
+            m.insert("local_inference".into(), lane.health());
+        }
         // #32: where the account helpers are, and whether each would run.
         m.insert("helpers".into(), crate::helpers::report(self.manager.data_dir()));
         m

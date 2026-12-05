@@ -339,6 +339,7 @@ fn parse_system(v: &Value) -> Vec<ThreadEvent> {
                 .unwrap_or_default(),
             api_key_source: str_at(v, "apiKeySource"),
             agents: v.get("agents").cloned().unwrap_or(Value::Null),
+            resource: None,
         }],
         Some("compact_boundary") => {
             // Both spellings, OUTER and INNER — the drift went all the way down

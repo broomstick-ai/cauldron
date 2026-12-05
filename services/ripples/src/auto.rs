@@ -300,7 +300,9 @@ fn classify(v: &Value, failed_before: u32, parks_before: u32) -> (&'static str, 
 /// The model of an automatic run of `s`, or the refusal.
 fn model_of(state: &State, s: &Settings) -> Result<Option<String>, Value> {
     match s.backend.as_str() {
-        "local" => crate::seam::local_model(&state.ctx.env, s.model.clone()).map(Some),
+        // A setting an earlier build stored as `local:<name>` is read as its
+        // name (LM4 R3): stored data decodes; only a request is refused.
+        "local" => crate::seam::local_model(&state.ctx.env, s.model.as_deref().map(|m| crate::local::name_of(m).to_string())).map(Some),
         _ => Ok(s.model.clone()),
     }
 }
@@ -339,7 +341,7 @@ fn run_one(state: &State, s: &Settings, dump: &str, states: &std::collections::B
             }
             let mut v = refusal;
             v["outcome"] = json!("failed");
-            v["what_to_do"] = json!(format!("register a local model (`cauldron inference models add`), or turn automatic processing on again with the backend you mean (`cauldron ripples on {} --env {}`)", s.cauldron, state.ctx.env.name));
+            v["what_to_do"] = json!(format!("register a model for local inference (`cauldron inference models add`), or turn automatic processing on again where you mean it to run (`cauldron ripples on {} --env {} --resource <claude_code|local_inference>`)", s.cauldron, state.ctx.env.name));
             (v, String::new())
         }
         Ok(model) => 'arm: {

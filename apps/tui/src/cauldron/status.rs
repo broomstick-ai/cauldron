@@ -1142,7 +1142,7 @@ fn claude_code(b: &mut B, p: &str) {
         return;
     };
     if pl.board.cards.is_empty() && pl.loading.is_empty() {
-        b.line(Line::from(vec![Span::raw("  "), muted("the daemon holds no accounts")]));
+        b.line(Line::from(vec![Span::raw("  "), muted(crate::app::no_claude_accounts_line(&crate::cauldron::threads::local_models_for(&app.env).into_iter().map(|m| format!("local:{}", m.name)).collect::<Vec<_>>()))]));
     }
     let cells = b.w.saturating_sub(56).clamp(8, 24);
     for c in &pl.board.cards {

@@ -98,9 +98,28 @@ pub struct Scope {
     pub name: String,
     /// Where its threads work.
     pub dir: PathBuf,
+    /// Where its threads on LOCAL INFERENCE work, when that is not `dir`
+    /// (LM4 R5, L18i B5): on a root inside `~/.cauldron` (the default), a
+    /// local turn may never read `dir`, so they work in
+    /// `~/cauldron-local-threads/<name>` ([`local_threads_dir`]) and are still
+    /// this cauldron's. Every other cauldron's is in `others`, under its name.
+    pub local_dir: Option<PathBuf>,
     /// Every other cauldron of this root, with its directory.
     pub others: Vec<(String, PathBuf)>,
 }
+
+/// **WHERE CAULDRON `name`'S THREADS ON LOCAL INFERENCE WORK** when its
+/// own directory `dir` is one a local turn may never use (inside `~/.cauldron`,
+/// `~/.aui` or `~/.claude` of `home` — the default root is `~/.cauldron`):
+/// `<home>/cauldron-local-threads/<name>`. `None` when a local turn may run in
+/// `dir` itself (a root outside those), so nothing moves (LM4 R5, L18i B5).
+pub fn local_threads_dir(dir: &std::path::Path, home: &std::path::Path, name: &str) -> Option<PathBuf> {
+    crate::app::local_cwd_refusal(dir, home, "")?;
+    Some(home.join(LOCAL_THREADS_DIR).join(name))
+}
+
+/// The directory under the home that [`local_threads_dir`] names.
+pub const LOCAL_THREADS_DIR: &str = "cauldron-local-threads";
 
 /// Who owns a thread whose working directory is `cwd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +145,9 @@ impl Scope {
             }
         };
         consider(&self.dir, Owner::This);
+        if let Some(d) = &self.local_dir {
+            consider(d, Owner::This);
+        }
         for (n, d) in &self.others {
             consider(d, Owner::Other(n.clone()));
         }
@@ -319,9 +341,12 @@ pub fn stopped_of(store: &crate::store::Store, id: &str, stopped: &HashSet<Strin
 /// `services/threads/src/shapes/cauldron_list.rs`).
 pub fn page_key_for(sc: &Scope, b: ListBand, page: usize) -> String {
     let mut k = match b {
-        ListBand::Mine => serde_json::json!({"v": 1, "under": sc.dir}),
+        ListBand::Mine => match &sc.local_dir {
+            Some(l) => serde_json::json!({"v": 1, "under": sc.dir, "also_under": [l]}),
+            None => serde_json::json!({"v": 1, "under": sc.dir}),
+        },
         ListBand::Unassigned => {
-            let dirs: Vec<&std::path::Path> = std::iter::once(sc.dir.as_path()).chain(sc.others.iter().map(|(_, d)| d.as_path())).collect();
+            let dirs: Vec<&std::path::Path> = std::iter::once(sc.dir.as_path()).chain(sc.local_dir.as_deref()).chain(sc.others.iter().map(|(_, d)| d.as_path())).collect();
             let scratch: Vec<&str> = crate::store::scratch_roots().iter().map(|r| r.trim_end_matches('/')).collect();
             serde_json::json!({"v": 1, "outside": dirs, "except_under": scratch})
         }
@@ -1534,20 +1559,24 @@ pub struct Pick {
 
 /// [`NewDefault`] from the pool this face holds and the registered models.
 pub fn new_default(pool: Option<&live::Pool>, locals: &[LocalModel]) -> NewDefault {
-    let Some(p) = pool else { return NewDefault::Unknown };
     // A Claude account is any account the daemon lists that is not its local
     // lane (named `local` by a daemon with local threads) and not a login
     // that has left the roster; one still loading counts.
-    let claude = p.board.cards.iter().any(|c| c.label != LOCAL_ACCOUNT && c.registered != Some(false)) || p.loading.iter().any(|k| k != LOCAL_ACCOUNT);
+    let claude = pool.is_some_and(|p| p.board.cards.iter().any(|c| c.label != LOCAL_ACCOUNT && c.registered != Some(false)) || p.loading.iter().any(|k| k != LOCAL_ACCOUNT));
     if claude {
         return NewDefault::Claude;
     }
-    if !p.known {
-        return NewDefault::Unknown;
-    }
+    // **NO ACCOUNT SEEN: OFFER WHAT EXISTS** (LM4 R3, L17i F2). A daemon
+    // with zero Claude accounts exports no `accounts` row, and the chassis
+    // states no empty membership to a `rows` subscription, so "the list has
+    // arrived" may never come. The box does not wait on it: a model
+    // registered for local inference is the default (nothing is sent to
+    // Anthropic by it, and Tab still offers the Claude accounts once one is
+    // listed); with none registered and the list in, nothing to run on.
     match locals.iter().find(|m| m.key.to_ascii_lowercase().starts_with("qwen")).or(locals.first()) {
         Some(m) => NewDefault::Local(m.key.clone()),
-        None => NewDefault::Nothing,
+        None if pool.is_some_and(|p| p.known) => NewDefault::Nothing,
+        None => NewDefault::Unknown,
     }
 }
 
@@ -1574,10 +1603,11 @@ pub fn models_of(r: Resource, locals: &[LocalModel]) -> Vec<String> {
     }
 }
 
-/// **THE ONE PLACE A CHOICE BECOMES THE DAEMON'S MODEL STRING.** Today's
-/// daemons take local inference as a model string, `local:<key>`; that
-/// spelling lives here and is never shown (the daemon's own API is being
-/// corrected separately).
+/// **THE ONE PLACE A CHOICE BECOMES THIS FACE'S MODEL ID.** Inside the face a
+/// thread on local inference is held as `local:<key>` (made here, and at
+/// intake from the daemon's `settings.resource`); it is never shown, and it
+/// never leaves: the daemon is sent `{"resource": "local_inference",
+/// "model": "<key>"}` (`acts::model_patch`, LM4), and refuses `local:<key>`.
 pub fn daemon_model(r: Resource, model: &str) -> String {
     match r {
         Resource::Claude => model.to_string(),
@@ -1687,8 +1717,10 @@ pub fn new_model(pick: &Pick, d: &NewDefault, locals: &[LocalModel]) -> NewModel
     });
     let Some(r) = resource else {
         let words = match d {
-            NewDefault::Nothing => "nothing to run on: no Claude account is logged in and no model is registered for local inference",
-            _ => "the account list has not arrived yet, so the daemon decides where it runs",
+            NewDefault::Nothing => "nothing to run on: no Claude account is logged in and no model is registered for local inference (`cauldron inference models pull qwen` or `models add`)",
+            // LM4 R3 (L17i F2): with a model registered the box offers it
+            // without waiting; this is the case with none.
+            _ => "nothing to run on yet: no Claude account has reached this face and no model is registered for local inference (`cauldron inference models pull qwen` or `models add`); the daemon decides",
         };
         return NewModel { resource: None, model: None, wire: crate::acts::DAEMON_DEFAULT_MODEL.into(), runs_on: None, words: words.into() };
     };
@@ -1739,10 +1771,59 @@ pub fn local_models_for(env: &env::Environment) -> Vec<LocalModel> {
     if let Ok(v) = std::env::var("TUI_LOCAL_MODELS") {
         return parse_local_models(&v);
     }
-    match daemon_local_file(env) {
-        Some(p) => local_models_from_file(&p),
-        None => Vec::new(),
+    // LM4: this daemon's local lane leases the models the environment's
+    // `inference` service registered (`<data root>/inference/models.json`);
+    // `local.toml`'s `[local.models.<key>]` tables add the models of an
+    // endpoint configured by hand. A key in both is listed once.
+    let mut v = registry_for(env).map(|p| local_models_from_registry(&p)).unwrap_or_default();
+    if let Some(p) = daemon_local_file(env) {
+        for m in local_models_from_file(&p) {
+            if !v.iter().any(|x| x.key == m.key) {
+                v.push(m);
+            }
+        }
     }
+    v
+}
+
+/// Where the `inference` service's registry is, by [`daemon_local_file`]'s
+/// rule (this environment's, else `prod`'s, else the one other that has one).
+pub fn registry_for(env: &env::Environment) -> Option<PathBuf> {
+    let of = |e: &env::Environment| e.data_root.join("inference").join("models.json");
+    let own = of(env);
+    if own.is_file() {
+        return Some(own);
+    }
+    let names = env.environments().unwrap_or_default();
+    if names.iter().any(|n| n == "prod") {
+        if let Some(p) = env.for_name("prod").ok().map(|e| of(&e)).filter(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
+    let found: Vec<PathBuf> = names.iter().filter_map(|n| env.for_name(n).ok()).map(|e| of(&e)).filter(|p| p.is_file()).collect();
+    (found.len() == 1).then(|| found[0].clone())
+}
+
+/// The models of one `inference` registry (`{"models": [{"name", "path"}]}`):
+/// each keyed by its registered name, shown by its weights file's name.
+pub fn local_models_from_registry(path: &std::path::Path) -> Vec<LocalModel> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    v["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    let key = m["name"].as_str()?.trim().to_string();
+                    if key.is_empty() || key.contains(':') {
+                        return None;
+                    }
+                    let file = m["path"].as_str().and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned())).filter(|s| !s.is_empty());
+                    Some(LocalModel { name: file.unwrap_or_else(|| key.clone()), key })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Where the daemon's `local.toml` is, by [`local_models_for`]'s rule.
@@ -1812,7 +1893,7 @@ fn settle_with(app: &mut App, always: bool) {
     let mut acted = always || !app.threads.projected;
     // The cauldrons' directories, for the store's recents (`Store::in_own_dir`).
     if let Some(sc) = &app.threads.scope {
-        let dirs = std::iter::once(sc.dir.clone()).chain(sc.others.iter().map(|(_, d)| d.clone())).collect();
+        let dirs = std::iter::once(sc.dir.clone()).chain(sc.local_dir.clone()).chain(sc.others.iter().map(|(_, d)| d.clone())).collect();
         app.live.store.set_own_dirs(dirs);
     }
     // DF2i F1: hold the pages and thread rows the last frame drew.
@@ -2797,8 +2878,12 @@ mod new_thread_tests {
         assert_eq!(new_default(Some(&pool(&[("local", true)], true)), &locals[..1]), NewDefault::Local("gptoss".into()));
         assert_eq!(new_default(Some(&pool(&[("local", true)], true)), &[]), NewDefault::Nothing);
         assert_eq!(new_default(Some(&pool(&[("gone@example.com", false), ("local", true)], true)), &locals), NewDefault::Local("qwen".into()));
-        assert_eq!(new_default(Some(&pool(&[], false)), &locals), NewDefault::Unknown);
-        assert_eq!(new_default(None, &locals), NewDefault::Unknown);
+        // L17i F2 (LM4 R3): an account list that never arrives does not hold
+        // the box: with a model registered, local inference is the default.
+        assert_eq!(new_default(Some(&pool(&[], false)), &locals), NewDefault::Local("qwen".into()));
+        assert_eq!(new_default(None, &locals), NewDefault::Local("qwen".into()));
+        assert_eq!(new_default(Some(&pool(&[], false)), &[]), NewDefault::Unknown);
+        assert_eq!(new_default(None, &[]), NewDefault::Unknown);
         let mut loading = pool(&[("local", true)], true);
         loading.loading = vec!["b@example.com".into()];
         assert_eq!(new_default(Some(&loading), &locals), NewDefault::Claude, "an account still loading is an account");
@@ -2933,6 +3018,7 @@ mod new_thread_tests {
         let s = Scope {
             name: "a".into(),
             dir: "/r/data/a/workspace".into(),
+            local_dir: None,
             others: vec![("b".into(), "/r/data/b/workspace".into()), ("repo".into(), "/code/x".into()), ("sub".into(), "/code/x/apps".into())],
         };
         assert_eq!(s.owner("/r/data/a/workspace"), Owner::This);

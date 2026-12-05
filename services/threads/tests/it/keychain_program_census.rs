@@ -601,6 +601,10 @@ fn a_spawned_daemon_binary_asks_the_fake_named_by_the_marker() {
     let data = d.path().join("data");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&data).unwrap();
+    // One slot: with no account at all the inventory reads no keychain item
+    // (LM4), so there would be nothing for the fake to catch.
+    std::fs::create_dir_all(data.join("accounts").join("aa")).unwrap();
+    std::fs::write(data.join("accounts").join("aa").join(".claude.json"), "{}").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_threads"))
         .args(["accounts", "health", "--json"])
         .env_remove(ALLOW_REAL_KEYCHAIN_VAR)
@@ -627,6 +631,9 @@ fn a_spawned_daemon_binary_asks_the_fake_named_by_the_marker() {
 #[test]
 fn a_spawned_binary_whose_fake_is_the_real_program_aborts() {
     let d = tempfile::tempdir().unwrap();
+    // One slot, so a keychain read is attempted (LM4: none with no account).
+    std::fs::create_dir_all(d.path().join("accounts").join("aa")).unwrap();
+    std::fs::write(d.path().join("accounts").join("aa").join(".claude.json"), "{}").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_threads"))
         .args(["accounts", "health", "--json"])
         .env_remove(ALLOW_REAL_KEYCHAIN_VAR)

@@ -948,6 +948,47 @@ fn rel6a_f2_a_threads_dump_with_no_port_refuses_and_dials_nothing_and_a_pointed_
     assert!(s.contains("Recent") && s.contains(B_NAME), "{s}");
 }
 
+// ── LM4 R3 F1: the Cauldron face presents the threads door key ────────────
+
+/// **L17i F1 (blocks): ON A FRESH INSTALL THE THREADS TAB NEVER CONNECTED.**
+/// This release's threads daemon mints a door key on first start and answers
+/// only a client that proves it; the chat face hands the seam the key file
+/// (`main`: `TUI_THREADS_SECRET_FILE` from the environment), but the Cauldron
+/// face took its own route before that line and never presented it — "threads
+/// is down · it has not answered yet", forever. The reproduction: a keyed
+/// daemon (the fake, speaking the real v2 challenge), the key where the
+/// daemon writes it (`env::door_keys::threads_key_path`), nothing else set,
+/// and the BUILT Cauldron face as a Threads dump: it must prove the key and
+/// draw the daemon's threads. Opposition: the same face given the WRONG key
+/// in that file is refused at the door and draws none of them.
+#[test]
+fn lm4_r3_f1_the_cauldron_face_presents_the_environments_door_key_and_its_threads_tab_connects() {
+    const KEY: &str = "5f1e0c9a7b3d2e4f6a8b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f";
+    let rt = rt();
+    let keyed = || Conn { key: Some(KEY.into()), ..serving() };
+    let fake = rt.block_on(Fake::start(vec![keyed(), keyed(), keyed(), keyed()]));
+    let root = root_declaring(fake.port);
+    let home = home();
+    let key_file = env::door_keys::threads_key_path(&env_in(&root));
+    std::fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+    std::fs::write(&key_file, KEY).unwrap();
+    let out = dump_threads(&root, &home, Some(fake.port), fake.port);
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(fake.authed() >= 1, "the face never proved the door key (refused {}x):\n{s}", fake.unauthed());
+    assert!(s.contains("Recent") && s.contains(B_NAME), "the Threads tab did not connect:\n{s}");
+    assert!(!s.contains("threads is down"), "{s}");
+
+    // Opposition: a wrong key in the file is refused at the door.
+    std::fs::write(&key_file, KEY.replace('5', "6")).unwrap();
+    let before = fake.authed();
+    let out = dump_threads(&root, &home, Some(fake.port), fake.port);
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(fake.authed(), before, "a wrong key was accepted");
+    assert!(fake.unauthed() >= 1, "the face did not try the door");
+    assert!(!s.contains(B_NAME), "threads drawn without the key:\n{s}");
+}
+
 // ── REL-6b: tool-call detail, and in-process (Task) subagents ──────────────
 
 /// The tail of a Read's result: past the closed row's 400-character cap, so

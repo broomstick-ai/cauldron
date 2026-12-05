@@ -218,6 +218,31 @@ pub(crate) async fn route_request(
     handle(manager, routed.template, params).await
 }
 
+/// Why a thread's name is refused, if it is: it holds a C0 or C1 control
+/// character (an escape sequence starts with one), `DEL`, a byte order mark
+/// or a bidirectional override, embedding or isolate. Nothing is made.
+pub(crate) fn name_refusal(name: &str) -> Option<String> {
+    const BIDI: [char; 12] = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}'];
+    let bad = name.chars().find(|&c| c.is_control() || c == '\u{feff}' || BIDI.contains(&c))?;
+    Some(format!(
+        "refused: a thread's name may not hold a control character, an escape sequence or a bidirectional override (it holds U+{:04X}); nothing was made",
+        bad as u32
+    ))
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn a_name_with_a_control_escape_or_bidi_override_is_refused() {
+        for bad in ["a\u{1b}]0;title\u{7}b", "a\u{1b}[2J", "line\nbreak", "tab\there", "c1\u{9b}31m", "rlo\u{202e}x", "bom\u{feff}", "del\u{7f}"] {
+            assert!(super::name_refusal(bad).is_some(), "{bad:?} was let through");
+        }
+        for good in ["capitals", "Ünïcødé names", "emoji 👩\u{200d}💻", "a · b — c"] {
+            assert!(super::name_refusal(good).is_none(), "{good:?} was refused");
+        }
+    }
+}
+
 /// `pub(crate)` since the API moved: [`crate::chassis::ThreadsProducer::handle`]
 /// is this function behind `shapewire::server::Producer`. The chassis owns
 /// dispatch; these 50 arms are what stayed with the producer.
@@ -269,6 +294,12 @@ pub(crate) async fn handle(
             // The promise is opened inside `create_thread_acked`, bound to the id
             // at the moment that id is minted, and resolved by the pool's
             // membership statement. See there.
+            // A name is shown by every face that lists the thread, so one
+            // that holds a control character, an escape or a bidi override is
+            // refused here, before anything is made.
+            if let Some(why) = params.get("name").and_then(Value::as_str).and_then(name_refusal) {
+                return Err(Error::Config(why));
+            }
             let (id, accepted) = manager.create_thread_acked(thread_id, settings)?;
             // **A THREAD CAN BE BORN WITH A NAME** (TUI-P1a, checklist TC-01).
             // The operator: *"I can't create a new thread and name it"*. A
@@ -1928,14 +1959,28 @@ fn thread_json(r: &crate::store::ThreadRow, d: Option<&DerivedState>) -> Value {
             &owned
         }
     };
+    // WHERE IT RUNS, AND NO `local` ACCOUNT (LM4 R3, L17i F7): `resource`
+    // from the thread's own settings; a thread on local inference has no
+    // account (the store's internal `local` token never leaves the daemon).
+    let placement = crate::settings::ThreadSettings::from_stored(&r.settings_json).ok().map(|s| s.placement());
+    let on_local = placement.as_ref().is_some_and(|p| p.resource == crate::local::Resource::LocalInference)
+        || r.account.as_deref() == Some(crate::local::LOCAL_ACCOUNT);
+    let account = if on_local { None } else { r.account.clone() };
+    // The stored seal of a thread on local inference (LM4 R5) is not an
+    // account: a client reads `resource` and no account.
+    let mut settings_shown = serde_json::from_str::<Value>(&r.settings_json).unwrap_or(Value::Null);
+    if settings_shown["account"] == json!("local_inference") {
+        settings_shown["account"] = Value::Null;
+    }
     json!({
         "thread_id": r.id,
         "status": d.status_word(),
         "state": d.state,
         "executing": d.executing,
-        "account": r.account,
+        "resource": placement.as_ref().map(|p| p.resource.word()),
+        "account": account,
         "cwd": r.cwd, "model": r.model,
-        "settings": serde_json::from_str::<Value>(&r.settings_json).unwrap_or(Value::Null),
+        "settings": settings_shown,
         "last_seq": r.last_seq, "next_message_id": r.next_message_id,
         // **THE COMPACTION MARKER, ON THE RPC ROW TOO.**
         //
@@ -2062,6 +2107,17 @@ fn event_json(e: crate::event::StoredEvent) -> Value {
 /// `accounts rename`/`adopt`'s existing refusals of this label, and the refusal
 /// names the door.
 fn refuse_the_machine_alias(account: &str, method: &str) -> Result<()> {
+    // the local-inference account is not a Claude account
+    // either. Disabling, sharing or re-checking it would write a row nothing
+    // reads (a "disabled" local account kept running local turns).
+    if account == crate::local::LOCAL_ACCOUNT {
+        return Err(Error::Config(format!(
+            "{:?} names local inference on this Mac, a resource and not a Claude account slot — `{method}` \
+             does not apply to it. Local inference is turned off in its [local] settings (local.toml), and a \
+             thread leaves it by choosing resource claude_code and a Claude model.",
+            crate::local::LOCAL_ACCOUNT
+        )));
+    }
     if account == crate::accounts::DEFAULT_ACCOUNT {
         return Err(Error::Config(format!(
             "{:?} is the machine login, not an account slot — `{method}` cannot move \
@@ -3530,5 +3586,61 @@ mod command_promise_tests {
             "no command may leave a promise open: {:?}",
             m.promises.open_ids()
         );
+    }
+}
+
+#[cfg(test)]
+mod local_inference_is_not_an_account_tests {
+    /// **LM4: AN ACCOUNT ACT ON `local` SAYS LOCAL INFERENCE IS A RESOURCE**,
+    /// never an account or "a model on this Mac".
+    #[test]
+    fn an_account_act_on_local_says_local_inference_is_a_resource() {
+        let e = super::refuse_the_machine_alias(crate::local::LOCAL_ACCOUNT, "recheck").unwrap_err().to_string();
+        assert!(e.contains("local inference") && e.contains("resource") && e.contains("local.toml"), "{e}");
+        for bad in ["local-inference account", "local account", "a model on this Mac", "local:", "is not an account: it names"] {
+            assert!(!e.contains(bad), "{bad:?} in {e}");
+        }
+    }
+}
+
+/// **L17i F7: LOCAL INFERENCE IS NOT AN ACCOUNT, ON THE LIST EITHER.** A
+/// live run showed `"account": "local"` on every `threads/list` row of a
+/// thread on local inference, and no top-level resource. A row says where the
+/// thread runs (`resource`) and its model by its own name; a thread on local
+/// inference has no account. The store's internal `local` token never leaves.
+#[cfg(test)]
+mod lm4_r3_f7 {
+    use super::*;
+
+    fn row(account: Option<&str>, model: &str, resource: Option<&str>) -> crate::store::ThreadRow {
+        let mut settings = json!({"cwd": "/x", "model": model});
+        if let Some(r) = resource {
+            settings["resource"] = json!(r);
+        }
+        crate::store::ThreadRow {
+            id: "t".into(),
+            account: account.map(str::to_string),
+            cwd: Some("/x".into()),
+            model: Some(model.into()),
+            settings_json: settings.to_string(),
+            last_seq: 0,
+            next_message_id: 0,
+            last_compaction_message_id: 0,
+            needs_restate: false,
+            created_at: "2026-11-29T00:00:00Z".into(),
+            updated_at: "2026-11-29T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn a_list_row_says_the_resource_and_never_local_as_an_account() {
+        let local = thread_json(&row(Some(crate::local::LOCAL_ACCOUNT), "qwen", Some("local_inference")), None);
+        assert_eq!(local["resource"], json!("local_inference"), "{local}");
+        assert_eq!(local["model"], json!("qwen"));
+        assert_eq!(local["account"], Value::Null, "local inference is not an account: {local}");
+        assert!(!local.to_string().contains("local:"), "{local}");
+        // Opposition: a thread on Claude Code keeps its account.
+        let claude = thread_json(&row(Some("aa"), "opus", Some("claude_code")), None);
+        assert_eq!((claude["resource"].clone(), claude["account"].clone()), (json!("claude_code"), json!("aa")));
     }
 }

@@ -164,6 +164,26 @@ impl Liveness {
     }
 }
 
+/// **TEST SEAM** (`test-seams` builds only): a pause, in
+/// microseconds, right after `apply_placement` moves a thread ONTO the local
+/// account — the window in which a second settings patch used to read
+/// `local` with no remembered home. It widens the window so the race test is
+/// deterministic enough to go red on the unserialised code; with
+/// `settings_serial` held no second patch can enter it. 0 = off.
+#[cfg(any(test, feature = "test-seams"))]
+pub static PLACEMENT_RACE_PAUSE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn placement_race_window() {
+    #[cfg(any(test, feature = "test-seams"))]
+    {
+        let us = PLACEMENT_RACE_PAUSE_US.load(std::sync::atomic::Ordering::Relaxed);
+        if us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+    }
+}
+
 /// Per-thread runtime state.
 pub(crate) struct ThreadState {
     id: String,
@@ -175,6 +195,27 @@ pub(crate) struct ThreadState {
     next_message_id: AtomicU64,
     resumable: AtomicBool,
     turn_running: AtomicBool,
+    /// **THE RUNNING TURN'S OWN RECORD**: the lane, model and
+    /// account a turn was started with. Set when the turn starts (`run_turn`,
+    /// `adopt_turn`), cleared by `finish_turn`. Everything after the start —
+    /// charging, usage labels, budgets, the verdict ladder, landing — reads
+    /// THIS, never the live settings, so a model change mid-turn applies to
+    /// the NEXT turn.
+    turn_lane: StdMutex<Option<TurnLane>>,
+    /// A placement change a settings patch owed while a turn ran (0 none,
+    /// 1 re-resolve, 2 resolve: the patch named the account). Applied by
+    /// [`ThreadManager::settle_owed_placement`] when the turn ends or the next
+    /// one is admitted, never under a running turn.
+    placement_owed: std::sync::atomic::AtomicU8,
+    /// **ONE SETTINGS CHANGE AT A TIME, PER THREAD**. Held by
+    /// `update_settings` from the patch to the stored row, and by every other
+    /// writer of the thread's placement (`settle_owed_placement`,
+    /// `local_launch_for`). Two faces patching the model at once used to
+    /// interleave inside `apply_placement`: one moved `account` to `local`, the
+    /// other read `local` with no remembered home and placed the thread
+    /// afresh — on another account, without its transcript (5 of 5 in a
+    /// race). Never held across an await or across `maybe_dispatch`.
+    settings_serial: StdMutex<()>,
     live: StdMutex<Liveness>,
     /// Level-triggered cancel (G14) — checked on every tail poll.
     cancel_requested: AtomicBool,
@@ -1199,6 +1240,9 @@ pub struct ThreadManager {
     /// same pool for a declared share — see [`crate::budgets::Budgets::with_pool_handle`].
     /// Two independently-reloaded copies would be two answers to one question.
     pool: PoolCell,
+    /// **THE LOCAL ACCOUNT** (`crate::local`): `Some` when `config.toml` has a
+    /// `[local]` table. Not a pool member — see [`crate::local`] for the gate.
+    local: Option<Arc<crate::local::LocalLane>>,
     pub config: Arc<Config>,
     /// **THE ONE EMIT POINT.** Was `firehose: broadcast::Sender<Push>`; the
     /// sender still exists and is still public, as [`crate::shape::Hub::firehose`].
@@ -1680,6 +1724,31 @@ impl ThreadManager {
         // ONE cell, handed to both holders. `Budgets` reads the declared share
         // off the same pool placement reads its membership off, so a reload has
         // to reach both or the two disagree about what accounts exist.
+        // `local.toml` (beside `config.toml`), read on its own — a
+        // broken file is a lane that is OFF with its reason, never a refused
+        // boot; no file and no `[local]` table is no lane at all.
+        // No settings file is the lane ON with every default: it leases
+        // `local:<name>` models from the environment's `inference` service.
+        let local = match config.local_source() {
+            crate::config::LocalSource::Absent => {
+                let logins: Vec<String> =
+                    pool.entries.iter().filter_map(|e| e.login_dir().map(str::to_string)).collect();
+                Some(crate::local::LocalLane::default_on(&data_dir, &logins))
+            }
+            crate::config::LocalSource::Table { table, source } => {
+                let logins: Vec<String> =
+                    pool.entries.iter().filter_map(|e| e.login_dir().map(str::to_string)).collect();
+                Some(crate::local::LocalLane::from_source(
+                    crate::local::LocalConfig::from_value(&table),
+                    &source,
+                    &data_dir,
+                    &logins,
+                ))
+            }
+            crate::config::LocalSource::Broken { source, why } => {
+                Some(crate::local::LocalLane::off(why, &source, &data_dir))
+            }
+        };
         let pool: PoolCell = crate::pool::cell(pool);
         let pool_for_probe = pool.clone();
         let budgets = Budgets::new(store.clone()).with_pool_handle(pool.clone());
@@ -1712,6 +1781,7 @@ impl ThreadManager {
             store,
             registry: Arc::new(registry),
             pool,
+            local,
             config: Arc::new(config),
             hub,
             promises: std::sync::Arc::new(shapewire::command::PromiseBook::new()),
@@ -2948,6 +3018,20 @@ impl ThreadManager {
         account: &str,
         config_dir: Option<&str>,
     ) -> std::result::Result<SpawnLogin, String> {
+        // THE LOCAL ACCOUNT HAS NO LOGIN. A turn reaching this predicate is a
+        // Claude turn (local turns never ask it), and a Claude turn never runs
+        // as `local` — whatever directory is cached for it (the local turns'
+        // own, credential-free one), it is refused here by NAME.
+        if account == crate::local::LOCAL_ACCOUNT {
+            // Said in the owner's terms (LM4): local inference is where a
+            // thread runs, never an account, and no `local:` label.
+            return Err(
+                "this thread's model is a Claude model but it is still placed on local inference, which \
+                 has no Claude login. REFUSED: a Claude turn never runs on local inference; it waits for a \
+                 Claude account and is placed on one at its next admission."
+                    .to_string(),
+            );
+        }
         if let Some(login) = config_dir.and_then(SpawnLogin::pool_account) {
             return Ok(login);
         }
@@ -3023,7 +3107,19 @@ impl ThreadManager {
         &self,
         choice: &AccountChoice,
         thresholds: &Thresholds,
+        model: &str,
     ) -> Result<(String, Option<String>)> {
+        // ── THE LOCAL GATE, FIRST (`crate::local`) ──────────────────────────
+        //
+        // A `local:` model is placed on the local account and NOWHERE ELSE —
+        // not by a pin (a pin names a Claude account, and a local model can
+        // never run on one), not by auto placement, not as a fallback. And the
+        // converse holds by construction below: every candidate placement can
+        // name is a POOL entry, and the local account is not one (`Pool`
+        // refuses its name), so a Claude model can never land on it.
+        if crate::local::is_local_model(model) {
+            return Ok(self.local_placement());
+        }
         let placed: Placeable = match choice {
             // A PIN is honoured only if it names somewhere threads may run.
             // Pinning the machine default is the one form of "placement" a
@@ -3044,6 +3140,16 @@ impl ThreadManager {
                 }
             },
             AccountChoice::Auto => self.auto_place(thresholds)?,
+            // Reached only for a thread NOT on local inference (above): the
+            // stored seal of a local thread (LM4 R5) is not an account.
+            AccountChoice::LocalInference => {
+                return Err(Error::Refused {
+                    code: shapewire::envelope::codes::MALFORMED,
+                    message: "`local_inference` is not an account: it is where a thread runs (send resource \"local_inference\" \
+                              with one of its models); a thread on Claude Code takes account \"auto\" or one by name"
+                        .into(),
+                })
+            }
         };
         let name = placed.into_name();
         let cd = self.config_dir_for(&name);
@@ -3145,7 +3251,21 @@ impl ThreadManager {
         choice: &AccountChoice,
         established: Option<&str>,
         thresholds: &Thresholds,
+        model: &str,
+        thread: Option<&str>,
     ) -> Result<(String, Option<String>)> {
+        // The local gate, both directions (`crate::local`): a local model is
+        // on the local account, always; a Claude model that SITS on the local
+        // account (its model was just changed off a local one) goes back to
+        // the Claude account it sat on before (`return_from_local`) — never to
+        // `local`, because the local account has no login a Claude turn could
+        // spawn as, and never to a fresh placement when it has a home.
+        if crate::local::is_local_model(model) {
+            return Ok(self.local_placement());
+        }
+        if established == Some(crate::local::LOCAL_ACCOUNT) {
+            return self.return_from_local(thread, choice, thresholds, model);
+        }
         if matches!(choice, AccountChoice::Auto) {
             if let Some(current) = established.filter(|a| !a.is_empty()) {
                 // THE CONDITION USED TO BE `self.registry.get(current).is_some()`,
@@ -3192,7 +3312,399 @@ impl ThreadManager {
                 }
             }
         }
-        self.resolve_account(choice, thresholds)
+        self.resolve_account(choice, thresholds, model)
+    }
+
+    /// **WHERE A LOCAL THREAD LIVES**: the local account and the local turns'
+    /// own CLI config directory. The directory is named even when no `[local]`
+    /// table is configured, so nothing downstream ever reads an unset
+    /// directory as "the machine default" (`~/.claude`) for a local thread.
+    fn local_placement(&self) -> (String, Option<String>) {
+        (
+            crate::local::LOCAL_ACCOUNT.to_string(),
+            Some(self.local_config_dir().display().to_string()),
+        )
+    }
+
+    /// The local turns' CLI config directory: the lane's, or the default path
+    /// under the data dir when no lane is configured.
+    pub fn local_config_dir(&self) -> PathBuf {
+        match &self.local {
+            Some(l) => l.config_dir().to_path_buf(),
+            None => self.data_dir.join("local").join("claude-config"),
+        }
+    }
+
+    /// **THE FIRST LOCAL THREAD IN A DIRECTORY IS TOLD WHAT THE SANDBOX DOES
+    /// NOT STOP** ([`crate::local::FIRST_IN_DIRECTORY`]): `Some(sentence)`
+    /// when `state` is on a local model and no other local thread has worked
+    /// in its cwd.
+    fn first_local_in_directory(&self, state: &ThreadState) -> Option<&'static str> {
+        let (model, cwd) = {
+            let s = state.settings.lock().unwrap();
+            (s.lane_id(), s.cwd.clone())
+        };
+        if !crate::local::is_local_model(&model) {
+            return None;
+        }
+        match self.store.other_local_thread_in(&cwd, &state.id) {
+            Ok(false) => Some(crate::local::FIRST_IN_DIRECTORY),
+            _ => None,
+        }
+    }
+
+    /// One local thread's own CLI config directory (inside
+    /// [`Self::local_config_dir`]); where its transcript lives.
+    pub fn local_thread_config_dir(&self, thread_id: &str) -> PathBuf {
+        // Canonical, as the launch makes it (`local_sandbox::ensure_owned_dir`).
+        let base = crate::local_sandbox::canonical_as_far_as_exists(&self.local_config_dir());
+        // L13i P1: a quarantined thread's directory (a process of its turn
+        // survived) is read by nothing: every transcript reader is pointed at
+        // an empty place instead.
+        if crate::local::is_quarantined(&base, thread_id) {
+            return base.join(crate::local::QUARANTINE_DIR).join("no-transcript-while-quarantined");
+        }
+        crate::local::thread_config_dir(&base, thread_id)
+    }
+
+    /// The directory a thread's transcript is in: its own local directory for
+    /// a thread on the local account, the cached login directory otherwise.
+    fn transcript_dir_of(&self, state: &ThreadState) -> Option<String> {
+        if *state.account.lock().unwrap() == crate::local::LOCAL_ACCOUNT {
+            return Some(self.local_thread_config_dir(&state.id).display().to_string());
+        }
+        state.config_dir.lock().unwrap().clone()
+    }
+
+    /// The local lane, when `config.toml` configures one.
+    pub fn local_lane(&self) -> Option<&Arc<crate::local::LocalLane>> {
+        self.local.as_ref()
+    }
+
+    /// **A CLAUDE MODEL COMING BACK FROM A LOCAL ONE GOES HOME**.
+    ///
+    /// The account a thread had is a fact of the thread, and a local model
+    /// never erases it: when its model moved onto a local one, the Claude
+    /// account it sat on was written to `threads.claude_account`
+    /// ([`Self::remember_claude_account`]). Coming back under `Auto`, it is
+    /// put back there — the same unconditional stickiness `reresolve_account`
+    /// gives any `Auto` thread (staying is not being placed; an account that has
+    /// since left the pool is handled by the admission gate, by porting). Its
+    /// transcript is still in that account's directory, so the next turn
+    /// resumes. A PIN outranks the memory, as it outranks stickiness. With no
+    /// memory (a thread created local), it is a new placement.
+    fn return_from_local(
+        &self,
+        thread: Option<&str>,
+        choice: &AccountChoice,
+        thresholds: &Thresholds,
+        model: &str,
+    ) -> Result<(String, Option<String>)> {
+        if matches!(choice, AccountChoice::Auto) {
+            let home = thread.and_then(|t| self.store.claude_account(t).ok().flatten());
+            if let Some(home) = home.filter(|h| h != crate::local::LOCAL_ACCOUNT) {
+                if !self.is_placeable(&home) {
+                    tracing::warn!(
+                        account = %home,
+                        "a thread coming back from local inference returns to a Claude account threads may not place on (CON-27); the admission gate moves it off by porting"
+                    );
+                }
+                return Ok((home.clone(), self.config_dir_for(&home)));
+            }
+        }
+        self.resolve_account(choice, thresholds, model)
+    }
+
+    /// **THE ROLLBACK MARKER**: written at boot as
+    /// `{"state":"running"}` and at every clean stop as `{"state":"stopped",
+    /// "local_threads":N,…}`, so the rollback step can read, after the stop and
+    /// before trusting the older daemon, how many threads that daemon would
+    /// re-place onto a Claude account and send to Anthropic. A crash leaves
+    /// `running`, which the runbook reads as "not proven: run local-threads".
+    pub fn write_local_stop_marker(&self, stopped: bool) {
+        let path = self.data_dir.join(crate::local::STOP_MARKER);
+        let body = if stopped {
+            match self.store.local_threads() {
+                Ok(rows) => json!({
+                    "state": "stopped",
+                    "at": crate::store::now_rfc3339(),
+                    "build": crate::image::build_stamp_line(),
+                    "local_threads": rows.len(),
+                    "safe_for_rollback": rows.is_empty(),
+                    "threads": rows.iter().map(|r| json!({
+                        "id": r.id, "resource": "local_inference", "model": r.model,
+                        "returns_to": r.claude_account, "claude_model": r.claude_model,
+                    })).collect::<Vec<_>>(),
+                }),
+                Err(e) => json!({
+                    "state": "stopped",
+                    "at": crate::store::now_rfc3339(),
+                    "error": e.to_string(),
+                    "safe_for_rollback": false,
+                }),
+            }
+        } else {
+            json!({"state": "running", "since": crate::store::now_rfc3339(), "build": crate::image::build_stamp_line()})
+        };
+        let tmp = path.with_extension("json.tmp");
+        let wrote = std::fs::write(&tmp, format!("{body:#}\n")).and_then(|_| std::fs::rename(&tmp, &path));
+        match (wrote, stopped) {
+            (Err(e), _) => tracing::warn!(path = %path.display(), error = %e, "writing the rollback marker failed"),
+            (Ok(()), true) => {
+                let n = body["local_threads"].as_u64().unwrap_or(0);
+                if body["safe_for_rollback"] == json!(true) {
+                    tracing::info!(path = %path.display(), "rollback marker: no thread runs on local inference");
+                } else {
+                    tracing::warn!(
+                        path = %path.display(), local_threads = n,
+                        "rollback marker: threads run on local inference — a daemon without local support \
+                         would re-place them on a Claude account and send their prompts to Anthropic; \
+                         run `threads local-threads --to-claude` before rolling back"
+                    );
+                }
+            }
+            (Ok(()), false) => {}
+        }
+    }
+
+    /// Remember the Claude account a thread leaves for a local model, so
+    /// [`Self::return_from_local`] can put it back. `local` and the empty
+    /// name are never remembered.
+    fn remember_claude_account(&self, thread: &str, account: &str) {
+        if account.is_empty() || account == crate::local::LOCAL_ACCOUNT {
+            return;
+        }
+        if let Err(e) = self.store.set_claude_account(thread, Some(account)) {
+            tracing::warn!(%thread, %account, error = %e, "remembering the Claude account failed");
+        }
+    }
+
+    /// The model a create asking for the daemon's default (`model` empty or
+    /// `auto`) gets: `sonnet` while a Claude account can take it; with no
+    /// Claude account, a registered local model (Qwen when there is one, as
+    /// the measured default; else the first registered); with neither, a
+    /// refusal that says exactly what to do. Any other model is kept as asked.
+    pub const DEFAULT_MODEL_WORD: &'static str = "auto";
+
+    /// The model names local inference has registered (its own names), or
+    /// `None` when local inference is not configured or is off here.
+    pub(crate) fn registered_local_models(&self) -> Option<Vec<String>> {
+        let lane = self.local.as_ref()?;
+        let c = lane.config().ok()?;
+        // The inference service's registry cannot be found: its names are
+        // unknown, not none (a turn then fails with the reason).
+        if c.is_inference() && crate::local::seams_path(c).is_none() {
+            return None;
+        }
+        Some(lane.model_ids().iter().map(|id| id.strip_prefix(crate::local::MODEL_PREFIX).unwrap_or(id).to_string()).collect())
+    }
+
+    /// Why local inference is off, when it is configured but off.
+    fn local_off_reason(&self) -> Option<String> {
+        self.local.as_ref().and_then(|l| l.config().err().map(str::to_string))
+    }
+
+    /// **THE DOOR FOR WHERE A THREAD RUNS** (LM4), at every door a model
+    /// enters by (create, settings patch, `agents/spawn`): the client's
+    /// `{resource, model}` becomes the one pair the thread stores, or a
+    /// refusal saying why ([`crate::local::Placement::from_request`]).
+    pub(crate) fn placement_for_request(
+        &self,
+        model: Option<&str>,
+        resource: Option<&str>,
+        current: Option<&crate::local::Placement>,
+    ) -> Result<crate::local::Placement> {
+        let registered = self.registered_local_models();
+        let off = self.local_off_reason();
+        crate::local::Placement::from_request(model, resource, current, registered.as_deref(), off.as_deref())
+            .map_err(|message| Error::Refused { code: shapewire::envelope::codes::MALFORMED, message })
+    }
+
+    /// **WHERE A NEW THREAD RUNS, AND ON WHICH MODEL.** A create that names
+    /// its model goes through [`Self::placement_for_request`]. One asking for
+    /// the default (`model` empty or `auto`) gets its resource's default:
+    /// Claude Code → `sonnet`; local inference → Qwen when registered, else
+    /// the first registered model. With no resource named either: Claude Code
+    /// while an account can take it, else local inference, else a refusal
+    /// saying exactly what to do. (A choice at creation, never a move.)
+    fn placement_for_create(&self, settings: &ThreadSettings) -> Result<crate::local::Placement> {
+        use crate::local::{Placement, Resource};
+        let a = settings.model.trim();
+        if !(a.is_empty() || a.eq_ignore_ascii_case(Self::DEFAULT_MODEL_WORD)) {
+            return self.placement_for_request(Some(a), settings.resource.as_deref(), None);
+        }
+        let want = Resource::parse(settings.resource.as_deref().unwrap_or(""))
+            .map_err(|message| Error::Refused { code: shapewire::envelope::codes::MALFORMED, message })?;
+        let locals = self.registered_local_models().unwrap_or_default();
+        let local_default = || locals.iter().find(|m| m.starts_with("qwen")).or(locals.first()).cloned();
+        match want {
+            Some(Resource::ClaudeCode) => Ok(Placement { resource: Resource::ClaudeCode, model: "sonnet".into() }),
+            Some(Resource::LocalInference) => match local_default() {
+                Some(m) => Ok(Placement { resource: Resource::LocalInference, model: m }),
+                None => Err(Error::Refused { code: shapewire::envelope::codes::MALFORMED, message: self.nothing_to_run_on() }),
+            },
+            None if !self.pool().placeable().is_empty() => {
+                Ok(Placement { resource: Resource::ClaudeCode, model: "sonnet".into() })
+            }
+            None => match local_default() {
+                Some(m) => {
+                    tracing::info!(model = %m, "no Claude account: a new thread runs on local inference by default");
+                    Ok(Placement { resource: Resource::LocalInference, model: m })
+                }
+                None => Err(Error::Refused { code: shapewire::envelope::codes::MALFORMED, message: self.nothing_to_run_on() }),
+            },
+        }
+    }
+
+    /// A thread on local inference runs on this machine; there is no account
+    /// to pin it to (LM4: no legacy meaning to keep on this line).
+    fn refuse_pin_on_local(p: &crate::local::Placement, account: Option<&AccountChoice>) -> Result<()> {
+        if p.resource == crate::local::Resource::LocalInference {
+            if let Some(AccountChoice::Named(n)) = account {
+                if n != crate::local::LOCAL_ACCOUNT {
+                    return Err(Error::Refused {
+                        code: shapewire::envelope::codes::MALFORMED,
+                        message: format!(
+                            "a thread on local inference runs on this machine and has no account to pin (account {n:?} was \
+                             named); drop the account, or run it on Claude Code"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What to do when there is neither a Claude account nor a local model.
+    fn nothing_to_run_on(&self) -> String {
+        let env = self
+            .local
+            .as_ref()
+            .and_then(|l| l.config().ok().and_then(crate::local::seams_path))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["env"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "prod".into());
+        format!(
+            "no Claude account is logged in and no model is registered for local inference, so a thread has nothing to run on. \
+             Either run it on local inference: {}, and start the inference service if it is not running \
+             (`cauldron --env {env} start inference`); or log in a Claude account (in `cauldron`: Settings → Accounts)",
+            crate::local::register_hint("<name>", &env)
+        )
+    }
+
+    /// **A CLAUDE MODEL WITH NO CLAUDE ACCOUNT IS REFUSED AT CREATE AND AT A
+    /// MODEL CHANGE**, saying
+    /// which local models could run it instead. Never placed anywhere else.
+    pub(crate) fn refuse_claude_model_with_no_account(&self, p: &crate::local::Placement) -> Result<()> {
+        if p.resource == crate::local::Resource::LocalInference || !self.pool().placeable().is_empty() {
+            return Ok(());
+        }
+        let model = &p.model;
+        let locals = self.registered_local_models().unwrap_or_default();
+        let message = if locals.is_empty() {
+            format!("`{model}` is a Claude Code model: {}", self.nothing_to_run_on())
+        } else {
+            format!(
+                "`{model}` is a Claude Code model and no Claude account is logged in, so it cannot run (nothing is sent \
+                 anywhere). Run the thread on local inference instead (send resource \"local_inference\" with one of \
+                 its models: {}) — or log in a Claude account (in `cauldron`: Settings → Accounts)",
+                locals.join(", ")
+            )
+        };
+        Err(Error::Refused { code: shapewire::envelope::codes::MALFORMED, message })
+    }
+
+    /// **START THE TURN'S RECORD**: the lane and model, from ONE read
+    /// of the settings — or the record an adoption already set.
+    fn begin_turn_lane(&self, state: &Arc<ThreadState>) -> TurnLane {
+        let mut slot = state.turn_lane.lock().unwrap();
+        if let Some(l) = slot.as_ref() {
+            return l.clone();
+        }
+        let lane = TurnLane::of_model(&state.settings.lock().unwrap().lane_id());
+        *slot = Some(lane.clone());
+        lane
+    }
+
+    /// The lane of the turn running on this thread, if one is.
+    #[doc(hidden)]
+    pub fn turn_lane_for_test(&self, id: &str) -> Option<(String, bool)> {
+        let st = self.threads.lock().unwrap().get(id).cloned()?;
+        let l = st.turn_lane.lock().unwrap().clone();
+        l.map(|l| (l.model.clone(), l.is_local()))
+    }
+
+    /// The local model this thread runs, when it runs one: `Some(None)` is
+    /// "local, but no model named". While a turn runs, the TURN's record
+    /// answers — a retry's admission inside a running delivery must
+    /// not see the next turn's model; between turns, the settings.
+    fn local_lane_of(&self, state: &ThreadState) -> Option<Option<String>> {
+        if let Some(l) = state.turn_lane.lock().unwrap().as_ref() {
+            return l.local.clone();
+        }
+        match crate::local::lane_of(&state.settings.lock().unwrap().lane_id()) {
+            crate::local::Lane::Local(name) => Some(name),
+            crate::local::Lane::Claude => None,
+        }
+    }
+
+    /// **A CLAUDE-MODEL THREAD ON THE LOCAL ACCOUNT IS RE-PLACED, NOT PORTED.**
+    ///
+    /// No-op unless the thread's model is a Claude model and its account is
+    /// [`crate::local::LOCAL_ACCOUNT`]. Then it is placed as a new placement
+    /// (its pin, or auto), its account column is written, and `resumable`
+    /// follows the new side's own transcript of the thread (see
+    /// `update_settings`). The local transcript is never copied to a Claude
+    /// account.
+    fn leave_local_account(&self, state: &Arc<ThreadState>) {
+        // a placement write, so it waits for any settings change in
+        // flight on this thread (`ThreadState::settings_serial`).
+        let _serial = state.settings_serial.lock().unwrap_or_else(|e| e.into_inner());
+        if self.local_lane_of(state).is_some()
+            || *state.account.lock().unwrap() != crate::local::LOCAL_ACCOUNT
+        {
+            return;
+        }
+        let (choice, thresholds, model) = {
+            let s = state.settings.lock().unwrap();
+            (s.account.clone(), s.thresholds.clone(), s.lane_id())
+        };
+        match self.return_from_local(Some(&state.id), &choice, &thresholds, &model) {
+            Ok((account, cd)) => {
+                tracing::info!(thread = %state.id, %account, model = %crate::local::Placement::of_settings(&model, None).model, "a thread on a Claude model left local inference for Claude Code");
+                let resumes = match (crate::accounts::transcript_home(), cd.as_deref()) {
+                    (Some(home), Some(d)) => {
+                        crate::accounts::locate_transcript(Some(d), &home, &state.id).is_some()
+                    }
+                    _ => false,
+                };
+                *state.account.lock().unwrap() = account.clone();
+                *state.config_dir.lock().unwrap() = cd;
+                state.resumable.store(resumes, Ordering::SeqCst);
+                self.persist_thread_account(state, &account);
+                self.emit_status(&state.id);
+            }
+            Err(e) => tracing::warn!(
+                thread = %state.id, error = %e,
+                "a thread on a Claude model is still placed on local inference and could not be placed on the Claude Code pool"
+            ),
+        }
+    }
+
+    /// The placement decision for a model and an established account, as a
+    /// pure question — the gate's test door.
+    #[doc(hidden)]
+    pub fn place_for_test(
+        &self,
+        choice: &AccountChoice,
+        established: Option<&str>,
+        model: &str,
+    ) -> Result<(String, Option<String>)> {
+        match established {
+            None => self.resolve_account(choice, &Thresholds::default(), model),
+            Some(_) => self.reresolve_account(choice, established, &Thresholds::default(), model, None),
+        }
     }
 
     /// May threads place a thread on this account name? (CON-27.)
@@ -3226,6 +3738,12 @@ impl ThreadManager {
         if self.store.get_thread(&id)?.is_some() {
             return Err(Error::Config(format!("thread already exists: {id}")));
         }
+        let mut settings = settings;
+        let p = self.placement_for_create(&settings)?;
+        self.refuse_claude_model_with_no_account(&p)?;
+        Self::refuse_pin_on_local(&p, Some(&settings.account))?;
+        settings.model = p.model.clone();
+        settings.resource = Some(p.resource.word().to_string());
         // DOOR ONE used to refuse an incoherent injection combination here
         // (`ensure_context_id_coherent`). With one flag per injected thing and
         // the metadata block DERIVED from its lines, no combination means
@@ -3238,14 +3756,15 @@ impl ThreadManager {
                 message,
             }
         })?;
-        let (account, config_dir) = self.resolve_account(&settings.account, &settings.thresholds)?;
+        let (account, config_dir) =
+            self.resolve_account(&settings.account, &settings.thresholds, &settings.lane_id())?;
         let now = crate::store::now_rfc3339();
         self.store.upsert_thread(&ThreadRow {
             id: id.clone(),
             account: Some(account.clone()),
             cwd: Some(settings.cwd.clone()),
             model: Some(settings.model.clone()),
-            settings_json: serde_json::to_string(&settings)?,
+            settings_json: settings.stored_json()?,
             last_seq: 0,
             next_message_id: 1,
             last_compaction_message_id: 0,
@@ -3262,6 +3781,9 @@ impl ThreadManager {
             next_message_id: AtomicU64::new(1),
             resumable: AtomicBool::new(false),
             turn_running: AtomicBool::new(false),
+            turn_lane: StdMutex::new(None),
+            placement_owed: std::sync::atomic::AtomicU8::new(0),
+            settings_serial: StdMutex::new(()),
             live: StdMutex::new(Liveness::default()),
             cancel_requested: AtomicBool::new(false),
             open_attempt: StdMutex::new(None),
@@ -3326,6 +3848,25 @@ impl ThreadManager {
                 .abandon_all::<crate::commands::ThreadExistsFact>(Some(&id));
             Visible::Never
         };
+        // The first local thread in a directory is told, on the thread, what
+        // the sandbox does not stop (the files it changes there).
+        if let Some(sentence) = self.first_local_in_directory(&state) {
+            tracing::info!(thread = %id, cwd = %settings.cwd, "the first local thread in this directory: {sentence}");
+            self.emit(
+                &state,
+                None,
+                ThreadEvent::Custom {
+                    event_type: "local_inference".into(),
+                    data: json!({
+                        "lane": "local",
+                        "model": settings.model,
+                        "first_in_directory": true,
+                        "warn": true,
+                        "note": sentence,
+                    }),
+                },
+            );
+        }
         // ── SILENT WRITER 1: A BRAND-NEW THREAD PRODUCED NO STATUS EDGE ──
         //
         // `upsert_thread` above wrote the row and `ThreadStarted` announced the
@@ -3431,6 +3972,8 @@ impl ThreadManager {
                 &settings.account,
                 row.account.as_deref(),
                 &settings.thresholds,
+                &settings.lane_id(),
+                Some(id),
             )
             .unwrap_or((row.account.clone().unwrap_or_default(), None));
         // IS-A, second half: rehydration re-resolves the thread's account from
@@ -3451,6 +3994,9 @@ impl ThreadManager {
             next_message_id: AtomicU64::new(next_msg),
             resumable: AtomicBool::new(max_seq > 0),
             turn_running: AtomicBool::new(false),
+            turn_lane: StdMutex::new(None),
+            placement_owed: std::sync::atomic::AtomicU8::new(0),
+            settings_serial: StdMutex::new(()),
             live: StdMutex::new(Liveness::default()),
             cancel_requested: AtomicBool::new(false),
             open_attempt: StdMutex::new(None),
@@ -3498,44 +4044,91 @@ impl ThreadManager {
         let account_patched = patch.account.is_some();
         // R4.S4b (HOLDS R17): an allowed-loss name no render can meet allows
         // nothing — refused here, to whoever typed it, before anything moves.
+        let mut patch = patch;
+        // L18i second pass M-new-1: the stored seal of a thread on local
+        // inference is not an account, here as at create. Only `resource`
+        // (or a model one resource offers) chooses where a thread runs.
+        if patch.account == Some(AccountChoice::LocalInference) {
+            return Err(Error::Refused {
+                code: shapewire::envelope::codes::MALFORMED,
+                message: "`local_inference` is not an account: it is where a thread runs (send resource \"local_inference\" \
+                          with one of its models); a thread on Claude Code takes account \"auto\" or one by name"
+                    .into(),
+            });
+        }
+        let current = state.settings.lock().unwrap().placement();
+        if patch.model.is_some() || patch.resource.is_some() {
+            let p = self.placement_for_request(patch.model.as_deref(), patch.resource.as_deref(), Some(&current))?;
+            // As at create: with no Claude account, a change to a Claude model
+            // is refused, rather than accepted and then parked.
+            self.refuse_claude_model_with_no_account(&p)?;
+            Self::refuse_pin_on_local(&p, patch.account.as_ref())?;
+            patch.model = Some(p.model.clone());
+            patch.resource = Some(p.resource.word().to_string());
+        } else {
+            // A patch naming only a pin, on a thread on local inference.
+            Self::refuse_pin_on_local(&current, patch.account.as_ref())?;
+        }
         if let Some(names) = &patch.projection_allow_loss {
             crate::ledger::turn::validate_allow_loss(names).map_err(|message| Error::Refused {
                 code: shapewire::envelope::codes::MALFORMED,
                 message,
             })?;
         }
-        let (applied, snapshot) = {
+        // one settings change at a time on this thread, from the patch
+        // to the stored row (see `ThreadState::settings_serial`). Released
+        // before `maybe_dispatch`, which may admit a turn.
+        let serial = state.settings_serial.lock().unwrap_or_else(|e| e.into_inner());
+        let (applied, snapshot, before_model) = {
             let mut s = state.settings.lock().unwrap();
             // DOOR TWO used to build a PROSPECTIVE blob here and refuse it if
             // the injection settings composed to something meaningless. Flat
             // flags have no such composition, so the probe and the refusal are
             // both gone — see `crate::settings::Injection`.
+            let before = s.lane_id();
             let applied = s.apply(patch);
-            (applied, s.clone())
+            (applied, s.clone(), before)
         };
-        let established = state.account.lock().unwrap().clone();
-        let resolved = if account_patched {
-            self.resolve_account(&snapshot.account, &snapshot.thresholds)
-        } else {
-            self.reresolve_account(
-                &snapshot.account,
-                Some(established.as_str()),
-                &snapshot.thresholds,
-            )
-        };
-        if let Ok((account, cd)) = resolved {
-            *state.account.lock().unwrap() = account;
-            *state.config_dir.lock().unwrap() = cd;
+        // The Claude MODEL a thread leaves for a local one is
+        // remembered beside its account, so `local-threads --to-claude` can
+        // put both back before a rollback.
+        if !crate::local::is_local_model(&before_model)
+            && !before_model.trim().is_empty()
+            && crate::local::is_local_model(&snapshot.lane_id())
+        {
+            if let Err(e) = self.store.set_claude_model(id, Some(before_model.trim())) {
+                tracing::warn!(thread = %id, error = %e, "remembering the Claude model failed");
+            }
         }
-        // F4, third site: `update_settings` WRITES `state.account` and emitted
-        // only `SettingsChanged`, so a settings-driven placement change was
-        // invisible on the status stream. Emitted only when the account
-        // actually moved — a settings change that does not touch placement is
-        // not a placement edge and must not look like one.
-        let account_moved = *state.account.lock().unwrap() != established;
+        // ── A RUNNING TURN KEEPS ITS PLACEMENT ────────────
+        //
+        // The turn's account is read by every charge, gauge, limit and login
+        // fact it produces until it ends. Moving it here — a model change
+        // across the lane, a pin — re-attributed the rest of a running turn to
+        // the new account (or to `local`, which charges nothing). So under a
+        // running turn the new settings are stored now and the placement is
+        // OWED: applied when the turn ends (`finish_turn`) or the next one is
+        // admitted (`admit_or_park`). The change applies to the NEXT turn.
+        if state.turn_lane.lock().unwrap().is_some() {
+            let want: u8 = if account_patched { 2 } else { 1 };
+            state.placement_owed.fetch_max(want, Ordering::SeqCst);
+            tracing::info!(thread = %state.id, model = %snapshot.model, "settings changed under a running turn; placement applies to the next turn");
+            self.store.update_thread_settings(
+                id,
+                &snapshot.stored_json()?,
+                Some(state.account.lock().unwrap().as_str()),
+                &snapshot.cwd,
+                &snapshot.model,
+            )?;
+            let visible = self.emit_thread_facts(id);
+            self.emit(&state, None, ThreadEvent::SettingsChanged { patch: applied.clone() });
+            drop(serial);
+            return Ok((applied, visible));
+        }
+        let account_moved = self.apply_placement(&state, &snapshot, account_patched);
         self.store.update_thread_settings(
             id,
-            &serde_json::to_string(&snapshot)?,
+            &snapshot.stored_json()?,
             Some(state.account.lock().unwrap().as_str()),
             &snapshot.cwd,
             &snapshot.model,
@@ -3559,11 +4152,261 @@ impl ThreadManager {
                 patch: applied.clone(),
             },
         );
+        drop(serial);
         // A settings change can retire the very block that parked this thread
         // (a raised budget, a cleared threshold, a re-pointed key) — re-check
         // immediately rather than waiting for the resume tick.
         self.maybe_dispatch(&state);
         Ok((applied, visible))
+    }
+
+    /// **WHERE A SETTINGS CHANGE PUTS THE THREAD**: re-resolve (or resolve,
+    /// when the patch named the account) its placement from `snapshot`, and
+    /// say a lane crossing on the thread. Returns whether the account moved.
+    /// Never called under a running turn (see `update_settings`).
+    fn apply_placement(&self, state: &Arc<ThreadState>, snapshot: &ThreadSettings, account_patched: bool) -> bool {
+        let id = state.id.as_str();
+        let established = state.account.lock().unwrap().clone();
+        let resolved = if account_patched {
+            self.resolve_account(&snapshot.account, &snapshot.thresholds, &snapshot.lane_id())
+        } else {
+            self.reresolve_account(
+                &snapshot.account,
+                Some(established.as_str()),
+                &snapshot.thresholds,
+                &snapshot.lane_id(),
+                Some(id),
+            )
+        };
+        if let Ok((account, cd)) = resolved {
+            // the Claude account a thread leaves for a local
+            // model is remembered BEFORE `account` says `local`, so nothing
+            // can ever read `local` with no home behind it.
+            let crossing_in = account == crate::local::LOCAL_ACCOUNT && established != crate::local::LOCAL_ACCOUNT;
+            if crossing_in {
+                self.remember_claude_account(id, &established);
+            }
+            *state.account.lock().unwrap() = account;
+            *state.config_dir.lock().unwrap() = cd;
+            if crossing_in {
+                placement_race_window();
+            }
+        }
+        // F4, third site: `update_settings` WRITES `state.account` and emitted
+        // only `SettingsChanged`, so a settings-driven placement change was
+        // invisible on the status stream. Emitted only when the account
+        // actually moved — a settings change that does not touch placement is
+        // not a placement edge and must not look like one.
+        let account_moved = *state.account.lock().unwrap() != established;
+        // ── CROSSING BETWEEN A CLAUDE MODEL AND A LOCAL ONE (`crate::local`) ──
+        //
+        // The CLI keeps the conversation under the config directory a turn
+        // runs with, and the two sides never share one. So the next turn
+        // resumes the NEW side's own transcript of this thread when it holds
+        // one, and starts fresh otherwise — decided here from the file itself,
+        // never from `resumable`, which only knows the side it last ran on.
+        // Said on the thread, so the user knows whether the model they just
+        // picked can see what came before.
+        let now_account = state.account.lock().unwrap().clone();
+        let was_local = established == crate::local::LOCAL_ACCOUNT;
+        let is_local = now_account == crate::local::LOCAL_ACCOUNT;
+        if was_local != is_local {
+            let dir = self.transcript_dir_of(state);
+            let resumes = match (crate::accounts::transcript_home(), dir.as_deref()) {
+                (Some(home), Some(d)) => {
+                    crate::accounts::locate_transcript(Some(d), &home, &state.id).is_some()
+                }
+                // No directory is never read as `~/.claude`: nothing to resume.
+                _ => false,
+            };
+            state.resumable.store(resumes, Ordering::SeqCst);
+            let shown = snapshot.placement();
+            let mut note = crate::local::lane_change_note(is_local, &shown.model, resumes);
+            // A lane that cannot serve this model is said HERE, when the user picks
+            // it, not only when its first turn fails.
+            if is_local {
+                let off = match &self.local {
+                    None => Some("local inference is not configured on this daemon (no local.toml)".to_string()),
+                    Some(l) => match l.config() {
+                        Err(why) => Some(format!("local inference is OFF on this daemon: {why}")),
+                        Ok(c) if !l.model_ids().iter().any(|m| m.eq_ignore_ascii_case(&shown.lane_id())) => {
+                            let known = match self.registered_local_models().unwrap_or_default() {
+                                v if v.is_empty() => "none".to_string(),
+                                v => v.join(", "),
+                            };
+                            if c.is_inference() {
+                                let env = crate::local::seams_path(c)
+                                    .and_then(|p| std::fs::read_to_string(p).ok())
+                                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                                    .and_then(|v| v["env"].as_str().map(str::to_string))
+                                    .unwrap_or_else(|| "prod".into());
+                                Some(format!(
+                                    "local inference has no model named {:?} registered (registered: {known}); {}",
+                                    shown.model,
+                                    crate::local::register_hint(&shown.model, &env)
+                                ))
+                            } else {
+                                Some(format!("local inference has no model named {:?} here; configured: {known}", shown.model))
+                            }
+                        }
+                        Ok(_) => None,
+                    },
+                };
+                if let Some(off) = off {
+                    note = format!("{note} WARNING: {off} — its turns will fail until that is fixed.");
+                }
+            }
+            // what was WAITING in the lane the user just left
+            // does not follow into the other one. Withdrawn now, said on
+            // the thread, and kept re-sendable — never run on the other lane,
+            // and not left to wait hours for a reset that no longer applies.
+            if self.waiting_lane_mismatch(state, &snapshot.lane_id()).is_some() {
+                note = format!(
+                    "{note} A prompt that was waiting to be retried on {} was not sent to {}: resend it if you want it answered here.",
+                    if is_local { "Claude Code" } else { "local inference" },
+                    if is_local { "local inference" } else { "Claude Code" },
+                );
+            }
+            let first_here = if is_local { self.first_local_in_directory(state) } else { None };
+            if let Some(sentence) = first_here {
+                note = format!("{note} {sentence}");
+            }
+            tracing::info!(thread = %state.id, to_local = is_local, resumes, model = %snapshot.model, "lane change");
+            self.emit(
+                &state,
+                None,
+                ThreadEvent::Custom {
+                    event_type: "local_inference".into(),
+                    data: json!({
+                        "lane": if is_local { "local" } else { "claude" },
+                        // LM4 R3 (L17i F7): where it runs, and no `local`
+                        // account: a thread on local inference has none.
+                        "resource": if is_local { "local_inference" } else { "claude_code" },
+                        "model": snapshot.model,
+                        "account": if is_local { None } else { Some(now_account.clone()) },
+                        "resumes": resumes,
+                        "first_in_directory": first_here.is_some(),
+                        "warn": first_here.is_some(),
+                        "note": note,
+                    }),
+                },
+            );
+            self.withdraw_cross_lane_waiting(state);
+        }
+        account_moved
+    }
+
+    /// The model of the turn running on this thread (its own record), else
+    /// the settings' model.
+    fn turn_model_of(&self, state: &ThreadState) -> String {
+        if let Some(l) = state.turn_lane.lock().unwrap().as_ref() {
+            return l.model.clone();
+        }
+        state.settings.lock().unwrap().lane_id()
+    }
+
+    /// **IS A WAITING PROMPT IN THE OTHER LANE?** The model its turn
+    /// ran on, when the thread's lane (`current_model`) is no longer that
+    /// one's: a local prompt on a Claude thread, or a Claude prompt on a local
+    /// one. Rows written before the lane was recorded say nothing (`None`).
+    fn waiting_lane_mismatch(&self, state: &ThreadState, current_model: &str) -> Option<String> {
+        let now_local = crate::local::is_local_model(current_model);
+        let lane = self
+            .store
+            .retry_lane(&state.id)
+            .ok()
+            .flatten()
+            .filter(|_| matches!(self.store.get_retry(&state.id), Ok(Some(_))))
+            .or_else(|| {
+                self.store
+                    .parked_lane(&state.id)
+                    .ok()
+                    .flatten()
+                    .filter(|_| matches!(self.store.get_parked_turn(&state.id), Ok(Some(_))))
+            })?;
+        (crate::local::is_local_model(&lane) != now_local).then_some(lane)
+    }
+
+    /// **WITHDRAW A WAITING PROMPT THAT WOULD CROSS THE LANE**.
+    /// A prompt is answered on the lane it was sent on, or not at
+    /// all: a failed LOCAL turn's retry on a thread now on Claude would send
+    /// a prompt typed for the local model to Anthropic; a Claude prompt
+    /// waiting for an account reset on a thread now local would be answered
+    /// by a model the user did not send it to, hours later. So the waiting row is
+    /// ended the way a ladder that gives up ends — the user's words moved to
+    /// `failed` and re-sendable verbatim, the row and the delivery clock gone
+    /// — with a `turn_failed{lane_changed}` that says which lane it was for
+    /// and to resend it. Not while a turn runs (the turn owns its lane).
+    /// Returns whether anything was withdrawn.
+    fn withdraw_cross_lane_waiting(&self, state: &Arc<ThreadState>) -> bool {
+        if state.turn_lane.lock().unwrap().is_some() {
+            return false;
+        }
+        let current = state.settings.lock().unwrap().lane_id();
+        let Some(lane) = self.waiting_lane_mismatch(state, &current) else {
+            return false;
+        };
+        let ids = match (self.store.get_retry(&state.id), self.store.get_parked_turn(&state.id)) {
+            (Ok(Some(r)), _) => r.message_ids,
+            (_, Ok(Some(p))) => p.message_ids,
+            _ => return false,
+        };
+        if let Err(e) = self.store.fail_deliveries(&state.id, &ids) {
+            tracing::error!(thread = %state.id, error = %e, "PRESERVING A WITHDRAWN DELIVERY FAILED");
+        }
+        self.store.clear_retry(&state.id).ok();
+        self.store.clear_parked_turn(&state.id).ok();
+        state.park_reason.lock().unwrap().take();
+        self.store.end_delivery(&state.id).ok();
+        let from_local = crate::local::is_local_model(&lane);
+        let (lane, current) = (
+            crate::local::Placement::of_settings(&lane, None).describe(),
+            crate::local::Placement::of_settings(&current, None).describe(),
+        );
+        let message = if from_local {
+            format!(
+                "this prompt was sent on {lane}, and its turn failed; the thread is now on {current}, so it was \
+                 NOT retried on Claude and nothing was sent to Anthropic. Resend it to have {current} answer it."
+            )
+        } else {
+            format!(
+                "this prompt was waiting to be retried on a Claude account ({lane}); the thread is now on \
+                 {current}, so it was not handed to local inference. Resend it to have {current} answer it."
+            )
+        };
+        tracing::warn!(thread = %state.id, %lane, %current, "a waiting prompt crossed the lane; withdrawn and kept re-sendable");
+        self.emit(
+            state,
+            self.alloc_message_id(state).ok(),
+            ThreadEvent::TurnFailed { error_kind: Self::LANE_CHANGED_KIND.into(), message },
+        );
+        self.cadence_rearm.notify_one();
+        self.emit_status(&state.id);
+        true
+    }
+
+    /// The `TurnFailed` kind of a waiting prompt withdrawn because the
+    /// thread's lane changed under it.
+    pub const LANE_CHANGED_KIND: &'static str = "lane_changed";
+
+    /// **THE PLACEMENT A PATCH OWED WHILE A TURN RAN, APPLIED NOW**.
+    /// Called when the turn ends and when the next one is admitted; a no-op
+    /// unless a patch deferred one. Persists the account and says it moved.
+    fn settle_owed_placement(&self, state: &Arc<ThreadState>) {
+        if state.turn_lane.lock().unwrap().is_some() {
+            return;
+        }
+        let _serial = state.settings_serial.lock().unwrap_or_else(|e| e.into_inner());
+        let owed = state.placement_owed.swap(0, Ordering::SeqCst);
+        if owed == 0 {
+            return;
+        }
+        let snapshot = state.settings.lock().unwrap().clone();
+        if self.apply_placement(state, &snapshot, owed == 2) {
+            let account = state.account.lock().unwrap().clone();
+            self.persist_thread_account(state, &account);
+            self.emit_status(&state.id);
+        }
     }
 
     /// **THE OPERATOR'S CANCEL: `id` AND ITS WHOLE MANAGED SUBTREE (R9.N1,
@@ -5747,6 +6590,10 @@ impl ThreadManager {
         // A turn killed mid-flight by a budget trip owns the next dispatch:
         // its prompt was parked verbatim and must go back out first.
         if let Ok(Some(parked)) = self.store.get_parked_turn(&state.id) {
+            // a parked prompt keeps its lane (see `fire_retry`).
+            if self.withdraw_cross_lane_waiting(state) {
+                return false;
+            }
             // A REFUSED PROJECTION WAITS FOR ITS INPUTS TO MOVE (or the hold
             // to lapse) — a cause gate, ahead of the admission gate, so a
             // held turn emits nothing at all. See `ThreadState::projection_hold`.
@@ -6459,6 +7306,26 @@ impl ThreadManager {
     }
 
     fn admit_or_park(&self, state: &Arc<ThreadState>, message_ids: &[u64]) -> bool {
+        // A placement a settings patch owed while the last turn ran.
+        self.settle_owed_placement(state);
+        // ── A LOCAL THREAD NEVER MEETS THE CLAUDE GATE (`crate::local`) ──
+        //
+        // Every refusal below is about a Claude account — its limits, its
+        // budget, its login, where else the thread could go — and every
+        // `switch_to` it could answer names a POOL account. None of that may
+        // touch a local thread: it runs on the local account or not at all
+        // (`run_once` fails the turn with the reason when the local server
+        // cannot serve it), it is never failed over onto a Claude account, and
+        // nothing it does is metered against one.
+        if self.local_lane_of(state).is_some() {
+            self.clear_park(state, message_ids);
+            return true;
+        }
+        // …and a CLAUDE model still sitting on the local account (a model
+        // change that did not re-place it, or a row written before this
+        // build) is placed afresh on the pool HERE, before the gate below can
+        // read "not a pool account" as a reason to port its conversation.
+        self.leave_local_account(state);
         let (budget_key, thresholds, pinned, budgeting_off) = {
             let s = state.settings.lock().unwrap();
             let pinned = matches!(s.retry_policy.failover, Failover::PinnedAccount { .. })
@@ -6840,9 +7707,15 @@ impl ThreadManager {
                 if ungated && cause != ParkCause::Share {
                     let cd = self.current_config_dir(state, &current);
                     if let Err(why) = self.spawn_login(&current, cd.as_deref()) {
+                        // Where it sits, in the owner's terms (LM4).
+                        let placed = if current == crate::local::LOCAL_ACCOUNT {
+                            "local inference".to_string()
+                        } else {
+                            format!("account {current}")
+                        };
                         tracing::error!(
                             thread = %state.id,
-                            account = %current,
+                            placed = %placed,
                             gate_cause = %cause.as_str(),
                             reason = %why,
                             "REFUSING TO RUN THIS UNGATED THREAD: the gate would have run it \
@@ -7549,6 +8422,12 @@ impl ThreadManager {
     /// gate a continuity opportunity, never correctness.
     fn note_thread_account(&self, state: &Arc<ThreadState>) {
         let account = state.account.lock().unwrap().clone();
+        // The history is "which ACCOUNTS hold this conversation", read by the
+        // continuity gate to decide where a thread may move. The local account
+        // is never a destination for a Claude turn, so it is never recorded.
+        if account == crate::local::LOCAL_ACCOUNT {
+            return;
+        }
         if let Err(e) = self.store.record_thread_account(&state.id, &account) {
             tracing::warn!(thread = %state.id, error = %e, "recording thread account history failed");
         }
@@ -7573,7 +8452,7 @@ impl ThreadManager {
     /// and must never abort a switch that `ThreadState` already reflects.
     fn persist_thread_account(&self, state: &Arc<ThreadState>, account: &str) {
         let snapshot = state.settings.lock().unwrap().clone();
-        let json = match serde_json::to_string(&snapshot) {
+        let json = match snapshot.stored_json() {
             Ok(j) => j,
             Err(e) => {
                 tracing::warn!(thread = %state.id, error = %e, "serializing settings to persist the account column failed");
@@ -7621,7 +8500,10 @@ impl ThreadManager {
     /// never resolves to `$HOME/.claude`; the registry is kept as the fallback
     /// for a SOURCE account that has since left the pool, whose transcript must
     /// still be found to be carried out of it.
-    fn transcript_store_of(&self, account: &str) -> Result<Option<String>> {
+    fn transcript_store_of(&self, account: &str, thread_id: &str) -> Result<Option<String>> {
+        if account == crate::local::LOCAL_ACCOUNT {
+            return Ok(Some(self.local_thread_config_dir(thread_id).display().to_string()));
+        }
         if let Some(dir) = self.config_dir_for(account) {
             return Ok(Some(dir));
         }
@@ -7701,7 +8583,7 @@ impl ThreadManager {
     fn transcript_mark(&self, state: &Arc<ThreadState>) -> Option<(PathBuf, u64)> {
         let home = crate::accounts::transcript_home()?;
         let account = state.account.lock().unwrap().clone();
-        let store = self.transcript_store_of(&account).ok()?;
+        let store = self.transcript_store_of(&account, &state.id).ok()?;
         let path = crate::accounts::locate_transcript(store.as_deref(), &home, &state.id)?;
         let len = std::fs::metadata(&path).ok()?.len();
         Some((path, len))
@@ -7727,7 +8609,18 @@ impl ThreadManager {
     /// some junk", never "we dropped the operator's conversation".
     fn rollback_failed_attempt(&self, state: &Arc<ThreadState>, mark: &Option<(PathBuf, u64)>) {
         let Some((path, mark_len)) = mark else { return };
-        let Ok(bytes) = std::fs::read(path) else { return };
+        // A local thread's transcript is in a turn-writable directory: never
+        // through a link, and not at all while it is quarantined (L13i P1).
+        let local = *state.account.lock().unwrap() == crate::local::LOCAL_ACCOUNT;
+        if local && crate::local::is_quarantined(&self.local_config_dir(), &state.id) {
+            return;
+        }
+        let read = if local {
+            crate::local_fs::read_regular(path, crate::local_fs::MAX_FILE).map_err(std::io::Error::other)
+        } else {
+            std::fs::read(path)
+        };
+        let Ok(bytes) = read else { return };
         let mark_len = *mark_len as usize;
         if bytes.len() <= mark_len {
             return;
@@ -7736,10 +8629,15 @@ impl ThreadManager {
             return;
         };
         let trimmed = bytes.len() - mark_len;
-        match std::fs::OpenOptions::new().write(true).open(path).and_then(|f| {
-            f.set_len(mark_len as u64)?;
-            f.sync_all()
-        }) {
+        let cut = if local {
+            crate::local_fs::truncate_regular(path, mark_len as u64).map_err(std::io::Error::other)
+        } else {
+            std::fs::OpenOptions::new().write(true).open(path).and_then(|f| {
+                f.set_len(mark_len as u64)?;
+                f.sync_all()
+            })
+        };
+        match cut {
             Ok(()) => tracing::info!(
                 thread = %state.id, records, bytes = trimmed, path = %path.display(),
                 "rolled a failed attempt off the transcript: a retry must not grow the \
@@ -7760,8 +8658,8 @@ impl ThreadManager {
     ) -> Result<PortOutcome> {
         let home = crate::accounts::transcript_home()
             .ok_or_else(|| Error::Config("HOME is not set: no transcript store to port".into()))?;
-        let src = self.transcript_store_of(from)?;
-        let dst = self.transcript_store_of(to)?;
+        let src = self.transcript_store_of(from, &state.id)?;
+        let dst = self.transcript_store_of(to, &state.id)?;
         crate::accounts::port_transcript(src.as_deref(), dst.as_deref(), &home, &state.id)
     }
 
@@ -7776,7 +8674,7 @@ impl ThreadManager {
             return Ok(());
         };
         let cwd = state.settings.lock().unwrap().cwd.clone();
-        let config_dir = state.config_dir.lock().unwrap().clone();
+        let config_dir = self.transcript_dir_of(state);
         crate::ledger::turn::check_placement(
             &state.id,
             &crate::ledger::turn::ledger_path(&self.data_dir, &state.id),
@@ -8002,7 +8900,7 @@ impl ThreadManager {
         let account = state.account.lock().unwrap().clone();
         let home = crate::accounts::transcript_home()
             .ok_or_else(|| Error::Config("HOME is not set: no transcript store".into()))?;
-        let dest_store = self.transcript_store_of(&account)?;
+        let dest_store = self.transcript_store_of(&account, &state.id)?;
         let outcome =
             crate::accounts::port_transcript_file(&source, dest_store.as_deref(), &home, &state.id)?;
         if outcome.holds_conversation() {
@@ -8958,7 +9856,7 @@ impl ThreadManager {
         }
         let names = self.poll_targets();
         if names.is_empty() {
-            return Err("no accounts are registered, so there is nothing to poll".to_string());
+            return Err("no Claude accounts are registered (local inference needs none), so there is nothing to poll".to_string());
         }
         let (n, failures) = self.probe_set(&names).await;
         // The whole sweep's failures, kept where a caller can read them —
@@ -9191,6 +10089,9 @@ impl ThreadManager {
     }
 
     async fn probe_account(&self, name: &str) -> std::result::Result<usize, String> {
+        if name == crate::local::LOCAL_ACCOUNT {
+            return Err("local inference runs on this machine and has no Claude usage to poll".into());
+        }
         // **NO CONFIG DIR IS A REFUSAL, NOT A DEFAULT.**
         //
         // This is the door the usage-polling fallback actually walked through,
@@ -9498,6 +10399,10 @@ impl ThreadManager {
     /// of two mechanisms.** The counter is zeroed afterwards either way, because
     /// the idle gap is over the moment the turn starts.
     async fn edge_poll_open(&self, account: &str, attempt: Option<&ThreadState>) {
+        // The local account is not a Claude account: it has no usage to read.
+        if account == crate::local::LOCAL_ACCOUNT {
+            return;
+        }
         // ── THE TWO WAYS A DISPATCH CAN TAKE A READING, AND WHY THEY ARE
         //    MUTUALLY EXCLUSIVE ──────────────────────────────────────────
         //
@@ -9688,7 +10593,7 @@ impl ThreadManager {
     ///   already means "while work is running, a reading older than this is too
     ///   old"; placement is when work starts running.
     fn placement_poll(&self, account: &str) {
-        if !self.config.edge_poll {
+        if account == crate::local::LOCAL_ACCOUNT || !self.config.edge_poll {
             return;
         }
         let Some(max_age) = self.busy_probe_interval() else {
@@ -9768,6 +10673,9 @@ impl ThreadManager {
     /// the account abandons it mid-walk (rank 6 — real work never waits on
     /// calibration).
     fn edge_poll_close(&self, account: &str) {
+        if account == crate::local::LOCAL_ACCOUNT {
+            return;
+        }
         if !self.edge_poll_wanted(account) || self.settle_ladder.is_empty() {
             return;
         }
@@ -9951,7 +10859,9 @@ impl ThreadManager {
     /// must not become bracket material. Same free `/usage` invocation, no
     /// observation row, no calibration evaluation, no side effect at all.
     async fn read_axis_pct(&self, account: &str, want: Axis) -> Option<f64> {
-        let cd = self.config_dir_for(account);
+        // The same refusal as `probe_account`: no login directory, no poll —
+        // an unset `CLAUDE_CONFIG_DIR` would read the machine's own login.
+        let cd = Some(self.config_dir_for(account)?);
         let probe = self.probe.clone();
         let rows = tokio::task::spawn_blocking(move || probe.probe(cd.as_deref()))
             .await
@@ -10121,6 +11031,13 @@ impl ThreadManager {
         // Never fatal: `run_before` logs and counts its own failures, and
         // nothing below reads what it did. `events` stays the truth.
         let pl_mark = self.pl_shadow_before(&state, &prompt, &message_ids).await;
+        // ── THE TURN'S LANE IS DECIDED HERE, ONCE ─────────────
+        //
+        // From one read of the settings, at the start, and kept for every
+        // attempt of this delivery: a model change while it runs is stored and
+        // applies to the NEXT turn. An adopted turn handed here (`RunAgain`)
+        // keeps the record its adoption read off the `running_turns` row.
+        let lane = self.begin_turn_lane(&state);
         loop {
             // Per-turn budget bookkeeping resets with the turn.
             state.turn_charged.lock().unwrap().clear();
@@ -10168,7 +11085,30 @@ impl ThreadManager {
             // attempt writes to it — see `rollback_failed_attempt`.
             let tx_mark = self.transcript_mark(&state);
 
-            let mut outcome = self.run_once(&state, &prompt, &message_ids, attempt).await;
+            let mut outcome = self.run_once(&state, &lane, &prompt, &message_ids, attempt).await;
+
+            // ── A LOCAL TURN HAS NO ACCOUNT LADDER (`crate::local`) ──────────
+            //
+            // Usage limits, credit and login verdicts are facts about a CLAUDE
+            // account; the local server can produce none of them honestly, and
+            // every branch below that handles them asks the Claude gate where
+            // the thread could go instead. So a local turn that ends on one is
+            // failed with what the server said, and never moved.
+            if lane.is_local() {
+                outcome.limit_killed = false;
+                let account_verdict = outcome.decision.as_ref().and_then(Self::local_account_verdict);
+                if let Some(reason) = account_verdict {
+                    self.fail_local_turn(
+                        &state,
+                        &message_ids,
+                        format!(
+                            "local inference: the local server refused this turn ({reason}); it was \
+                             not retried, and not moved to a Claude account"
+                        ),
+                    );
+                    break;
+                }
+            }
 
             // ── THE MID-TURN INTERRUPT LANDS IN THE 429 BRANCH ──
             //
@@ -10218,6 +11158,11 @@ impl ThreadManager {
             // same reason: laddering would re-ask a question with a fixed
             // answer and end in a second live copy of the parked delivery.
             if outcome.projection_refused {
+                break;
+            }
+            // A local turn the local server could not serve: already failed
+            // with its reason, and never retried on a Claude account.
+            if outcome.local_refused {
                 break;
             }
 
@@ -10291,7 +11236,7 @@ impl ThreadManager {
             }
             match outcome.decision {
                 None => {
-                    self.land_clean_verdict(&state);
+                    self.land_clean_verdict(&state, &lane);
                     break;
                 }
                 // Every failure verdict lands on a ladder — see
@@ -10333,7 +11278,7 @@ impl ThreadManager {
     fn pl_native_path(&self, state: &Arc<ThreadState>) -> Option<PathBuf> {
         let home = crate::accounts::transcript_home()?;
         let account = state.account.lock().unwrap().clone();
-        let store = self.transcript_store_of(&account).ok()?;
+        let store = self.transcript_store_of(&account, &state.id).ok()?;
         crate::accounts::locate_transcript(store.as_deref(), &home, &state.id)
     }
 
@@ -10432,10 +11377,15 @@ impl ThreadManager {
     /// `adopt_turn` on a re-adopted one (L-2) — so a successful adopted retry
     /// clears the retry row that fired it instead of leaving it to run the
     /// same paid prompt again.
-    fn land_clean_verdict(&self, state: &Arc<ThreadState>) {
+    fn land_clean_verdict(&self, state: &Arc<ThreadState>, lane: &TurnLane) {
         // Success: this delivery is done; drop any pending retry.
         self.store.clear_retry(&state.id).ok();
         self.store.end_delivery(&state.id).ok();
+        // A LOCAL turn proves nothing about any Claude login (`crate::local`).
+        // The TURN's lane, never the thread's settings now.
+        if lane.is_local() {
+            return;
+        }
         // R12.5c: a completed turn proves the slot's credential authenticates
         // as SOMEONE — not that it is this account's. Every login flag it would
         // lift below goes through R12.10's re-check first; fail keeps.
@@ -11099,6 +12049,8 @@ impl ThreadManager {
         }) {
             tracing::error!(thread = %state.id, error = %e, "PARKING A KILLED TURN FAILED");
         }
+        let lane_model = self.turn_model_of(state);
+        self.store.set_parked_lane(&state.id, Some(&lane_model)).ok();
         self.store.clear_retry(&state.id).ok();
         self.note_park(state, "budget", &reason, budget_key, message_ids);
         // DEC-56: a budget kill tore an execution down mid-flight, so this is
@@ -11238,6 +12190,104 @@ impl ThreadManager {
             login_refused: true,
             projection_refused: false,
             stderr_tail: None,
+            local_refused: false,
+        }
+    }
+
+    /// **THE LOCAL SERVER FOR THIS TURN** (`crate::local`), or why not. Also
+    /// makes sure the thread SITS on the local account — a row written before
+    /// its model was local is corrected here, before anything spawns.
+    async fn local_launch_for(
+        &self,
+        state: &Arc<ThreadState>,
+        name: Option<&str>,
+    ) -> std::result::Result<crate::local::LocalLaunch, String> {
+        let serial = state.settings_serial.lock().unwrap_or_else(|e| e.into_inner());
+        if *state.account.lock().unwrap() != crate::local::LOCAL_ACCOUNT {
+            let established = state.account.lock().unwrap().clone();
+            self.remember_claude_account(&state.id, &established);
+            let (account, cd) = self.local_placement();
+            *state.account.lock().unwrap() = account.clone();
+            *state.config_dir.lock().unwrap() = cd;
+            self.persist_thread_account(state, &account);
+            self.emit_status(&state.id);
+        }
+        drop(serial);
+        let Some(lane) = self.local.clone() else {
+            return Err(
+                "local inference is not configured on this daemon (no local.toml beside its \
+                 config.toml); nothing was run, and the turn was not sent to a Claude account"
+                    .into(),
+            );
+        };
+        // The turn runs the real `claude` CLI against the local endpoint: it
+        // must be installed (a login is not needed).
+        let bin = claude_bin();
+        if let Err(why) = crate::local::claude_cli(&bin) {
+            return Err(format!(
+                "the `claude` CLI (Claude Code) is needed to run a local thread and was not found: {why}. Install \
+                 Claude Code; no Claude account or login is needed. Nothing was run"
+            ));
+        }
+        let holder = format!("threads:{}", &state.id[..state.id.len().min(8)]);
+        // A cancel reaches the wait for the model: the turn gives up, withdraws
+        // its request, and loads nothing.
+        let st = Arc::clone(state);
+        // Each thread runs in its own CLI config directory (`LocalLaunch::for_thread`).
+        let id = state.id.clone();
+        lane.acquire_until(name, &holder, Arc::new(move || st.cancel_requested.load(Ordering::SeqCst)))
+            .await
+            .and_then(|l| l.for_thread(&id))
+    }
+
+    /// A verdict that is a fact about a CLAUDE account (limit, credit, login):
+    /// a local turn ending on one is failed, never laddered or moved.
+    fn local_account_verdict(d: &RetryDecision) -> Option<String> {
+        match d {
+            RetryDecision::CreditBalance { reason } | RetryDecision::LoginExpired { reason } => Some(reason.clone()),
+            RetryDecision::Retry { kind: TransientKind::RateLimit, reason } => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// The `TurnFailed` kind every local-lane failure carries, so a face can
+    /// say "local inference" rather than "Claude".
+    pub const LOCAL_FAILURE_KIND: &'static str = "local_inference";
+
+    /// [`Self::give_up_and_keep_the_prompt`]'s three steps in its order —
+    /// the user's words kept re-sendable, the retry row gone, the delivery clock
+    /// ended — with the failure labelled [`Self::LOCAL_FAILURE_KIND`].
+    fn fail_local_turn(&self, state: &Arc<ThreadState>, message_ids: &[u64], message: String) {
+        if let Err(e) = self.store.fail_deliveries(&state.id, message_ids) {
+            tracing::error!(thread = %state.id, error = %e, "PRESERVING A FAILED LOCAL DELIVERY FAILED");
+        }
+        self.store.clear_retry(&state.id).ok();
+        self.store.end_delivery(&state.id).ok();
+        self.emit(
+            state,
+            self.alloc_message_id(state).ok(),
+            ThreadEvent::TurnFailed { error_kind: Self::LOCAL_FAILURE_KIND.into(), message },
+        );
+    }
+
+    /// **A LOCAL TURN THAT CANNOT BE SERVED FAILS, VISIBLY, WITH ITS REASON.**
+    /// The user's words are kept re-sendable (`give_up_and_keep_the_prompt`), and
+    /// nothing is retried on — or moved to — a Claude account.
+    fn refuse_local(&self, state: &Arc<ThreadState>, message_ids: &[u64], reason: &str) -> TurnOutcome {
+        tracing::error!(thread = %state.id, %reason, "LOCAL TURN NOT RUN");
+        self.fail_local_turn(state, message_ids, format!("local inference: {reason}"));
+        TurnOutcome {
+            decision: None,
+            reset: None,
+            pool: None,
+            cancelled: false,
+            budget_killed: false,
+            limit_killed: false,
+            compaction_stopped: false,
+            login_refused: false,
+            projection_refused: false,
+            stderr_tail: None,
+            local_refused: true,
         }
     }
 
@@ -11329,6 +12379,7 @@ impl ThreadManager {
             login_refused: false,
             projection_refused: true,
             stderr_tail: None,
+            local_refused: false,
         }
     }
 
@@ -11342,6 +12393,12 @@ impl ThreadManager {
         // and the next turn has to be able to take the lock we are holding.
         // `release` clears the durable row and then `turn_running`, and `Drop`
         // at the end of this scope is a no-op after it.
+        // THE TURN'S OWN RECORD ENDS WITH THE TURN, and the placement
+        // a settings patch owed while it ran is applied now — both BEFORE the
+        // lock is released, so the next turn cannot start in between and have
+        // its record cleared or its account moved under it.
+        *state.turn_lane.lock().unwrap() = None;
+        self.settle_owed_placement(&state);
         lock.release();
         // R4.S2: THE SUBAGENT POLLER THAT STOOD HERE IS DELETED. It spawned
         // `poll_subagents_until_idle` — a `Liveness::busy()` loop over an mtime
@@ -12487,6 +13544,7 @@ impl ThreadManager {
     async fn run_once(
         &self,
         state: &Arc<ThreadState>,
+        lane: &TurnLane,
         prompt: &str,
         message_ids: &[u64],
         attempt: u32,
@@ -12501,7 +13559,11 @@ impl ThreadManager {
             let dirs = if s.completion.is_some() { Vec::new() } else { plugins::collect_plugin_dirs(&s) };
             let snapshot = plugins::snapshot(&dirs);
             let dir_strs: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
-            (SpawnConfig::from_settings(&state.id, &s, dir_strs), snapshot)
+            let mut cfg = SpawnConfig::from_settings(&state.id, &s, dir_strs);
+            // The TURN's model: the live settings may already name the
+            // next turn's.
+            cfg.model = lane.model.clone();
+            (cfg, snapshot)
         };
         // Between-turn plugin change? Emit the observation + mark for restate.
         {
@@ -12540,12 +13602,45 @@ impl ThreadManager {
         // refusal PARKS the turn with his prompt kept; it never substitutes an
         // account, because substituting one would move a thread off its
         // conversation without carrying it (DEC-56).
+        // ── THE LOCAL LANE (`crate::local`): THE OTHER HALF OF THE GATE ──────
+        //
+        // A thread whose model is `local:<name>` never reaches the login guard
+        // below: it has no Claude login and must never be given one. It gets
+        // the local server (started on demand, one model at a time, inside the
+        // memory budget) and an environment that points the CLI at it, or the
+        // turn FAILS with the reason — there is no fallback onto a Claude
+        // account, in either direction.
+        let local_launch: Option<crate::local::LocalLaunch> = match lane.local.clone() {
+            None => None,
+            Some(name) => match self.local_launch_for(state, name.as_deref()).await {
+                Ok(l) => Some(l),
+                Err(reason) => return self.refuse_local(state, message_ids, &reason),
+            },
+        };
+        // ── A LOCAL TURN HOLDS THE RESTART ────────────────
+        //
+        // Its server cannot outlive this process (the guard's pipe), so the
+        // turn cannot survive a restart the way a Claude turn does. Held for
+        // the whole of the turn: a drain waits for it, up to its deadline, and
+        // a self-update waits for it.
+        let _local_permit = local_launch.as_ref().map(|_| self.update.enter_local());
         let account = state.account.lock().unwrap().clone();
-        let config_dir = self.current_config_dir(state, &account);
-        let login = match self.spawn_login(&account, config_dir.as_deref()) {
-            Ok(login) => login,
-            Err(reason) => {
-                return self.refuse_unresolved_login(state, prompt, message_ids, attempt, &reason)
+        let login = if let Some(l) = &local_launch {
+            // Not a login: the local turns' own, empty config directory, so the
+            // transcript scrub below and the turn's file paths name it. The
+            // environment that reaches the child is `LocalLaunch::env`, not
+            // `SpawnConfig::env` (see the spawn below).
+            match SpawnLogin::pool_account(&l.config_dir.display().to_string()) {
+                Some(login) => login,
+                None => return self.refuse_local(state, message_ids, "the local config directory is empty"),
+            }
+        } else {
+            let config_dir = self.current_config_dir(state, &account);
+            match self.spawn_login(&account, config_dir.as_deref()) {
+                Ok(login) => login,
+                Err(reason) => {
+                    return self.refuse_unresolved_login(state, prompt, message_ids, attempt, &reason)
+                }
             }
         };
         // ── …AND NEVER AS AN ACCOUNT THAT IS NOT AVAILABLE (H179) ──
@@ -12556,7 +13651,7 @@ impl ThreadManager {
         // admission and here (an auth failure on another thread, a disable, a
         // slot reading). It parks with his prompt kept; it never substitutes an
         // account.
-        if let Some(why) = self.account_unavailable_reasons(&account) {
+        if let Some(why) = self.account_unavailable_reasons(&account).filter(|_| local_launch.is_none()) {
             tracing::warn!(
                 thread = %state.id, %account, reasons = ?why,
                 "REFUSED TO SPAWN THIS TURN: its account is not available — parked, never tried"
@@ -12589,6 +13684,28 @@ impl ThreadManager {
         };
         let mut proj: Option<crate::ledger::turn::ProjectedTurn> = None;
         let mut first_turn = first_turn;
+        if projected && local_launch.is_some() {
+            return self.refuse_local(
+                state,
+                message_ids,
+                "this thread is `projection: projected`, which renders a Claude account's transcript; \
+                 a thread on local inference runs native transcripts only — set projection back to \
+                 native_owned to run it on local inference",
+            );
+        }
+        if let Some(l) = &local_launch {
+            // The local side's own transcript decides resume vs fresh — never
+            // `resumable`, which may describe the Claude side (`crate::local`).
+            first_turn = match crate::accounts::transcript_home() {
+                Some(home) => crate::accounts::locate_transcript(
+                    Some(&l.config_dir.display().to_string()),
+                    &home,
+                    &state.id,
+                )
+                .is_none(),
+                None => true,
+            };
+        }
         if projected {
             let Some(home) = crate::accounts::transcript_home() else {
                 return self.refuse_projection(
@@ -12695,8 +13812,24 @@ impl ThreadManager {
         // A BARE COMPLETION (`ThreadSettings::completion`) gets neither: no
         // token is minted, no config file is written, and its argv carries an
         // empty `--strict-mcp-config` instead (`SpawnConfig::build_args`).
+        //
+        // A LOCAL turn gets neither either: the `agents_*` tools start managed
+        // threads on CLAUDE accounts, and a local model must not be able to
+        // spend Claude tokens on its own initiative.
         let mut cfg = cfg;
-        let _mcp_file = if cfg.completion.is_some() {
+        // A BARE COMPLETION on a local model is refused: completions are a
+        // Claude-account feature here (local structured answers go to the
+        // inference service directly, as ripples' do), and it is never run on
+        // a Claude account instead.
+        if local_launch.is_some() && cfg.completion.is_some() {
+            return self.refuse_local(
+                state,
+                message_ids,
+                "a bare completion (`completion` in the thread's settings) does not run on local inference; \
+                 nothing was run, and nothing was sent to a Claude account",
+            );
+        }
+        let _mcp_file = if cfg.completion.is_some() || local_launch.is_some() {
             cfg.run_token = None;
             cfg.mcp_config = None;
             None
@@ -12706,10 +13839,56 @@ impl ThreadManager {
             cfg.mcp_config = f.as_ref().map(TurnMcpConfig::path);
             f
         };
+        if let Some(l) = &local_launch {
+            // `--model` is the name the local server serves; no Claude fallback.
+            cfg.model = l.alias.clone();
+            cfg.fallback_model = None;
+        }
         // R11.J3: `--json-schema` rides the turn that delivers the
         // schema-bearing message, and only that turn (STRUCTURED-OUTPUT §3.2).
         cfg.json_schema = crate::managed::turn_json_schema(self, &state.id, message_ids);
-        let args = cfg.build_args(first_turn);
+        // ── A CLAUDE TURN WHERE A LOCAL TURN HAS WRITTEN (SA1 U4) ──
+        // A local turn may have changed files the project's settings, hooks,
+        // MCP servers or CLAUDE.md imports point at. Until the user reviews
+        // the directory, a Claude turn there loads none of them.
+        let touched = if local_launch.is_none() && cfg.completion.is_none() {
+            self.local_lane()
+                .and_then(|l| crate::local_sandbox::touched_overlap(l.store(), std::path::Path::new(&cfg.cwd)))
+        } else {
+            None
+        };
+        if let Some(t) = &touched {
+            cfg.plugin_dirs.retain(|d| {
+                let d = crate::local_sandbox::canonical_as_far_as_exists(std::path::Path::new(d));
+                !(d.starts_with(t) || t.starts_with(&d))
+            });
+        }
+        let mut args = cfg.build_args(first_turn);
+        if let Some(t) = &touched {
+            args.extend(["--setting-sources".to_string(), "user".to_string(), "--strict-mcp-config".to_string()]);
+            self.emit(
+                state,
+                None,
+                ThreadEvent::Custom {
+                    event_type: "local_inference".into(),
+                    data: json!({
+                        "warn": true,
+                        "touched": t.display().to_string(),
+                        "note": format!(
+                            "A local turn has written in {} since you last reviewed it, so this turn runs \
+                             without the project's settings, hooks, MCP servers and CLAUDE.md files. It can still be \
+                             steered: what it reads there is text that turn may have written, and what it runs there \
+                             (a build, the tests, a script) runs that turn's code with your full access. Read what \
+                             changed before asking for a build, a test run or any script, and treat git in a \
+                             repository there not named .git (a bare repository, a fixture) as running its code; then \
+                             run `cauldron local-threads --reviewed {}` to load the project's settings again.",
+                            t.display(),
+                            t.display()
+                        ),
+                    }),
+                },
+            );
+        }
 
         // ── THE API-ERROR SCRUB (`crate::scrub`) ─────────────────────────
         //
@@ -12766,8 +13945,43 @@ impl ThreadManager {
             Err(e) => return TurnOutcome::fatal(format!("creating turn output file: {e}")),
         };
 
-        let program = claude_bin();
-        let env_overrides = cfg.env(&login);
+        let (program, args, env_overrides) = match &local_launch {
+            // The local turn: `LocalLaunch::env` — the loopback endpoint, the
+            // credential-free config directory, every credential variable
+            // removed — and the CLI inside the network sandbox when it is on.
+            Some(l) => match l.command(&claude_bin(), args, std::path::Path::new(&cfg.cwd)) {
+                // `command` re-checks loopback at launch and writes the flag
+                // settings that pin the endpoint over any repository's
+                // settings.
+                Ok((p, a)) => (p, a, l.env()),
+                Err(reason) => return self.refuse_local(state, message_ids, &reason),
+            },
+            None => {
+                // The `claude` a Claude turn runs: absolute, and not from a
+                // PATH entry that is relative or inside the working directory
+                // (SA1 E4).
+                let mut env = cfg.env(&login);
+                let path = env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "PATH")
+                    .map(|(_, v)| v.clone().map(std::ffi::OsString::from))
+                    .unwrap_or_else(|| std::env::var_os("PATH"));
+                let Some(prog) =
+                    crate::local_sandbox::resolve_claude(&claude_bin(), path.as_deref(), std::path::Path::new(&cfg.cwd))
+                else {
+                    return TurnOutcome::fatal(format!(
+                        "no `claude` CLI was found on PATH outside the thread's working directory {} (an entry that \
+                         is relative or inside it is not used); nothing was run",
+                        cfg.cwd
+                    ));
+                };
+                if touched.is_some() {
+                    env.push(("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), Some("1".into())));
+                }
+                (prog.display().to_string(), args, env)
+            }
+        };
         let mut cmd = Command::new(&program);
         cmd.args(&args);
         cmd.current_dir(&cfg.cwd);
@@ -12848,6 +14062,19 @@ impl ThreadManager {
             message_ids: message_ids.to_vec(),
             attempt,
         });
+        // The lane this child was spawned in, keyed by its cookie, so the
+        // daemon that re-adopts it reads THAT and not the settings.
+        if recorded.is_ok() {
+            let facts = json!({
+                "cookie": cookie,
+                "model": lane.model,
+                "local": lane.local.is_some(),
+                "account": state.account.lock().unwrap().clone(),
+            });
+            if let Err(e) = self.store.set_running_turn_lane(&state.id, &facts.to_string()) {
+                tracing::warn!(thread = %state.id, error = %e, "recording the running turn's lane failed");
+            }
+        }
         // CLOSE THE WINDOW HERE, and close it even on failure.
         //
         // A failed write means this child is already unrecoverable, and holding
@@ -12957,7 +14184,7 @@ impl ThreadManager {
         let heartbeat = self.spawn_heartbeat(state);
 
         // Tail the durable output file.
-        let mut sig = TurnSignals::default();
+        let mut sig = TurnSignals { local: lane.local.clone(), ..TurnSignals::default() };
         let mut offset: u64 = 0;
         let mut cancelled = false;
         let mut budget_killed = false;
@@ -13275,6 +14502,7 @@ impl ThreadManager {
             login_refused: false,
             projection_refused: false,
             stderr_tail: None,
+            local_refused: false,
             };
         }
 
@@ -13291,6 +14519,7 @@ impl ThreadManager {
             login_refused: false,
             projection_refused: false,
             stderr_tail: None,
+            local_refused: false,
             };
         }
         if let Some(k) = limit_killed {
@@ -13310,6 +14539,7 @@ impl ThreadManager {
             login_refused: false,
             projection_refused: false,
             stderr_tail: None,
+            local_refused: false,
             };
         }
         // ── AND THE SAME SHORT-CIRCUIT FOR THE POST-COMPACTION ENDING ────────
@@ -13344,7 +14574,29 @@ impl ThreadManager {
                 login_refused: false,
             projection_refused: false,
             stderr_tail: None,
+            local_refused: false,
             };
+        }
+
+        // ── A LOCAL TURN WHOSE LEASE THE INFERENCE SERVICE ENDED ─────────────
+        //
+        // The user forced an unload, or the model's server crashed, while
+        // this turn ran: unless the turn had already delivered its result,
+        // it fails here with that reason, once, never retried and never moved.
+        if let Some(l) = &local_launch {
+            if let Some(why) = l.lease_lost() {
+                if !(exit_code == Some(0) && sig.last_word_result) {
+                    return self.refuse_local(
+                        state,
+                        message_ids,
+                        &format!(
+                            "the inference service ended this turn's lease on {} while it ran ({why}); the turn \
+                             was not retried and nothing was sent anywhere else",
+                            l.model_id
+                        ),
+                    );
+                }
+            }
         }
 
         // Classify a non-zero exit with no in-stream retry signal via stderr.
@@ -13471,6 +14723,7 @@ impl ThreadManager {
             login_refused: false,
             projection_refused: false,
             stderr_tail,
+            local_refused: false,
         }
     }
 
@@ -13515,6 +14768,71 @@ impl ThreadManager {
 
     /// Stateful interpretation before emit: liveness accounting, retry
     /// capture, compaction bookkeeping (§12), spend recording (Q11).
+    /// **A LOCAL TURN'S EVENTS, LABELLED AND UNMETERED** (`crate::local`).
+    /// Returns `true` when the event is fully handled here.
+    ///
+    /// * usage lines carry the model as `local:<name>` and are NOT charged to
+    ///   any budget or account;
+    /// * the result's cost is ZERO (the CLI prices an unknown model at a
+    ///   guessed rate — measured $0.0548 for one 10.8k-token local answer), its
+    ///   per-model usage is relabelled, and no spend row is recorded;
+    /// * limit pushes and limit hits are ignored: they are Claude-account
+    ///   facts, and the local account has no gauge, bar or window.
+    fn interpret_local(
+        &self,
+        state: &Arc<ThreadState>,
+        ev: &mut ThreadEvent,
+        sig: &mut TurnSignals,
+        name: Option<&str>,
+    ) -> bool {
+        // The model by its own name (LM4); where it ran is said beside it.
+        let label = name.unwrap_or("?").to_string();
+        match ev {
+            // The session's model, as every face reads it: the CLI names the
+            // server's alias (`qwen`); `resource` says it ran on local
+            // inference. Not consumed: the ordinary handling follows.
+            ThreadEvent::SystemInit { model, resource, .. } => {
+                *model = Some(label);
+                *resource = Some(crate::local::Resource::LocalInference.word().to_string());
+                false
+            }
+            ThreadEvent::MessageUsage { model, .. } => {
+                *model = label;
+                true
+            }
+            ThreadEvent::ResultTurn { subtype, is_error, total_cost_usd, model_usage, .. } => {
+                *total_cost_usd = Some(0.0);
+                if let Some(obj) = model_usage.as_object_mut() {
+                    let relabelled: serde_json::Map<String, Value> = obj
+                        .iter()
+                        .map(|(k, v)| {
+                            let mut v = v.clone();
+                            if let Some(o) = v.as_object_mut() {
+                                o.insert("costUSD".into(), json!(0.0));
+                                o.insert("local".into(), json!(true));
+                            }
+                            // The CLI keys usage by the alias it was given
+                            // (`qwen`); the label says where it ran.
+                            let key = crate::local::Placement::of_settings(k, Some("local_inference")).model;
+                            (key, v)
+                        })
+                        .collect();
+                    *obj = relabelled;
+                }
+                if *is_error && sig.decision.is_none() {
+                    sig.decision = Some(sig.api_error.clone().unwrap_or_else(|| {
+                        classify_errored_result(subtype, sig.last_text.as_deref())
+                    }));
+                }
+                self.emit_liveness(state);
+                true
+            }
+            ThreadEvent::LimitHit { .. } | ThreadEvent::RateLimitEvent { .. } => true,
+            ThreadEvent::Unknown { raw } => crate::stream::RateLimitPush::from_line(raw).is_some(),
+            _ => false,
+        }
+    }
+
     fn interpret(&self, state: &Arc<ThreadState>, ev: &mut ThreadEvent, sig: &mut TurnSignals) {
         // R9.L6c / E17-8: has a clean verdict arrived, and how much was
         // written after it? (`TurnSignals::result_delivered`)
@@ -13544,6 +14862,13 @@ impl ThreadManager {
         }
         if let ThreadEvent::ResultTurn { subtype, is_error: false, .. } = ev {
             sig.schema_unmet_exit |= crate::retry::is_schema_unmet_result(subtype);
+        }
+        // The TURN's lane, carried on its signals — never the live
+        // settings, which a mid-turn model change has already rewritten.
+        if let Some(name) = sig.local.clone() {
+            if self.interpret_local(state, ev, sig, name.as_deref()) {
+                return;
+            }
         }
         match ev {
             // THE STREAM'S LAST WORDS, kept for the one case that has no other
@@ -14188,6 +15513,13 @@ impl ThreadManager {
         if let Err(e) = self.store.upsert_retry(&row) {
             tracing::warn!(error = %e, "persisting retry failed");
         }
+        // the row keeps the LANE of the turn that failed — the
+        // turn's own record, never the live settings, which a mid-turn change
+        // has already moved — so the retry runs in that lane or not at all.
+        let lane_model = self.turn_model_of(state);
+        if let Err(e) = self.store.set_retry_lane(&state.id, Some(&lane_model)) {
+            tracing::warn!(thread = %state.id, error = %e, "recording the retry's lane failed");
+        }
         // A NEW PARKED PROMPT MAY SHORTEN THE POOL'S CADENCE. Rung, not rung-less:
         // this is a `continue` in the placement task, so it recomputes the sleep
         // without counting as a reason to reconsider placement. A failure that has
@@ -14705,6 +16037,13 @@ impl ThreadManager {
         let Ok(state) = self.get_state(thread_id) else {
             return;
         };
+        // a prompt keeps the lane it was sent on. A retry of a
+        // LOCAL turn on a thread now on Claude is withdrawn (failed, kept
+        // re-sendable, said on the thread) — never sent to Anthropic — and a
+        // Claude prompt on a thread now local is not handed to a local model.
+        if self.withdraw_cross_lane_waiting(&state) {
+            return;
+        }
         // ── ASK BEFORE YOU LOCK: A QUESTION IS NOT A TURN ────────────────
         //
         // **`5f2b981`, WIDENED — NOT UNDONE.** Asking used to cost the execution
@@ -14959,6 +16298,10 @@ impl ThreadManager {
             // come back to it rather than clearing anything.
             tracing::error!(thread = %state.id, error = %e, "PARKING A REFUSED RETRY FAILED");
             return requeue();
+        }
+        // the lane travels with the prompt.
+        if let Ok(lane) = self.store.retry_lane(&state.id) {
+            self.store.set_parked_lane(&state.id, lane.as_deref()).ok();
         }
         // Handed over: clear the retry row so `maybe_dispatch` stops deferring
         // to it and the parked prompt becomes the next thing out.
@@ -16520,6 +17863,34 @@ impl ThreadManager {
         let output_path = PathBuf::from(&row.output_path);
         let mut offset = row.byte_offset;
         let mut sig = TurnSignals::default();
+        // ── THE ADOPTED TURN'S LANE: ITS OWN ROW, NOT THE SETTINGS ──
+        //
+        // The lane the child was spawned in, as the spawning daemon wrote it
+        // (`lane_json`, matched by cookie). A row from a daemon that wrote none
+        // (older build) falls back to the settings, as before this change.
+        let lane = match self.store.running_turn_lane(&state.id, &row.spawn_cookie).ok().flatten() {
+            Some(v) => TurnLane::of_model(v["model"].as_str().unwrap_or_default()),
+            None => TurnLane::of_model(&state.settings.lock().unwrap().lane_id()),
+        };
+        *state.turn_lane.lock().unwrap() = Some(lane.clone());
+        sig.local = lane.local.clone();
+        // ── AN ADOPTED LOCAL TURN HAS NO SERVER LEFT ──────
+        //
+        // The server it was talking to ran behind a guard on the previous
+        // daemon's pipe, and that daemon is gone (and this boot reaped any
+        // leftover, `LocalLane::new`). Left alone, the CLI retries a dead port
+        // for minutes. So it is ended NOW and its delivery re-run on the
+        // ladder (attempt + 1), which starts the model again — a reload, not
+        // a three-minute stall.
+        let local_server_gone = lane.is_local();
+        if local_server_gone {
+            tracing::warn!(
+                thread = %state.id, pid = row.pid,
+                "re-adopted a LOCAL turn whose server went with the previous daemon; ending it now \
+                 so its delivery re-runs on a fresh server"
+            );
+            signal_turn(row.pid, self.teardown, libc::SIGTERM);
+        }
         // ── L-2: WHAT THE PREVIOUS DAEMON ALREADY READ ──────────────────
         //
         // The tail resumes at `byte_offset`, so everything before it was
@@ -16887,14 +18258,42 @@ impl ThreadManager {
             None => (
                 match stall.retry_decision(&sig) {
                     Some(d) => Some(d),
-                    None => Self::adopted_verdict(&sig),
+                    None => match Self::adopted_verdict(&sig) {
+                        // Ended by us because its local server is gone: a
+                        // server error, re-run on the ladder (never moved).
+                        None if local_server_gone && !sig.last_word_result => Some(RetryDecision::Retry {
+                            kind: TransientKind::ServerError,
+                            reason: "local server went with the previous daemon (re-adopted local turn)".into(),
+                        }),
+                        v => v,
+                    },
                 },
                 sig.reset.clone(),
                 sig.pool.clone(),
             ),
         };
+        // The same rule as `run_turn`'s for a local turn: an account verdict
+        // is failed with the server's words, never put on the Claude ladder.
+        let verdict = match verdict {
+            Some(d) if lane.is_local() => match Self::local_account_verdict(&d) {
+                Some(reason) => {
+                    self.fail_local_turn(
+                        &state,
+                        &message_ids,
+                        format!(
+                            "local inference: the local server refused this turn ({reason}); it was \
+                             not retried, and not moved to a Claude account"
+                        ),
+                    );
+                    self.finish_turn(state, lock).await;
+                    return;
+                }
+                None => Some(d),
+            },
+            v => v,
+        };
         match verdict {
-            None => self.land_clean_verdict(&state),
+            None => self.land_clean_verdict(&state, &lane),
             Some(decision) => match recovered {
                 Some(prompt) => {
                     let mut fresh_starts = 0;
@@ -17069,9 +18468,36 @@ fn outstanding_in_prefix(path: &std::path::Path, upto: u64) -> HashMap<String, O
     out
 }
 
+/// **THE LANE A TURN WAS STARTED IN**. Decided once, from one
+/// settings read, when the turn starts; carried by the turn from then on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnLane {
+    /// The model setting the turn started with (`opus`, `local:qwen`, …).
+    pub(crate) model: String,
+    /// `Some(name)` for a local turn (`crate::local::Lane::Local`).
+    pub(crate) local: Option<Option<String>>,
+}
+
+impl TurnLane {
+    pub(crate) fn of_model(model: &str) -> Self {
+        let local = match crate::local::lane_of(model) {
+            crate::local::Lane::Local(name) => Some(name),
+            crate::local::Lane::Claude => None,
+        };
+        Self { model: model.to_string(), local }
+    }
+    pub(crate) fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+}
+
 /// In-stream signals captured during one spawn (retry decision + reset prose).
 #[derive(Default)]
 struct TurnSignals {
+    /// The turn's lane: `Some` for a local turn. Set from the turn's
+    /// own record when the spawn (or adoption) begins — `interpret` reads it,
+    /// never the thread's live settings.
+    local: Option<Option<String>>,
     decision: Option<RetryDecision>,
     reset: Option<String>,
     /// The last TOP-LEVEL assistant text this turn streamed.
@@ -17229,6 +18655,13 @@ struct TurnOutcome {
     /// (`retry::stderr_tail`), when a failure verdict was reached and stderr
     /// said anything. What a bare completion's `turn_failed` carries.
     stderr_tail: Option<String>,
+    /// **A LOCAL TURN COULD NOT BE SERVED — nothing was spawned** (`crate::local`):
+    /// the local lane is off, the model is not configured, the server would
+    /// not start or load, or it is over the memory budget. The turn has
+    /// already been failed with that reason (`give_up_and_keep_the_prompt`,
+    /// the user's words kept re-sendable). `run_turn` ENDS on it: there is no
+    /// fallback to a Claude account, and laddering a config fact buys nothing.
+    local_refused: bool,
 }
 
 impl TurnOutcome {
@@ -17244,6 +18677,7 @@ impl TurnOutcome {
             login_refused: false,
             projection_refused: false,
             stderr_tail: None,
+            local_refused: false,
         }
     }
 }

@@ -765,12 +765,12 @@ async fn kill_before_stdin_sends_once_and_twice_written_sends_the_note() {
         for (id, words, written) in [(&a, "ALPHA-before-stdin", 0u32), (&b, "BRAVO-twice-written", 2)] {
             prior_attempt(&m1, id, 9, words, false);
             if written >= 1 {
-                append(&m1, id, ThreadEvent::SystemInit { claude_session_id: None, cwd: None, model: None, tools: vec![], mcp_servers: Value::Null, permission_mode: None, slash_commands: vec![], api_key_source: None, agents: Value::Null });
+                append(&m1, id, ThreadEvent::SystemInit { claude_session_id: None, cwd: None, model: None, tools: vec![], mcp_servers: Value::Null, permission_mode: None, slash_commands: vec![], api_key_source: None, agents: Value::Null, resource: None });
             }
             for att in 2..=3u32 {
                 append(&m1, id, ThreadEvent::TurnStarted { attempt: att, message_ids: vec![9] });
                 if written >= att {
-                    append(&m1, id, ThreadEvent::SystemInit { claude_session_id: None, cwd: None, model: None, tools: vec![], mcp_servers: Value::Null, permission_mode: None, slash_commands: vec![], api_key_source: None, agents: Value::Null });
+                    append(&m1, id, ThreadEvent::SystemInit { claude_session_id: None, cwd: None, model: None, tools: vec![], mcp_servers: Value::Null, permission_mode: None, slash_commands: vec![], api_key_source: None, agents: Value::Null, resource: None });
                 }
             }
             m1.store
@@ -1509,6 +1509,7 @@ fn init_ev() -> ThreadEvent {
         slash_commands: vec![],
         api_key_source: None,
         agents: Value::Null,
+        resource: None,
     }
 }
 

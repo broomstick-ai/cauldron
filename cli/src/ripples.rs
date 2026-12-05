@@ -32,7 +32,7 @@ const SERVICE: &str = "ripples";
 const USAGE: &str = "\
 cauldron ripples — turn a dump into knowledge-graph records, by hand or automatically
 
-    cauldron ripples run <DM-n> --env <env> --cauldron <name> [--backend threads|local] [--model <model>] [--force-budget <tokens>]
+    cauldron ripples run <DM-n> --env <env> --cauldron <name> [--resource claude_code|local_inference] [--model <model>] [--force-budget <tokens>]
                          [--debug-keep-answer]
         Process one dump: its text (a session dump: only what the person typed and what
         the assistant wrote as text) goes to a model, through the `threads` service on
@@ -76,8 +76,9 @@ cauldron ripples — turn a dump into knowledge-graph records, by hand or automa
         while the run planned makes it plan once more, told what changed; a member written
         into a region meanwhile never does. A call voided so is not counted against the
         dump's own cap.
-        --backend local runs it on this machine instead, through the `inference` service
-        (`cauldron inference help`): --model names a registered model (default: the only
+        --resource local_inference (alias --backend local) runs it on local inference
+        instead, through the `inference` service (`cauldron inference help`): --model names
+        a model registered for it, by its own name (default: the only
         one registered), both calls use it (no Opus retry), and nothing leaves the
         machine. The same schema, caps, journal and `unreviewed` marking apply; its tokens
         cost no money, and the per-dump call cap still bounds a runaway loop. Needs the
@@ -114,7 +115,7 @@ cauldron ripples — turn a dump into knowledge-graph records, by hand or automa
         needs neither; its calls are not journaled. The evaluation runs in the service:
         Ctrl-C stops this command following it, not the evaluation, which ends when it is
         done or when the service is stopped (`cauldron --env <env> stop ripples`).
-    cauldron ripples on <cauldron> --env <env> [--backend threads|local] [--model <model>]
+    cauldron ripples on <cauldron> --env <env> [--resource claude_code|local_inference] [--model <model>]
                         [--include-sessions] [--no-scrub-local]
         Turn automatic processing on for one cauldron: from this moment, each dump that lands
         in it is processed without a further command, as `run` would process it (the same
@@ -130,9 +131,11 @@ cauldron ripples — turn a dump into knowledge-graph records, by hand or automa
         never to its name: `cauldron remove` and `cauldron rename` turn it off, and a
         setting left behind or copied from another cauldron or environment is void (runs
         nothing; `status` says why).
-        --backend threads (the default): the scrubbed text goes through the `threads`
-        service on this machine's Claude login. --backend local: to the `inference` service
-        on this machine (--model: a registered model; default the only one); nothing leaves
+        --resource claude_code (the default; alias --backend threads): the scrubbed text goes
+        through the `threads` service on this machine's Claude login. --resource
+        local_inference (alias --backend local): to local inference, the `inference` service
+        on this machine (--model: a model registered for it, by its own name; default the
+        only one); nothing leaves
         the machine, and the text is scrubbed too unless --no-scrub-local. The scrubber
         replaces credential-shaped text (known key formats, private keys, tokens, passwords
         and keys in assignments, on command lines, in URLs, Authorization and Cookie
@@ -294,14 +297,16 @@ fn parse(verb: &str, args: &[String], allow: &[&str]) -> Result<Args> {
         match flag {
             "--env" => a.env = Some(value()?),
             "--cauldron" => a.cauldron = Some(value()?),
-            "--model" => a.model = Some(value()?),
-            "--backend" => a.backend = Some(value()?),
+            "--model" => a.model = Some(model_name(flag, value()?)?),
+            // Where it runs (LM4): `--resource`, with `--backend` its alias;
+            // held as the backend word the service reads.
+            "--backend" | "--resource" => a.backend = Some(backend_word(&value()?)),
             "--run" => a.run = Some(value()?),
             "--force-budget" => a.force_budget = Some(value()?),
             "--dumps" => a.dumps = Some(value()?),
             "--out" => a.out = Some(value()?),
             "--backends" => a.backends = Some(value()?),
-            "--local-model" => a.local_model = Some(value()?),
+            "--local-model" => a.local_model = Some(model_name(flag, value()?)?),
             "--threads-model" => a.threads_model = Some(value()?),
             "--repeat" => a.repeat = Some(value()?),
             "--max-calls" => a.max_calls = Some(value()?),
@@ -386,7 +391,7 @@ fn finish(v: &Value, env_name: &str, cauldron: &str) -> Result<i32> {
 }
 
 fn run(args: &[String]) -> Result<i32> {
-    let a = parse("run", args, &["--env", "--cauldron", "--model", "--backend", "--force-budget", "--debug-keep-answer"])?;
+    let a = parse("run", args, &["--env", "--cauldron", "--model", "--backend", "--resource", "--force-budget", "--debug-keep-answer"])?;
     let (Some(env_name), Some(cauldron)) = (a.env.as_deref(), a.cauldron.as_deref()) else {
         bail!("`cauldron ripples run` needs --env and --cauldron, given as flags (`cauldron ripples help`)");
     };
@@ -394,7 +399,7 @@ fn run(args: &[String]) -> Result<i32> {
         bail!("`cauldron ripples run` takes one dump id (DM-<n>)");
     };
     if let Some(b) = a.backend.as_deref().filter(|b| !matches!(*b, "threads" | "local")) {
-        bail!("`--backend` is `threads` (the default) or `local`, not `{b}`");
+        bail!("`--resource` is `claude_code` (the default) or `local_inference` (alias `--backend threads|local`), not `{b}`");
     }
     let force_budget = match &a.force_budget {
         None => None,
@@ -445,7 +450,7 @@ fn run(args: &[String]) -> Result<i32> {
             Some("running") => {
                 let steps = st["steps"].as_array().cloned().unwrap_or_default();
                 for s in steps.iter().skip(said) {
-                    eprintln!("cauldron ripples: {} {}", s["event"].as_str().unwrap_or(""), s["model"].as_str().unwrap_or(""));
+                    eprintln!("cauldron ripples: {} {}", s["event"].as_str().unwrap_or(""), s["model"].as_str().map(|m| m.strip_prefix("local:").unwrap_or(m)).unwrap_or(""));
                 }
                 said = said.max(steps.len());
             }
@@ -653,24 +658,46 @@ fn what_it_means(s: &ra::Settings, env_name: &str, service: &str) -> String {
     )
 }
 
+/// **A MODEL IS NAMED BY ITS OWN NAME** (LM4): `local:qwen` fuses where it
+/// runs into the model's name; it is refused, never read, so no release has
+/// to keep accepting it. Where it runs is `--resource`.
+fn model_name(flag: &str, m: String) -> Result<String> {
+    if m.trim().to_ascii_lowercase().starts_with("local:") {
+        let name = m.split_once(':').map(|(_, n)| n.trim()).unwrap_or("");
+        bail!("`{m}` is not a model name: give the model by its own name (`{flag} {name}`) and where it runs with `--resource local_inference`");
+    }
+    Ok(m)
+}
+
+/// `--resource` / `--backend` → the backend word the ripples service reads:
+/// `claude_code` (`claude`, `threads`) → `threads`; `local_inference`
+/// (`local`) → `local`; anything else is passed on to be refused.
+fn backend_word(w: &str) -> String {
+    match w.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "claude_code" | "claude" | "threads" => "threads".into(),
+        "local_inference" | "local" => "local".into(),
+        _ => w.to_string(),
+    }
+}
+
 /// **`cauldron ripples on`**.
 fn turn_on(args: &[String]) -> Result<i32> {
-    let a = parse("on", args, &["--env", "--backend", "--model", "--include-sessions", "--no-scrub-local"])?;
+    let a = parse("on", args, &["--env", "--backend", "--resource", "--model", "--include-sessions", "--no-scrub-local"])?;
     let cauldron = one("on", &a)?;
     let Some(env_name) = a.env.as_deref() else {
         bail!("`cauldron ripples on` needs --env, given as a flag (`cauldron ripples help`)");
     };
     let backend = a.backend.clone().unwrap_or_else(|| "threads".into());
     if !matches!(backend.as_str(), "threads" | "local") {
-        bail!("`--backend` is `threads` (the default) or `local`, not `{backend}`");
+        bail!("`--resource` is `claude_code` (the default) or `local_inference` (alias `--backend threads|local`), not `{backend}`");
     }
     if a.no_scrub_local && backend != "local" {
-        bail!("`--no-scrub-local` goes with `--backend local`: what goes through threads is always scrubbed");
+        bail!("`--no-scrub-local` goes with `--resource local_inference`: what goes through threads is always scrubbed");
     }
     if let Some(m) = &a.model {
-        let ok = if backend == "local" { inference_registry::name_ok(m.strip_prefix("local:").unwrap_or(m)) } else { !m.is_empty() && m.len() <= 64 && m.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) };
+        let ok = if backend == "local" { inference_registry::name_ok(m) } else { !m.is_empty() && m.len() <= 64 && m.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) };
         if !ok {
-            bail!("`{m}` is not a model id for the {backend} backend");
+            bail!("`{m}` is not a model name for {}", if backend == "local" { "local inference" } else { "Claude Code" });
         }
     }
     let e = crate::mcp::environment(Some(env_name))?;
@@ -678,7 +705,7 @@ fn turn_on(args: &[String]) -> Result<i32> {
     let c = e.find_cauldron(&cauldron)?.with_context(|| format!("no cauldron `{cauldron}` in environment `{}`", e.name))?;
     let mut cmd = format!("cauldron ripples on {cauldron} --env {}", e.name);
     if backend != "threads" {
-        cmd.push_str(&format!(" --backend {backend}"));
+        cmd.push_str(if backend == "local" { " --resource local_inference" } else { " --resource claude_code" });
     }
     if let Some(m) = &a.model {
         cmd.push_str(&format!(" --model {m}"));

@@ -503,7 +503,47 @@ pub trait Producer: Send + Sync + 'static {
     fn credential_refusal(&self) -> Option<Refusal> {
         None
     }
+
+    /// **HOW THIS DOOR TAKES ITS SECRET** — sent plain, proved
+    /// ([`crate::door`]), or either. [`Door::Plain`] — the default — is the
+    /// door every producer had before v2: no `challenge` on the welcome, no
+    /// `proof` accepted. Only meaningful when [`Self::secret`] is `Some`.
+    fn door(&self) -> Door {
+        Door::Plain
+    }
+
+    /// **THE REFUSAL A PLAIN `secret` GETS ON A [`Door::Proof`] DOOR.** The
+    /// client that sent it is older than the producer (a current client never
+    /// sends the key itself), so the sentence should say so and name where the
+    /// key lives. Default: [`PLAIN_SECRET_REFUSED`].
+    fn plain_secret_refusal(&self) -> Refusal {
+        Refusal::new(envelope::codes::UNAUTHORIZED, PLAIN_SECRET_REFUSED)
+    }
 }
+
+/// **HOW A DOOR WITH A SECRET TAKES IT** ([`Producer::door`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Door {
+    /// `auth.secret` only, compared constant-time; no `challenge` on the
+    /// welcome. The pre-v2 door, and the default.
+    #[default]
+    Plain,
+    /// `auth.proof` only, against a fresh per-connection `challenge` on the
+    /// welcome; the ack carries `server_mac`. A plain `secret` is refused with
+    /// [`Producer::plain_secret_refusal`] and the connection closed.
+    Proof,
+    /// Both: the welcome offers the challenge, and a client that does not
+    /// answer it may still send the secret. A transition setting for a
+    /// producer whose clients are not all updated; the key still crosses the
+    /// wire for those that send it.
+    Either,
+}
+
+/// The default sentence for [`Producer::plain_secret_refusal`].
+pub const PLAIN_SECRET_REFUSED: &str =
+    "unauthorized: this daemon takes its door key only as a proof (the welcome's v2 challenge) \
+     and never in plain form; this client sent the key itself, so it is older than the daemon. \
+     Update the client";
 
 /// One frame off a producer's per-connection stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -819,6 +859,12 @@ pub(crate) trait Gate {
     fn principal_requires_secret(&self, claim: &PrincipalClaim) -> bool;
     fn check_consumer(&self, consumer: Option<&ConsumerIdentity>) -> Result<(), Refusal>;
     fn credential_refusal(&self) -> Option<Refusal>;
+    fn door(&self) -> Door {
+        Door::Plain
+    }
+    fn plain_secret_refusal(&self) -> Refusal {
+        Refusal::new(envelope::codes::UNAUTHORIZED, PLAIN_SECRET_REFUSED)
+    }
 }
 
 impl<P: Producer> Gate for P {
@@ -837,11 +883,21 @@ impl<P: Producer> Gate for P {
     fn credential_refusal(&self) -> Option<Refusal> {
         Producer::credential_refusal(self)
     }
+    fn door(&self) -> Door {
+        Producer::door(self)
+    }
+    fn plain_secret_refusal(&self) -> Refusal {
+        Producer::plain_secret_refusal(self)
+    }
 }
 
-/// One `auth` frame's fields, as the gate reads them.
+/// One `auth` frame's fields, as the gate reads them — plus the `challenge`
+/// this connection's welcome offered (`None` on a [`Door::Plain`] door or an
+/// open one), which a `proof` is checked against.
 pub(crate) struct AuthFrame<'f> {
     pub secret: Option<&'f str>,
+    pub proof: Option<&'f crate::door::Proof>,
+    pub challenge: Option<&'f crate::door::Challenge>,
     pub consumer: Option<&'f Value>,
     pub run_token: Option<&'f str>,
     pub principal: Option<&'f PrincipalClaim>,
@@ -860,7 +916,13 @@ pub(crate) struct AuthFrame<'f> {
 /// 1. **`secret`**, constant-time against `configured` (an open producer
 ///    accepts any, as before). Wrong → refused, and NOTHING after it is
 ///    examined — a secret beside a run token that does not hold refuses the
-///    frame before the token is looked at.
+///    frame before the token is looked at. On a [`Door::Proof`] door a plain
+///    secret is refused outright ([`Producer::plain_secret_refusal`]), right
+///    or wrong.
+/// 1b. **`proof`** ([`crate::door::verify_proof`]) against the connection's
+///    `challenge`; it stands in for the secret in every later step. A proof
+///    on a door that offered no challenge cannot be checked and is refused
+///    (an open producer accepts any, as it does a secret).
 /// 2. **`consumer`**, parsed by the subscribe door's own parser (present and
 ///    not an identity → `malformed`), then [`Producer::check_consumer`].
 /// 3. **`run_token`** → [`Producer::verify_run_token`].
@@ -884,17 +946,34 @@ pub(crate) fn admit<G: Gate + ?Sized>(
         )
     };
     // 1. The secret — the chassis's own check, first.
+    let mut secret_held = false;
     if let Some(given) = frame.secret {
         let ok = match configured {
+            Some(_) if gate.door() == Door::Proof => {
+                return Err(Some(gate.plain_secret_refusal()));
+            }
             Some(s) => constant_time_eq(s.as_bytes(), given.as_bytes()),
             None => true,
         };
         if !ok {
             return Err(gate.credential_refusal());
         }
+        secret_held = true;
+    }
+    // 1b. The proof — the secret, shown without being sent.
+    if let Some(proof) = frame.proof {
+        let ok = match (configured, frame.challenge) {
+            (Some(s), Some(ch)) => crate::door::verify_proof(s, ch, proof),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if !ok {
+            return Err(refused_credential());
+        }
+        secret_held = true;
     }
     if configured.is_some()
-        && frame.secret.is_none()
+        && !secret_held
         && frame.run_token.is_none()
         && frame.principal.is_none()
     {
@@ -918,7 +997,7 @@ pub(crate) fn admit<G: Gate + ?Sized>(
     let principal = match frame.principal {
         Some(claim) => {
             if configured.is_some()
-                && frame.secret.is_none()
+                && !secret_held
                 && gate.principal_requires_secret(claim)
             {
                 return Err(refused_credential());
@@ -1034,6 +1113,12 @@ impl<P: Producer> Chassis<P> {
                     .get(crate::mcp::http::not_allowed)
                     .delete(crate::mcp::http::not_allowed),
             )
+            // **NO WEB PAGE MAY DRIVE THIS DOOR.** A browser sends `Origin` on
+            // every websocket upgrade and every cross-site POST, and a page
+            // that rebinds its own domain name to 127.0.0.1 sends that name as
+            // `Host`. Native clients send neither, so both are refused before
+            // any handler runs. See [`browser_refusal`].
+            .layer(axum::middleware::from_fn(refuse_browsers))
             .with_state(self)
     }
 
@@ -1069,6 +1154,47 @@ impl<P: Producer> Chassis<P> {
         });
         Ok((bound, handle))
     }
+}
+
+/// **Why a request is refused as a browser's**, or `None` for a native
+/// client: any `Origin` header at all (a web page, whatever its origin: one
+/// served from another loopback port is still a page the user only visited),
+/// or a `Host` that names a domain rather than `localhost` or an IP literal
+/// (DNS rebinding: a page whose own name now resolves to this machine).
+pub fn browser_refusal(headers: &axum::http::HeaderMap) -> Option<&'static str> {
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return Some("refused: a request carrying an Origin header comes from a web page, and no web page may use this door");
+    }
+    if let Some(h) = headers.get(axum::http::header::HOST) {
+        let host = h.to_str().unwrap_or("");
+        if !host_is_local_literal(host) {
+            return Some("refused: the Host header names a domain; this door answers only `localhost` or an IP address");
+        }
+    }
+    None
+}
+
+/// `localhost[:port]`, `<ipv4>[:port]`, `[<ipv6>][:port]`, or a single
+/// label with no dot (what hand-written probes send, `Host: x`; a page cannot
+/// rebind a name that is not in DNS). A dotted name that is not an IP address
+/// is refused.
+pub fn host_is_local_literal(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((n, _)) => n,
+            None => return false,
+        }
+    } else {
+        host.rsplit_once(':').map(|(n, _)| n).unwrap_or(host)
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok() || (!name.is_empty() && !name.contains('.'))
+}
+
+async fn refuse_browsers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if let Some(why) = browser_refusal(req.headers()) {
+        return (axum::http::StatusCode::FORBIDDEN, why).into_response();
+    }
+    next.run(req).await
 }
 
 /// Build the chassis router. The one-line form of [`Chassis::into_router`].
@@ -1196,6 +1322,12 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
 
     let secret = producer.secret();
     let mut authed = secret.is_none();
+    // **THE DOOR KEY'S CHALLENGE, ONE PER CONNECTION** ([`crate::door`]):
+    // offered only when there is a secret to prove and the producer takes a
+    // proof. A proof is checked against THIS nonce, so it cannot be replayed
+    // on another connection.
+    let challenge = (!authed && producer.door() != Door::Plain)
+        .then(crate::door::Challenge::fresh);
 
     {
         let id = producer.identity();
@@ -1214,6 +1346,11 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
             } else {
                 None
             },
+            challenge: challenge.clone(),
+            auth_methods: challenge.as_ref().map(|_| match producer.door() {
+                Door::Either => vec![crate::door::METHOD_PROOF.to_string(), crate::door::METHOD_KEY.to_string()],
+                _ => vec![crate::door::METHOD_PROOF.to_string()],
+            }),
         };
         if send(&mut tx, &welcome).await.is_err() {
             return;
@@ -1249,17 +1386,37 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                         // its own request id until one succeeds.
                         match frame {
                             ClientFrame::Chassis(ChassisMsg::Auth {
+                                method,
                                 secret: given,
+                                proof,
                                 consumer,
                                 run_token,
                                 principal,
                             }) => {
+                                // **VERSIONED**: a named method must be one
+                                // this door takes and match the credential
+                                // carried; otherwise refused like a wrong key.
+                                let method_ok = match method.as_deref() {
+                                    None => true,
+                                    Some(m) if m == crate::door::METHOD_PROOF => {
+                                        proof.is_some() && given.is_none() && challenge.is_some()
+                                    }
+                                    Some(m) if m == crate::door::METHOD_KEY => proof.is_none(),
+                                    Some(_) => false,
+                                };
                                 // The order of every check is [`admit`]'s.
-                                let verdict = admit(
+                                let verdict = if !method_ok {
+                                    Err(producer.credential_refusal().or_else(|| Some(Refusal::new(
+                                        envelope::codes::UNAUTHORIZED,
+                                        "unauthorized: this door does not take that auth method (see the welcome's `auth_methods`)",
+                                    ))))
+                                } else { admit(
                                     producer.as_ref(),
                                     secret.as_deref(),
                                     AuthFrame {
                                         secret: given.as_deref(),
+                                        proof: proof.as_ref(),
+                                        challenge: challenge.as_ref(),
                                         consumer: consumer.as_ref(),
                                         run_token: run_token.as_deref(),
                                         principal: principal.as_ref(),
@@ -1278,7 +1435,7 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                                          identity; reconnect to be someone else",
                                     ))),
                                     _ => Ok(id),
-                                });
+                                }) };
                                 let (ok, error) = match verdict {
                                     Ok(id) => {
                                         authed = true;
@@ -1293,7 +1450,16 @@ async fn drive<P: Producer>(socket: WebSocket, chassis: Chassis<P>, peer: Option
                                 // connection so a second `auth` frame returns
                                 // the same token rather than orphaning one.
                                 let bearer = ok.then(|| bearers.issue(conn_id));
-                                let ack = ChassisServerMsg::AuthAck { ok, bearer, error };
+                                // **THE DAEMON PROVES ITSELF BACK** to a client
+                                // that proved itself: bound to the client's
+                                // own nonce, so only a key holder can answer.
+                                let server_mac = match (ok, &proof, &challenge, &secret) {
+                                    (true, Some(p), Some(ch), Some(k)) => Some(
+                                        crate::door::server_mac(k, &ch.server_nonce, &p.client_nonce),
+                                    ),
+                                    _ => None,
+                                };
+                                let ack = ChassisServerMsg::AuthAck { ok, bearer, error, server_mac };
                                 if send(&mut tx, &ack).await.is_err() {
                                     break;
                                 }
@@ -2144,6 +2310,7 @@ mod handshake_tests {
         needs_secret: bool,
         consumer_needs_build: bool,
         own_refusal: bool,
+        door: Door,
         token_calls: AtomicUsize,
         principal_calls: AtomicUsize,
         consumer_calls: AtomicUsize,
@@ -2191,6 +2358,9 @@ mod handshake_tests {
             self.own_refusal
                 .then(|| Refusal::new(envelope::codes::UNAUTHORIZED, "fixed sentence"))
         }
+        fn door(&self) -> Door {
+            self.door
+        }
     }
 
     fn harness(token: &str) -> PrincipalClaim {
@@ -2208,6 +2378,8 @@ mod handshake_tests {
     ) -> AuthFrame<'f> {
         AuthFrame {
             secret,
+            proof: None,
+            challenge: None,
             consumer,
             run_token,
             principal,
@@ -2362,6 +2534,68 @@ mod handshake_tests {
             Err(Some(Refusal::new(envelope::codes::UNAUTHORIZED, CREDENTIALS_NOT_ACCEPTED)))
         );
         assert!(admit(&g, None, frame(None, Some(&c), None, None)).is_ok());
+    }
+
+    fn proved<'f>(
+        proof: &'f crate::door::Proof,
+        challenge: &'f crate::door::Challenge,
+        principal: Option<&'f PrincipalClaim>,
+    ) -> AuthFrame<'f> {
+        AuthFrame {
+            secret: None,
+            proof: Some(proof),
+            challenge: Some(challenge),
+            consumer: None,
+            run_token: None,
+            principal,
+        }
+    }
+
+    /// **THE DOOR KEY PROVED (v2).** A proof under the key admits; under
+    /// another key, or answering another connection's challenge, it is refused;
+    /// a proof on a door that offered no challenge cannot be checked and is
+    /// refused; and a proof stands in for the secret beside a principal.
+    #[test]
+    fn a_proof_admits_only_under_the_key_and_this_connections_challenge() {
+        use crate::door::{Answer, Challenge};
+        let g = Fake {
+            door: Door::Proof,
+            principal_ok: true,
+            needs_secret: true,
+            ..Fake::default()
+        };
+        let ch = Challenge::fresh();
+        let good = Answer::new("s3", &ch).unwrap();
+        assert_eq!(admit(&g, Some("s3"), proved(good.proof(), &ch, None)), Ok(ConnIdentity::default()));
+        let wrong = Answer::new("not-s3", &ch).unwrap();
+        assert_eq!(
+            admit(&g, Some("s3"), proved(wrong.proof(), &ch, None)),
+            Err(Some(Refusal::new(envelope::codes::UNAUTHORIZED, CREDENTIALS_NOT_ACCEPTED)))
+        );
+        let other_conn = Challenge::fresh();
+        assert!(admit(&g, Some("s3"), proved(good.proof(), &other_conn, None)).is_err());
+        let unchecked = AuthFrame { challenge: None, ..proved(good.proof(), &ch, None) };
+        assert!(admit(&g, Some("s3"), unchecked).is_err());
+        let p = harness("harness-ok");
+        let id = admit(&g, Some("s3"), proved(good.proof(), &ch, Some(&p))).unwrap();
+        assert!(id.principal.is_some());
+    }
+
+    /// **A PLAIN SECRET ON A PROOF DOOR IS REFUSED, RIGHT OR WRONG**, with
+    /// the producer's sentence; an `Either` door still takes it; a `Plain`
+    /// door is unchanged.
+    #[test]
+    fn a_plain_secret_is_refused_on_a_proof_door_and_taken_on_the_others() {
+        let proof_door = Fake { door: Door::Proof, ..Fake::default() };
+        for given in ["s3", "nope"] {
+            assert_eq!(
+                admit(&proof_door, Some("s3"), frame(Some(given), None, None, None)),
+                Err(Some(Refusal::new(envelope::codes::UNAUTHORIZED, PLAIN_SECRET_REFUSED)))
+            );
+        }
+        let either = Fake { door: Door::Either, ..Fake::default() };
+        assert!(admit(&either, Some("s3"), frame(Some("s3"), None, None, None)).is_ok());
+        assert!(admit(&Fake::default(), Some("s3"), frame(Some("s3"), None, None, None)).is_ok());
     }
 
     /// **THE SIGNATURE HELPER**: a token minted under the key verifies to its

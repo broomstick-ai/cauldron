@@ -99,6 +99,11 @@ pub mod health_check;
 /// **`/health` THAT CAN SAY NO** (R9.C6): a store-liveness heartbeat and the
 /// layer that answers `/health` 503 when it goes stale.
 pub mod liveness;
+pub mod daemon_link;
+pub mod door_key;
+pub mod local;
+pub mod local_fs;
+pub mod local_sandbox;
 /// **KC2: the ONE place that decides which `security` and which `claude` a
 /// process runs** — the real ones in production, never under test.
 pub mod keychain_program;
@@ -157,6 +162,36 @@ pub fn build_manager(config: Config) -> Result<ThreadManager> {
     build_manager_noticing(config, &|_| {})
 }
 
+/// **SEAL EVERY THREAD ON LOCAL INFERENCE BEFORE SERVING** (LM4 R5, L18i
+/// B2): a row an earlier build of this line stored with `account: "auto"` is
+/// rewritten with [`settings::ThreadSettings::stored_json`]'s seal, so no
+/// published daemon this store is taken back to can run it on a Claude
+/// account. Idempotent; never fails the boot.
+fn seal_local_threads(store: &Store) {
+    let rows = match store.list_threads(usize::MAX >> 1) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "sealing local threads: the thread list could not be read");
+            return;
+        }
+    };
+    let mut sealed = 0usize;
+    for r in rows {
+        let Ok(s) = settings::ThreadSettings::from_stored(&r.settings_json) else { continue };
+        let Ok(json) = s.stored_json() else { continue };
+        if json == r.settings_json || s.placement().resource != local::Resource::LocalInference {
+            continue;
+        }
+        match store.update_thread_settings(&r.id, &json, r.account.as_deref(), r.cwd.as_deref().unwrap_or(&s.cwd), r.model.as_deref().unwrap_or(&s.model)) {
+            Ok(()) => sealed += 1,
+            Err(e) => tracing::warn!(thread = %r.id, error = %e, "sealing a local thread failed"),
+        }
+    }
+    if sealed > 0 {
+        tracing::info!(sealed, "sealed threads on local inference so no older release can run them on a Claude account");
+    }
+}
+
 /// Boot-time WAL fold. Never fails the boot: a fold that
 /// cannot complete is logged and the daemon carries on exactly as before.
 fn boot_checkpoint(store: &Store) {
@@ -196,6 +231,7 @@ pub fn build_manager_noticing(config: Config, notice: &dyn Fn(&'static str)) -> 
     // the keeper (first tick at 300 s) never runs. Fold it here, off the
     // reactor, while nothing else holds a connection.
     boot_checkpoint(&store);
+    seal_local_threads(&store);
     let accounts_path = data_dir.join("accounts.toml");
     let mut registry = accounts::Registry::load(&accounts_path)?;
     // `registry.ensure_default()` USED TO RUN HERE, writing an `[accounts.default]`
@@ -377,6 +413,25 @@ pub async fn run_daemon(config: Config) -> Result<()> {
             tracing::error!(error = %e, daemon = server::DAEMON_NAME, "chassis server error");
         }
     });
+    // ── THE DOOR KEY: THE CHASSIS DOOR IS CLOSED BY DEFAULT ──────────────
+    //
+    // After the bind (a daemon that loses the port race writes nothing) and
+    // before the chassis exists (it reads the secret once). With no secret
+    // configured, the key file is read or minted and every client presents
+    // it; a key that cannot be made fails the boot rather than opening the
+    // door. See `crate::door_key`.
+    let mut config = config;
+    // This crate's own tests only (`test-seams`, never in a production
+    // build): `THREADS_DOOR_OPEN=1` serves the open door the tests were
+    // written against. A release binary has no way to open it.
+    let open_for_tests = cfg!(feature = "test-seams") && std::env::var("THREADS_DOOR_OPEN").as_deref() == Ok("1");
+    if config.configured_secret().is_none() && !open_for_tests {
+        let p = config.door_key_path()?;
+        let key = door_key::ensure(&p)
+            .map_err(|e| Error::Config(format!("the door key {}: {e}; refusing to serve an open door", p.display())))?;
+        tracing::info!(path = %p.display(), "door key: every client must present it");
+        config.door_key = Some(key);
+    }
     // Off the reactor: `Store::open` is synchronous SQLite and a migration can
     // hold it for a minute.
     let manager = {
@@ -436,6 +491,10 @@ pub async fn run_daemon(config: Config) -> Result<()> {
     // The drain door (R9.C7c) needs the manager after it moves into the server.
     let drain_door = spawn_drain_signals(manager.clone());
     let recovery_manager = manager.clone();
+    // the rollback marker says `running` from now until a clean stop.
+    let marker_manager = manager.clone();
+    marker_manager.write_local_stop_marker(false);
+    let mut local_sweep_store = manager.local_lane().map(|l| l.store().to_path_buf());
     // #30: logins a previous run prepared and never settled are held
     // again, so each is still judged and its parked copy never orphaned.
     {
@@ -564,6 +623,14 @@ pub async fn run_daemon(config: Config) -> Result<()> {
 
     let outcome = drain(&gate, SHUTDOWN_DRAIN_SECS).await;
     tracing::info!(outcome = %outcome, "drain complete");
+    // what a rollback to a daemon without local support would mistreat,
+    // recorded at the stop it would follow (one read, off the reactor).
+    let _ = tokio::task::spawn_blocking(move || marker_manager.write_local_stop_marker(true)).await;
+    // No local turn's process outlives the daemon: whatever the drain did not
+    // see end (a `nohup`, a double fork) is killed by its sandbox mark.
+    if let Some(store) = local_sweep_store.take() {
+        let _ = tokio::task::spawn_blocking(move || crate::local_sandbox::sweep_lane(&store)).await;
+    }
 
     // The serve task resolves once the last in-flight connection is done. Bound
     // it: a wedged connection must not hold the port open forever, because the

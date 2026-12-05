@@ -125,7 +125,7 @@
 
 use crate::error::{Error, Result};
 use serde_json::Value;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 /// The replacement. Lowercase on the operator's explicit instruction: *"we
@@ -462,13 +462,30 @@ pub fn scrub_line(line: &str) -> Option<String> {
 /// temp file at all. That is what makes a second run — and the third, and the
 /// pre-spawn run on every subsequent turn — free.
 pub fn scrub_transcript(path: &Path) -> Result<ScrubOutcome> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| Error::Config(format!("reading {}: {e}", path.display())))?;
+    // L13i P1: a local thread's transcript is in a turn-writable directory.
+    // Every component is walked without following a link, the file is opened
+    // non-blocking (a fifo fails at once) and only if regular and bounded, and
+    // the scrubbed copy is written as a new file in the SAME opened directory
+    // and renamed over the name (never through a link, never elsewhere).
+    let err = |e: String| Error::Config(format!("reading {}: {e}", path.display()));
+    let dir_path = path
+        .parent()
+        .ok_or_else(|| Error::Config(format!("{} has no parent directory", path.display())))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Config(format!("{} has no usable file name", path.display())))?
+        .to_string();
+    let dir = crate::local_fs::Dir::open(dir_path).map_err(err)?;
+    let (mut file, _) = dir.open_file(&name, SCRUB_MAX_BYTES).map_err(err)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| err(e.to_string()))?;
+    drop(file);
     let mut out = ScrubOutcome::default();
     // Line-in / line-out, so the count is preserved by construction.
     let mut lines: Vec<String> = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line.map_err(|e| Error::Config(format!("reading {}: {e}", path.display())))?;
+    for line in std::io::BufReader::new(&bytes[..]).lines() {
+        let line = line.map_err(|e| err(e.to_string()))?;
         out.lines += 1;
         match scrub_line(&line) {
             Some(new) => {
@@ -485,74 +502,38 @@ pub fn scrub_transcript(path: &Path) -> Result<ScrubOutcome> {
     // PRESERVE THE TRAILING-NEWLINE PROPERTY EXACTLY. `lines()` cannot tell
     // "…}\n" from "…}", and inventing a trailing newline is not cosmetic: a
     // transcript whose last line is a record Claude Code is still writing would
-    // have that record split in two by the next append. We only ever run before
-    // a spawn, when the file is quiescent, so this should never fire — which is
-    // exactly why it must not silently do the wrong thing when it does.
-    let ends_with_newline = last_byte_is_newline(path).unwrap_or(true);
+    // have that record split in two by the next append.
+    let ends_with_newline = bytes.last().is_none_or(|b| *b == b'\n');
 
-    let dir = path
-        .parent()
-        .ok_or_else(|| Error::Config(format!("{} has no parent directory", path.display())))?;
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "transcript".to_string());
-    let temp_prefix = format!(".{stem}.jsonl.scrub-");
-    // Sweep temps a crashed earlier scrub left behind. Inert (dot-prefixed,
-    // not `.jsonl`), and swept exactly when a scrub is proven to run again.
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&temp_prefix) {
-                let _ = std::fs::remove_file(entry.path());
-            }
+    // Sweep temps a crashed earlier scrub left behind (dot-prefixed, inert).
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "transcript".to_string());
+    let old_prefix = format!(".{stem}.jsonl.scrub-");
+    let new_prefix = format!(".{name}.daemon-");
+    for (entry, _) in dir.entries() {
+        if entry.starts_with(&old_prefix) || entry.starts_with(&new_prefix) {
+            dir.remove(&entry);
         }
     }
-    let temp = dir.join(format!(
-        "{temp_prefix}{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
 
-    let write = (|| -> std::io::Result<()> {
-        let f = std::fs::File::create(&temp)?;
-        let mut w = std::io::BufWriter::new(f);
-        let last = lines.len().saturating_sub(1);
-        for (i, line) in lines.iter().enumerate() {
-            w.write_all(line.as_bytes())?;
-            if i < last || ends_with_newline {
-                w.write_all(b"\n")?;
-            }
+    let mut content = Vec::with_capacity(bytes.len());
+    let last = lines.len().saturating_sub(1);
+    for (i, line) in lines.iter().enumerate() {
+        content.extend_from_slice(line.as_bytes());
+        if i < last || ends_with_newline {
+            content.push(b'\n');
         }
-        w.flush()?;
-        w.into_inner()
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-            .sync_all()
-    })();
-    if let Err(e) = write {
-        let _ = std::fs::remove_file(&temp);
-        return Err(Error::Config(format!(
-            "writing the scrubbed copy of {} to {}: {e} — the original is untouched",
-            path.display(),
-            temp.display()
-        )));
     }
-
-    std::fs::rename(&temp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        Error::Config(format!(
-            "activating the scrubbed {} (the original is untouched): {e}",
-            path.display()
-        ))
+    let max = content.len() as u64;
+    dir.replace_from(&name, &mut &content[..], max).map_err(|e| {
+        Error::Config(format!("writing the scrubbed {} (the original is untouched): {e}", path.display()))
     })?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
     out.rewritten = true;
     Ok(out)
 }
+
+/// The largest transcript the scrub reads into memory; a larger one is
+/// reported, not scrubbed (L13i: the read was unbounded).
+pub const SCRUB_MAX_BYTES: u64 = 1 << 30;
 
 /// **THE SPAWN-PATH ENTRY POINT.** Scrub the transcript a child is about to
 /// `--resume` from, and every SIDECAR subagent transcript beside it.
@@ -597,48 +578,41 @@ pub fn scrub_session(
     Ok(total)
 }
 
-/// Does the file's last byte end a line? `None` when it cannot be read (the
-/// caller then assumes yes, which is what Claude Code always writes).
-fn last_byte_is_newline(path: &Path) -> Option<bool> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len == 0 {
-        return Some(true);
-    }
-    f.seek(SeekFrom::Start(len - 1)).ok()?;
-    let mut b = [0u8; 1];
-    f.read_exact(&mut b).ok()?;
-    Some(b[0] == b'\n')
-}
-
 /// Every `.jsonl` under `<session>/subagents/`, recursively — Claude Code nests
 /// workflow runs (`subagents/workflows/<run>/journal.jsonl`) under the same
-/// root.
+/// root. Walked handle to handle, never through a link (L13i P1), at most
+/// [`crate::local_fs::MAX_DEPTH`] levels and [`crate::local_fs::MAX_ENTRIES`]
+/// entries.
 fn sidecar_transcripts(transcript: &Path) -> Vec<PathBuf> {
-    let (Some(parent), Some(stem)) = (transcript.parent(), transcript.file_stem()) else {
+    let (Some(parent), Some(stem)) = (transcript.parent(), transcript.file_stem().and_then(|s| s.to_str())) else {
         return Vec::new();
     };
-    let root = parent.join(stem).join("subagents");
+    let Ok(root) = crate::local_fs::Dir::open(parent).and_then(|d| d.sub(stem, false)).and_then(|d| d.sub("subagents", false)) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    collect_jsonl(&root, &mut out);
+    let mut left = crate::local_fs::MAX_ENTRIES;
+    collect_jsonl(&root, &parent.join(stem).join("subagents"), 0, &mut left, &mut out);
     out.sort();
     out
 }
 
-fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn collect_jsonl(dir: &crate::local_fs::Dir, path: &Path, depth: usize, left: &mut usize, out: &mut Vec<PathBuf>) {
+    if depth > crate::local_fs::MAX_DEPTH {
         return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => collect_jsonl(&path, out),
-            Ok(t) if t.is_file() => {
-                if path.extension().is_some_and(|e| e == "jsonl") {
-                    out.push(path);
+    }
+    for (name, kind) in dir.entries() {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
+        match kind {
+            crate::local_fs::Kind::Dir => {
+                if let Ok(sub) = dir.sub(&name, false) {
+                    collect_jsonl(&sub, &path.join(&name), depth + 1, left, out);
                 }
             }
+            crate::local_fs::Kind::File(_) if name.ends_with(".jsonl") => out.push(path.join(&name)),
             _ => {}
         }
     }

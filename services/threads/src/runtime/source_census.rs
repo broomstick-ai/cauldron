@@ -80,7 +80,7 @@ impl ThreadManager {
 
         let (path, exists, store_error) = match row.account.as_deref() {
             None => (None, false, Some("the thread has no recorded account".to_string())),
-            Some(account) => match self.transcript_store_of(account) {
+            Some(account) => match self.transcript_store_of(account, &row.id) {
                 Err(e) => (None, false, Some(e.to_string())),
                 Ok(store) => match crate::accounts::transcript_home() {
                     None => (None, false, Some("HOME is not set: no transcript store".to_string())),

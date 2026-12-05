@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 const SERVICE: &str = "inference";
 
 const USAGE: &str = "\
-cauldron inference — local models, on demand, on this machine
+cauldron inference — local inference on this machine: its models, on demand
 
     cauldron inference models add <name> <path> [--context <tokens>] [--env <env>]
         Register a .gguf model file you placed on this machine under <name> (a lower-case
@@ -301,6 +301,56 @@ fn runtime_here(cfg: &Config) -> std::result::Result<(PathBuf, u64), String> {
     }
 }
 
+/// **The `claude` CLI a local thread runs** (Claude Code; no login needed):
+/// `claude_bin` in this environment's threads `config.toml` when it names
+/// one, else `claude` on this PATH. `Ok("<version> at <path>")` or why not.
+/// It is asked `--version` only, with no credential in its environment and
+/// its endpoint pointed at a closed loopback port, so nothing is sent
+/// anywhere.
+pub fn claude_cli_here(e: &Environment) -> Result<String, String> {
+    let configured = crate::local_guard::threads_env(e)
+        .ok()
+        .and_then(|v| v.into_iter().find(|(k, _)| k == "THREADS_HOME").map(|(_, h)| PathBuf::from(h).join("config.toml")))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("claude_bin").and_then(|v| v.as_str()).map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    // Under test the real Claude Code CLI is never run, `--version`
+    // included: the resolver hands back a path that does not exist.
+    let bin = crate::keychain::keychain_program::claude_program(configured.as_deref().unwrap_or("claude"));
+    let path = if bin.contains('/') {
+        PathBuf::from(&bin)
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).map(|d| d.join(&bin)).find(|c| c.is_file()))
+            .ok_or_else(|| "`claude` is not on PATH".to_string())?
+    };
+    if !path.is_file() {
+        return Err(format!("{} does not exist", path.display()));
+    }
+    let mut cmd = std::process::Command::new(&path);
+    cmd.arg("--version").env_clear();
+    for k in ["PATH", "HOME", "TMPDIR", "LANG"] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    let out = cmd
+        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("DISABLE_TELEMETRY", "1")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("{} --version could not be run: {err}", path.display()))?;
+    let line = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
+    if !out.status.success() || line.is_empty() {
+        return Err(format!("{} --version did not answer ({})", path.display(), out.status));
+    }
+    Ok(format!("{line} at {}", path.display()))
+}
+
 /// **What is still missing before a local model can answer**, in plain
 /// sentences, each with what to do: the service, `llama-server`, a model,
 /// and the memory budget. `live` is the running service's own STATUS.
@@ -340,6 +390,11 @@ fn missing(e: &Environment, cfg: &Config, reg: &Registry, live: Option<&Value>) 
             ));
         }
     }
+    if let Err(why) = claude_cli_here(e) {
+        out.push(format!(
+            "No `claude` CLI for local threads ({why}): install Claude Code so `claude` is on the PATH the threads service runs with (or set `claude_bin` in its config.toml). No Claude account or login is needed."
+        ));
+    }
     if let Some(mem) = machine_memory() {
         if budget > mem {
             out.push(format!(
@@ -351,6 +406,14 @@ fn missing(e: &Environment, cfg: &Config, reg: &Registry, live: Option<&Value>) 
         }
     }
     out
+}
+
+/// `claude_cli` in `status`: `{found, version}` or `{found: false, why}`.
+fn cli_json(e: &Environment) -> Value {
+    match claude_cli_here(e) {
+        Ok(v) => json!({"found": true, "version": v, "needed_for": "local threads (no login needed)"}),
+        Err(why) => json!({"found": false, "why": why, "needed_for": "local threads (no login needed)"}),
+    }
 }
 
 fn say_missing(m: &[String]) {
@@ -373,6 +436,7 @@ fn status(args: &[String]) -> Result<i32> {
             let m = missing(&e, &cfg, &reg, Some(&v));
             if let Some(o) = v.as_object_mut() {
                 o.insert("missing".into(), json!(m));
+                o.insert("claude_cli".into(), cli_json(&e));
             }
             print(&v)?;
             say_missing(&m);
@@ -390,6 +454,7 @@ fn status(args: &[String]) -> Result<i32> {
                 "registered": reg.models.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
                 "runtime_on_this_path": rt,
                 "settings": {"memory_budget": memory::gib(cfg.memory_budget_bytes), "idle_seconds": cfg.idle_seconds, "context": cfg.context, "llama_server": cfg.llama_server},
+                "claude_cli": cli_json(&e),
                 "missing": m,
             }))?;
             eprintln!("cauldron inference: {why}.");

@@ -8,8 +8,8 @@
 //! file fires it, in a CHILD process (the abort would otherwise take this
 //! whole test binary with it):
 //!
-//! * RED arm — the child calls the real path (`collect_slot_reports`, which
-//!   reads the machine-default store) with NO fixture: it must die by SIGABRT
+//! * RED arm — the child calls the real path (`collect_slot_reports` over one
+//!   slot, whose store it reads) with NO fixture: it must die by SIGABRT
 //!   with the tripwire line on stderr.
 //! * OPPOSED arm — the same child, same call, WITH the fixture installed: it
 //!   must exit 0, and the fixture must have been asked (so the green is not a
@@ -64,6 +64,7 @@ fn child() {
     }
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
+    one_slot(data.path());
     let reports = collect_slot_reports(&Registry::default(), data.path(), home.path(), 0, 7.0);
     // Reached only when the tripwire did not fire.
     let n = FIXTURE_READS.load(Ordering::SeqCst);
@@ -143,8 +144,17 @@ fn the_shared_helper_is_a_fixture() {
     keychain::install();
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
+    one_slot(data.path());
     let reports = collect_slot_reports(&Registry::default(), data.path(), home.path(), 0, 7.0);
-    assert!(!reports.is_empty(), "the machine default is always reported");
+    assert!(!reports.is_empty(), "a slot is reported");
+}
+
+/// One account slot on disk. A daemon with NO Claude account reads no
+/// keychain item at all (not even the machine default's), so a read the
+/// tripwire can catch needs a slot to read.
+fn one_slot(data: &std::path::Path) {
+    std::fs::create_dir_all(data.join("accounts").join("aa")).unwrap();
+    std::fs::write(data.join("accounts").join("aa").join(".claude.json"), "{}").unwrap();
 }
 
 // ---------------------------------------------------------------------------

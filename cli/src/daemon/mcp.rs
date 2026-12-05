@@ -57,17 +57,28 @@ fn answer(tools: &ToolHost, c: &mut Conn<'_>, verb: &str, rest: &str) -> Result<
     Ok(())
 }
 
+/// `MCP_CALL` and `MCP_SLEEP` without the seam key: a refusal in the wire's
+/// own shape, and nothing woken or run.
+fn refuse_unkeyed(c: &mut Conn<'_>, verb: &str) -> Result<()> {
+    let v = serde_json::json!({"refused": {"code": "unauthorized", "message": format!(
+        "`{verb}` needs this supervisor's key (data/<env>/{}) as its first word", env::door_keys::SUPERVISOR_FILE)}});
+    c.line(&v.to_string())?;
+    Ok(())
+}
+
 impl Daemon {
     pub(super) fn v_mcp_tools(&self, c: &mut Conn<'_>, rest: &str) -> Result<()> {
         answer(&self.tools, c, wire::TOOLS, rest)
     }
     pub(super) fn v_mcp_call(&self, c: &mut Conn<'_>, rest: &str) -> Result<()> {
+        let Some(rest) = self.keyed(rest) else { return refuse_unkeyed(c, wire::CALL) };
         answer(&self.tools, c, wire::CALL, rest)
     }
     pub(super) fn v_mcp_status(&self, c: &mut Conn<'_>, rest: &str) -> Result<()> {
         answer(&self.tools, c, wire::STATUS, rest)
     }
     pub(super) fn v_mcp_sleep(&self, c: &mut Conn<'_>, rest: &str) -> Result<()> {
+        let Some(rest) = self.keyed(rest) else { return refuse_unkeyed(c, wire::SLEEP) };
         answer(&self.tools, c, wire::SLEEP, rest)
     }
 }
@@ -93,6 +104,8 @@ mod tests {
         }
     }
 
+    const KEY: &str = "test-supervisor-key";
+
     fn daemon_with(host: ToolHost) -> Daemon {
         let tmp = std::env::temp_dir();
         Daemon {
@@ -113,6 +126,7 @@ mod tests {
             children: Arc::new(Mutex::new(BTreeMap::new())),
             asks: Arc::new(Mutex::new(Vec::new())),
             tools: Arc::new(host),
+            key: KEY.into(),
         }
     }
 
@@ -146,10 +160,15 @@ mod tests {
         .unwrap();
         let d = daemon_with(ToolHost::new(vec![decl]).unwrap());
         assert_eq!(ask(&d, "MCP_STATUS", "")["awake"], serde_json::Value::Null);
+        // Without the key nothing is woken.
         let r = ask(&d, "MCP_CALL", r#"{"tool":"alpha_echo","arguments":{}}"#);
+        assert_eq!(r["refused"]["code"], "unauthorized", "{r}");
+        assert_eq!(ask(&d, "MCP_STATUS", "")["awake"], serde_json::Value::Null);
+        let r = ask(&d, "MCP_CALL", &format!(r#"{KEY} {{"tool":"alpha_echo","arguments":{{}}}}"#));
         assert_eq!(r["ok"]["structuredContent"]["served_by"], "alpha", "{r}");
         let st = ask(&d, "MCP_STATUS", "");
         assert_eq!(st["awake"]["server"], "alpha", "{st}");
-        assert_eq!(ask(&d, "MCP_SLEEP", "")["slept"], "alpha");
+        assert_eq!(ask(&d, "MCP_SLEEP", "")["refused"]["code"], "unauthorized");
+        assert_eq!(ask(&d, "MCP_SLEEP", KEY)["slept"], "alpha");
     }
 }

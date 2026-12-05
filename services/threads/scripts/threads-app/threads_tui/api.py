@@ -28,13 +28,23 @@ says so. See `threads_tui.drag`, obligation 2.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import __version__, caps, endpoint
+
+
+def _door_mac(key: str, side: str, server_nonce: str, client_nonce: str) -> str:
+    """HMAC-SHA256(key, "cauldron-door-v2 <side>|" + server_nonce + "|" + client_nonce), hex.
+    The key is the secret's UTF-8 bytes, exactly as `shapewire::door` uses it."""
+    msg = f"cauldron-door-v2 {side}|{server_nonce}|{client_nonce}".encode()
+    return hmac.new(key.encode(), msg, hashlib.sha256).hexdigest()
 
 # Imported, NOT redefined. An earlier draft declared a second `LinkState` here
 # as well as in link.py; the two compared unequal under `is`, so a connection
@@ -277,17 +287,52 @@ class Api:
         self.boot_id = boot_id
         self.daemon_version = welcome.get("daemon_version")
 
-        if welcome.get("auth_required"):
-            _, _, secret = endpoint.daemon_endpoint()
+        # THE DOOR KEY IS PROVED, NEVER SENT (challenge-response v2, the same
+        # exchange as `shapewire::door`): the welcome carries a challenge, this
+        # board answers with an HMAC, and the daemon proves it holds the key
+        # back before anything else is sent.
+        _, _, secret = endpoint.daemon_endpoint()
+        if not welcome.get("auth_required"):
+            if secret:
+                raise DaemonUnavailable(
+                    "the listener says it needs no door key, but this board holds one; "
+                    "refusing to use it, and nothing was sent (a keyless daemon is older than this "
+                    "board, 0.1.17 for one: roll the whole bundle back together)"
+                )
+        else:
             if not secret:
                 raise DaemonUnavailable(
                     "the daemon requires a shared secret; set THREADS_SECRET "
                     "(or `secret` in the threads config) and relaunch"
                 )
-            await ws.send(json.dumps({"type": "auth", "secret": secret}))
+            challenge = welcome.get("challenge") or {}
+            server_nonce = challenge.get("server_nonce") or ""
+            methods = welcome.get("auth_methods")
+            if (
+                (isinstance(methods, list) and "proof-v2" not in methods)
+                or challenge.get("v") != 2
+                or challenge.get("alg") != "hmac-sha256"
+                or len(server_nonce) != 64
+            ):
+                raise DaemonUnavailable(
+                    "the listener asked for the door key in plain form and offered no v2 "
+                    "challenge; this board never sends the key itself, so nothing was sent"
+                )
+            client_nonce = secrets.token_hex(32)
+            await ws.send(json.dumps({"type": "auth", "method": "proof-v2", "proof": {
+                "v": 2,
+                "client_nonce": client_nonce,
+                "mac": _door_mac(secret, "client", server_nonce, client_nonce),
+            }}))
             ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             if ack.get("type") != "auth_ack" or not ack.get("ok"):
-                raise DaemonUnavailable("the daemon rejected the shared secret")
+                why = (ack.get("error") or {}).get("message") or "credentials not accepted"
+                raise DaemonUnavailable(f"the daemon refused the door key proof: {why}")
+            want = _door_mac(secret, "server", server_nonce, client_nonce)
+            if not hmac.compare_digest(str(ack.get("server_mac") or ""), want):
+                raise DaemonUnavailable(
+                    "the listener could not prove it holds the door key; nothing was sent"
+                )
 
         # **NO `{"type": "subscribe"}` IS SENT, AND NONE MAY BE.** That frame
         # is the legacy FIREHOSE subscribe, and this board sent one here for one

@@ -242,6 +242,10 @@ pub enum ThreadEvent {
         api_key_source: Option<String>,
         #[serde(default)]
         agents: Value,
+        /// **WHERE THIS SESSION RAN** (LM4): `"local_inference"` for a turn on
+        /// local inference, absent otherwise; `model` is the model's own name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
     },
     /// A compaction happened (`system/compact_boundary`). Beyond CCW's shape,
     /// carries the pre-compaction message-id RANGE (§12: "so an agent can

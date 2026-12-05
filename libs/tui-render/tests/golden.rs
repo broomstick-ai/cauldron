@@ -206,6 +206,7 @@ fn msg(sender: Sender, id: &str, h: u32, m: u32, text: &str) -> Block {
         text: text.into(),
         note: None,
         meta: Vec::new(),
+        model: None,
         key: None,
         expandable: false,
         open: false,
@@ -417,6 +418,7 @@ fn vs(link: LinkState) -> ViewState {
             warnings: Known::Unknown,
             warning_errors: Known::Unknown,
             activity: None,
+            model: None,
         },
         mode: Mode::Thread(Region::Composer),
         projects: ProjectList::default(),
@@ -1387,6 +1389,7 @@ fn a_user_messages_metadata_is_hidden_until_the_block_is_opened() {
             text: "what I said".into(),
             note: None,
             meta: meta.clone(),
+            model: None,
             key: None,
             expandable: true,
             open,
@@ -2797,6 +2800,7 @@ fn a_message_with_no_timestamp_says_so_rather_than_using_its_arrival_time() {
         text: "no timestamp came with this".into(),
         note: None,
         meta: Vec::new(),
+        model: None,
         key: None,
         expandable: false,
         open: false,
@@ -6703,4 +6707,82 @@ fn the_theme_switches_every_style() {
     let other = std::thread::spawn(palette::theme).join().unwrap();
     assert_eq!(other, palette::Theme::Dark, "another thread draws in its own theme");
     palette::set_theme(palette::Theme::Dark);
+}
+
+/// **A LOCAL THREAD'S REPLIES ARE HEADED BY ITS LOCAL MODEL, NOT `claude`**.
+/// A Claude model, or no model at all, still reads `claude`.
+#[test]
+fn a_local_threads_run_header_names_the_local_model() {
+    let mut v = vs(LinkState::Connected);
+    v.blocks = vec![Block::Message {
+        id: BlockId::default(),
+        sender: Sender::Assistant,
+        ts: None,
+        text: "a local answer".into(),
+        note: None,
+        meta: Vec::new(),
+        model: None,
+        key: None,
+        expandable: false,
+        open: false,
+    }];
+    for (model, want) in [(Some("local:qwen"), "qwen · local inference · "), (Some("opus"), "claude · "), (None, "claude · ")] {
+        v.header.model = model.map(str::to_string);
+        let lines = text(&v, W, H);
+        let header = lines
+            .iter()
+            .find(|l| l.contains("? · ?"))
+            .unwrap_or_else(|| panic!("no run header for {model:?}: {lines:#?}"));
+        assert!(header.trim_start().starts_with(want), "{model:?}: {header:?}");
+    }
+}
+
+/// **A LOCAL THREAD'S ROW SAYS `local`, AND KEEPS SAYING IT WHEN NARROW**
+///: the tag is rank 0 in the row's tail. Claude rows carry no tag.
+#[test]
+fn a_local_thread_row_carries_a_local_tag_at_every_width() {
+    let mut v = list_vs();
+    v.list.rows[0].model = "local:qwen".into();
+    for w in [W, 60] {
+        let lines = text(&v, w, H);
+        let local = lines.iter().find(|l| l.contains("rebuild the index")).expect("the local row");
+        assert!(local.contains(" local inference "), "w={w}: {local:?}");
+        let tagged = lines.iter().filter(|l| l.contains(" local inference ")).count();
+        assert_eq!(tagged, 1, "w={w}: only the local row is tagged: {lines:#?}");
+    }
+}
+
+/// **EACH REPLY IS NAMED BY ITS OWN TURN'S MODEL**. On a thread
+/// now on `local:qwen`, an earlier Claude reply's header read `local:qwen`.
+/// Now a reply carrying its turn's model is named by it: the earlier Sonnet
+/// reply says `claude`, the local one `local:qwen`, and two adjacent replies
+/// from different speakers get a header each. A reply with no turn model
+/// falls back to the thread's model, as before.
+#[test]
+fn each_reply_is_named_by_its_own_turns_model() {
+    let reply = |text: &str, model: Option<&str>| Block::Message {
+        id: BlockId::default(),
+        sender: Sender::Assistant,
+        ts: None,
+        text: text.into(),
+        note: None,
+        meta: Vec::new(),
+        model: model.map(str::to_string),
+        key: None,
+        expandable: false,
+        open: false,
+    };
+    let mut v = vs(LinkState::Connected);
+    v.header.model = Some("local:qwen".into());
+    v.blocks = vec![
+        reply("an earlier sonnet answer", Some("claude-sonnet-4-5")),
+        reply("a local answer", Some("local:qwen")),
+        reply("a reply whose init fell off the tail", None),
+    ];
+    let lines = text(&v, W, H);
+    let headers: Vec<String> =
+        lines.iter().filter(|l| l.contains("? · ?")).map(|l| l.trim_start().to_string()).collect();
+    assert_eq!(headers.len(), 2, "a change of speaker must open a header; the last reply groups: {lines:#?}");
+    assert!(headers[0].starts_with("claude · "), "the past Claude reply: {headers:?}");
+    assert!(headers[1].starts_with("qwen · local inference · "), "the local reply: {headers:?}");
 }

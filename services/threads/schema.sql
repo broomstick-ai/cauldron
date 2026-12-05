@@ -61,7 +61,15 @@ CREATE TABLE IF NOT EXISTS threads (
     -- append that calls it was a `user_message` — see `ThreadEvent::is_user_message`.
     -- Databases created before this column get it from `MIGRATIONS` and are
     -- BACKFILLED once by `Store::backfill_last_user_input_at`.
-    last_user_input_at TEXT
+    last_user_input_at TEXT,
+    -- **THE CLAUDE ACCOUNT A THREAD RETURNS TO** (local inference). Written when
+    -- a thread's model moves onto a local model (`account` becomes `local`), and
+    -- read when it moves back to a Claude model, so a pass through a local model
+    -- never re-places a thread on another account. NULL = never left the pool.
+    claude_account TEXT,
+    -- **THE CLAUDE MODEL IT RAN BEFORE**, written with the move onto a
+    -- local model, read by `threads local-threads --to-claude`.
+    claude_model TEXT
 );
 
 -- The ledger: every persisted ThreadEvent, densely sequenced per thread.
@@ -164,7 +172,12 @@ CREATE TABLE IF NOT EXISTS retries (
     -- login it is piling up behind. NULL for rows written before the column
     -- existed; `recover` backfills those at boot.
     account          TEXT,
-    created_at       TEXT NOT NULL
+    created_at       TEXT NOT NULL,
+    -- **THE MODEL THE FAILED TURN RAN ON**: a prompt sent on a local
+    -- turn is retried locally or failed, never on Claude, and a prompt waiting
+    -- for a Claude account is not run by a local model. NULL = written by a
+    -- daemon that did not record it (treated as the thread's current lane).
+    lane_model       TEXT
 );
 
 -- **THE DELIVERY'S OWN CLOCK — two BIRTH instants, never a deadline.**
@@ -216,7 +229,12 @@ CREATE TABLE IF NOT EXISTS running_turns (
     message_ids_json TEXT,
     -- Which attempt this is, so a teardown's retry row continues the ladder
     -- rather than restarting it at 1 and re-buying the whole ceiling.
-    attempt          INTEGER NOT NULL DEFAULT 1
+    attempt          INTEGER NOT NULL DEFAULT 1,
+    -- **THE LANE THIS EXECUTION WAS SPAWNED IN** (local inference): JSON
+    -- `{"cookie","model","local","account"}`, written right after the row. Read
+    -- back only when its `cookie` equals `spawn_cookie`, so a row an older
+    -- daemon re-wrote (it never touches this column) is never misread.
+    lane_json        TEXT
 );
 
 -- Tracked per-account limit state (multi-account scaffolding, §10). Updated
@@ -696,7 +714,9 @@ CREATE TABLE IF NOT EXISTS parked_turns (
     attempt          INTEGER NOT NULL DEFAULT 1,
     reason           TEXT NOT NULL,
     budget_key       TEXT,
-    parked_at        TEXT NOT NULL
+    parked_at        TEXT NOT NULL,
+    -- as `retries.lane_model`.
+    lane_model       TEXT
 );
 
 -- Which accounts a thread has actually ESTABLISHED A CONVERSATION on (round-7

@@ -212,6 +212,13 @@ health = "http://[::1]:${CAULDRON_HOSTED_PORT}/health"
 # is and has been since 2026-10-07.
 THREADS_HOME = "${CAULDRON_SERVICE_DATA_DIR}/store"
 
+# THE DOOR KEY. The chassis door answers only a client that presents this
+# key (minted at the first start, 0600 in a 0700 directory, kept across
+# restarts), beside the mcp and inference doors' secrets in
+# `data/<env>/<service>/door.secret`. The faces, the ripples service and the
+# daemon's own command line read it from here.
+THREADS_DOOR_SECRET = "${CAULDRON_SERVICE_DATA_DIR}/door.secret"
+
 # THE PORT, PER ENVIRONMENT. `${CAULDRON_HOSTED_PORT}` is the port half of
 # this environment's effective hosted address: `[services.threads] addr` in
 # `data/<env>/env.toml` when set, else `[launch] addr` above. Without this

@@ -537,12 +537,28 @@ pub enum ChassisMsg {
     /// * `principal` — a harness-class claim ([`PrincipalClaim`]), verified by
     ///   the producer (`server::Producer::verify_principal`).
     ///
-    /// A frame with NONE of `secret`, `run_token`, `principal` carries no
-    /// credential and is [`ClientFrame::Invalid`] at [`classify`] — as a frame
-    /// with no `secret` was before these fields existed.
+    /// * `proof` — the door key PROVED rather than sent ([`crate::door`]):
+    ///   an HMAC over the welcome's `challenge` and a client nonce. Stands in
+    ///   for `secret` everywhere the gate asks for the secret. A producer on
+    ///   [`crate::door::Challenge`]'s v2 (`server::Door::Proof`) refuses a
+    ///   plain `secret`.
+    ///
+    /// A frame with NONE of `secret`, `proof`, `run_token`, `principal` carries
+    /// no credential and is [`ClientFrame::Invalid`] at [`classify`] — as a
+    /// frame with no `secret` was before these fields existed.
     Auth {
+        /// **VERSIONED: WHICH METHOD THIS FRAME AUTHENTICATES BY** — one the
+        /// welcome's `auth_methods` lists: [`crate::door::METHOD_KEY`] (the
+        /// `secret` itself) or [`crate::door::METHOD_PROOF`] (`proof`).
+        /// Absent: the method is read off the fields (the form before
+        /// methods were named). A method the door does not take is refused
+        /// like a wrong key.
+        #[serde(default)]
+        method: Option<String>,
         #[serde(default)]
         secret: Option<String>,
+        #[serde(default)]
+        proof: Option<crate::door::Proof>,
         #[serde(default)]
         consumer: Option<Value>,
         #[serde(default)]
@@ -566,13 +582,17 @@ impl std::fmt::Debug for ChassisMsg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ChassisMsg::Auth {
+                method,
                 secret,
+                proof,
                 consumer,
                 run_token,
                 principal,
             } => f
                 .debug_struct("Auth")
+                .field("method", method)
                 .field("secret", &secret.as_ref().map(|_| REDACTED))
+                .field("proof", proof)
                 .field("consumer", consumer)
                 .field("run_token", &run_token.as_ref().map(|_| REDACTED))
                 .field("principal", principal)
@@ -699,8 +719,8 @@ impl From<Refusal> for AuthError {
 
 /// The sentence a credential-less `auth` frame is refused with.
 pub const AUTH_NO_CREDENTIAL: &str =
-    "invalid frame: an `auth` frame must carry a credential — `secret`, `run_token` or \
-     `principal`";
+    "invalid frame: an `auth` frame must carry a credential — `proof`, `secret`, `run_token` \
+     or `principal`";
 
 /// What one client text frame turned out to be.
 #[derive(Debug)]
@@ -742,6 +762,7 @@ pub fn classify(text: &str) -> ClientFrame {
             // and unauthenticated exactly as before (R4.S1 spec §3.7).
             Ok(ChassisMsg::Auth {
                 secret: None,
+                proof: None,
                 run_token: None,
                 principal: None,
                 ..
@@ -778,6 +799,18 @@ pub enum ChassisServerMsg {
         /// thing the secret exists to prevent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bearer: Option<Bearer>,
+        /// **THE DOOR KEY'S CHALLENGE** ([`crate::door`]), present iff
+        /// `auth_required` and the producer asks for a proof
+        /// (`server::Door::Proof` / `Either`). Absent otherwise, so a producer
+        /// that has not opted in sends the welcome it always sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge: Option<crate::door::Challenge>,
+        /// **THE AUTH METHODS THIS DOOR TAKES** (versioned; see
+        /// [`ChassisMsg::Auth`]'s `method`), present iff `challenge` is: a
+        /// client sends an `auth` frame only by a method listed here, and
+        /// holds its key back from a door that lists none it knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_methods: Option<Vec<String>>,
     },
     /// Answers an `auth` frame.
     AuthAck {
@@ -792,6 +825,12 @@ pub enum ChassisServerMsg {
         /// "ok":false}`. Never present when `ok`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<AuthError>,
+        /// **THE DAEMON'S PROOF THAT IT HOLDS THE KEY TOO** — present iff `ok`
+        /// and the client authenticated with a `proof`
+        /// ([`crate::door::server_mac`]). A client checks it before it sends
+        /// any request or trusts any response.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_mac: Option<String>,
     },
     /// Answers a `request.id`.
     Response { correlate: String, outcome: Outcome },
@@ -1221,6 +1260,8 @@ mod tests {
             boot_id: "194b96ba".into(),
             auth_required: false,
             bearer: Some(Bearer::from_token("deadbeef")),
+            challenge: None,
+            auth_methods: None,
         };
         assert_eq!(
             serde_json::to_string(&open).unwrap(),
@@ -1237,6 +1278,8 @@ mod tests {
             boot_id: "194b96ba".into(),
             auth_required: true,
             bearer: None,
+            challenge: None,
+            auth_methods: None,
         };
         assert_eq!(
             serde_json::to_string(&gated).unwrap(),
@@ -1253,6 +1296,7 @@ mod tests {
                 ok: true,
                 bearer: Some(Bearer::from_token("deadbeef")),
                 error: None,
+                server_mac: None,
             })
             .unwrap(),
             r#"{"type":"auth_ack","ok":true,"bearer":"deadbeef"}"#
@@ -1262,6 +1306,7 @@ mod tests {
                 ok: false,
                 bearer: None,
                 error: None,
+                server_mac: None,
             })
             .unwrap(),
             r#"{"type":"auth_ack","ok":false}"#
@@ -1295,14 +1340,32 @@ mod tests {
         match classify(r#"{"type":"auth","secret":"s"}"#) {
             ClientFrame::Chassis(ChassisMsg::Auth {
                 secret,
+                proof,
                 consumer,
                 run_token,
                 principal,
+                method,
             }) => {
                 assert_eq!(secret.as_deref(), Some("s"));
+                assert!(method.is_none(), "the form before methods were named");
+                assert!(proof.is_none());
                 assert!(consumer.is_none() && run_token.is_none() && principal.is_none());
             }
             other => panic!("the legacy frame must parse as before: {other:?}"),
+        }
+        // A v2 proof is a credential on its own.
+        match classify(r#"{"type":"auth","proof":{"v":2,"client_nonce":"ab","mac":"cd"}}"#) {
+            ClientFrame::Chassis(ChassisMsg::Auth { secret: None, proof: Some(p), .. }) => {
+                assert_eq!(p.client_nonce, "ab");
+                assert_eq!(p.mac, "cd");
+            }
+            other => panic!("a proof frame must parse: {other:?}"),
+        }
+        match classify(r#"{"type":"auth","method":"proof-v2","proof":{"v":2,"client_nonce":"ab","mac":"cd"}}"#) {
+            ClientFrame::Chassis(ChassisMsg::Auth { method: Some(m), proof: Some(_), .. }) => {
+                assert_eq!(m, crate::door::METHOD_PROOF)
+            }
+            other => panic!("a frame naming its method must parse: {other:?}"),
         }
         match classify(
             r#"{"type":"auth","consumer":{"name":"pen","shape_version":"1","build":"abc"},"run_token":"rt1.aa.bb"}"#,
@@ -1447,6 +1510,7 @@ mod tests {
                     codes::UNAUTHORIZED,
                     "unauthorized: credentials not accepted"
                 ))),
+                server_mac: None,
             })
             .unwrap(),
             r#"{"type":"auth_ack","ok":false,"error":{"code":"unauthorized","message":"unauthorized: credentials not accepted"}}"#
@@ -1456,6 +1520,7 @@ mod tests {
                 ok: false,
                 bearer: None,
                 error: None,
+                server_mac: None,
             })
             .unwrap(),
             r#"{"type":"auth_ack","ok":false}"#

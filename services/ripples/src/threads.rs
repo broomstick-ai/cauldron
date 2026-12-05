@@ -34,7 +34,8 @@
 //!
 //! 1. the server's `welcome`; when it says `auth_required`, an `auth` frame
 //!    with the threads secret (`$THREADS_SECRET`, else `secret` in
-//!    `$THREADS_HOME/config.toml` or `~/.threads/config.toml`);
+//!    `$THREADS_HOME/config.toml` or `~/.threads/config.toml`, else the door
+//!    key the threads daemon minted, `data/<env>/threads/door.secret`);
 //! 2. `threads/create` with the settings above, the run's private scratch
 //!    directory as the working directory, and a budget key when
 //!    `$CAULDRON_RIPPLES_BUDGET_KEY` names one (else threads' default key);
@@ -127,6 +128,9 @@ pub struct Threads {
     /// `host:port` of the threads chassis.
     pub addr: String,
     secret: Option<String>,
+    /// The threads daemon's door key file, read at each connection when no
+    /// secret is set (`env::door_keys::threads_key_path`).
+    key_path: Option<std::path::PathBuf>,
     budget_key: Option<String>,
     timeout: Duration,
 }
@@ -192,16 +196,24 @@ pub fn settings(cwd: &str, model: &str, max_output_tokens: u32, budget_key: Opti
 impl Threads {
     /// A backend at `addr` (`host:port`).
     pub fn new(addr: &str, secret: Option<String>, budget_key: Option<String>, timeout: Duration) -> Threads {
-        Threads { addr: addr.to_string(), secret, budget_key, timeout }
+        Threads { addr: addr.to_string(), secret, key_path: None, budget_key, timeout }
     }
 
     pub fn from_env(e: &env::Environment) -> Result<Threads> {
         Ok(Threads {
             addr: resolve_addr(e)?,
             secret: secret(),
+            key_path: Some(env::door_keys::threads_key_path(e)),
             budget_key: std::env::var("CAULDRON_RIPPLES_BUDGET_KEY").ok().filter(|k| !k.trim().is_empty()),
             timeout: Duration::from_secs(std::env::var("CAULDRON_RIPPLES_CALL_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900)),
         })
+    }
+
+    /// What this backend presents to the threads door: the configured
+    /// secret, else the daemon's door key, read now (the daemon may have
+    /// minted it after this service started).
+    fn door_secret(&self) -> Option<String> {
+        self.secret.clone().or_else(|| self.key_path.as_deref().and_then(env::door_keys::read))
     }
 
     /// The longest one request waits: [`REQUEST_DEADLINE`], or the call's
@@ -224,7 +236,7 @@ impl Threads {
     /// `{thread, message_id, confirmed, detail, how_to_stop?}`.
     fn stop(&self, thread: &str, message_id: Option<u64>) -> Value {
         let mut out = json!({"thread": thread, "message_id": message_id, "confirmed": false});
-        let mut c = match Conn::open(&self.addr, self.secret.as_deref(), self.wait()) {
+        let mut c = match Conn::open(&self.addr, self.door_secret().as_deref(), self.wait()) {
             Ok(c) => c,
             Err(f) => {
                 out["detail"] = json!(format!("threads could not be reached to cancel: {}", f.message()));
@@ -307,15 +319,20 @@ impl Conn {
         if welcome["type"] != "welcome" {
             return Err(unavailable(format!("threads said `{}` before its welcome", welcome["type"])));
         }
-        if welcome["auth_required"] == json!(true) {
-            let Some(s) = secret else {
-                return Err(unavailable("threads asks for its secret, and none is set ($THREADS_SECRET or its config.toml)".into()));
-            };
-            c.send(&json!({"type": "auth", "secret": s}))?;
-            let ack = c.frame(deadline)?;
-            if ack["type"] != "auth_ack" || ack["ok"] != json!(true) {
-                return Err(unavailable("threads refused its secret".into()));
+        // The door key is PROVED against the welcome's challenge and never
+        // sent; threads proves it back before any request goes out
+        // (`shapewire::door`).
+        let answer = match shapewire::door::respond(&welcome, secret) {
+            Ok(a) => a,
+            Err(shapewire::door::DoorError::NoKey) => {
+                return Err(unavailable("threads asks for its door key, and none could be read ($THREADS_SECRET, its config.toml, or data/<env>/threads/door.secret)".into()));
             }
+            Err(e) => return Err(unavailable(e.explain(addr))),
+        };
+        if let Some(answer) = answer {
+            c.send(&answer.auth_frame(json!({})))?;
+            let ack = c.frame(deadline)?;
+            answer.check_ack(&ack).map_err(|e| unavailable(e.explain(addr)))?;
         }
         Ok(c)
     }
@@ -406,7 +423,7 @@ impl Inference for Threads {
     }
 
     fn call(&self, r: &Request) -> Result<Reply, Failure> {
-        let mut c = Conn::open(&self.addr, self.secret.as_deref(), self.wait())?;
+        let mut c = Conn::open(&self.addr, self.door_secret().as_deref(), self.wait())?;
         let settings = settings(&r.cwd.display().to_string(), &r.model, r.max_output_tokens, self.budget_key.as_deref());
         let created = c.request("threads/create", json!({"name": format!("ripple {}", &r.name[..r.name.len().min(12)]), "settings": settings}))?;
         let Some(thread) = created["thread_id"].as_str().map(str::to_string) else {

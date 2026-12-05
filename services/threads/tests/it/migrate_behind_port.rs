@@ -94,7 +94,7 @@ fn spawn_daemon(scratch: &Path, data_dir: &Path, port: u16, extra: &[(&str, &str
     )
     .unwrap();
     let log = scratch.join(format!("daemon-{port}.log"));
-    let child = Command::new(env!("CARGO_BIN_EXE_threads"))
+    let child = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .arg("--config")
         .arg(&cfg)
         .env_remove("THREADS_CHASSIS_PORT")
@@ -127,7 +127,7 @@ fn scratch_store() -> (tempfile::TempDir, PathBuf) {
     std::fs::create_dir_all(data_dir.join("aa-owned")).unwrap();
     std::fs::create_dir_all(scratch.path().join("fake-state")).unwrap();
     drop(Store::open(data_dir.join("threads.db")).unwrap());
-    let warm = Command::new(env!("CARGO_BIN_EXE_threads")).arg("--build-stamp").output().unwrap();
+    let warm = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1").arg("--build-stamp").output().unwrap();
     assert!(warm.status.success(), "warming the binary: {warm:?}");
     (scratch, data_dir)
 }

@@ -43,7 +43,39 @@ pub const WS_METHODS: &[&str] = &[
 ];
 
 pub fn router(manager: TtsManager) -> Router {
-    Router::new().route("/ws", get(ws_handler)).route("/health", get(health)).with_state(Arc::new(manager))
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/health", get(health))
+        .layer(axum::middleware::from_fn(refuse_browsers))
+        .with_state(Arc::new(manager))
+}
+
+/// **No web page may drive this door**: a request carrying `Origin` (every
+/// browser sends one on a websocket upgrade) or a `Host` naming a domain (DNS
+/// rebinding: a dotted name that is not an IP address) is refused 403. Native
+/// clients send neither.
+pub fn browser_refusal(headers: &axum::http::HeaderMap) -> Option<&'static str> {
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return Some("refused: a request carrying an Origin header comes from a web page");
+    }
+    let host = headers.get(axum::http::header::HOST).and_then(|h| h.to_str().ok());
+    if let Some(host) = host {
+        let name = match host.strip_prefix('[') {
+            Some(rest) => rest.split_once(']').map(|(n, _)| n).unwrap_or(""),
+            None => host.rsplit_once(':').map(|(n, _)| n).unwrap_or(host),
+        };
+        if !(name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok() || (!name.is_empty() && !name.contains('.'))) {
+            return Some("refused: the Host header names a domain; this door answers only `localhost` or an IP address");
+        }
+    }
+    None
+}
+
+async fn refuse_browsers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if let Some(why) = browser_refusal(req.headers()) {
+        return (axum::http::StatusCode::FORBIDDEN, why).into_response();
+    }
+    next.run(req).await
 }
 
 /// Bind the websocket address. Separate from [`serve`] so the daemon can hold

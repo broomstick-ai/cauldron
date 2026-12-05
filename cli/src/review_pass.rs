@@ -66,13 +66,14 @@ fn ask(prompt: &str) -> Result<Option<String>> {
 
 fn show(n: usize, of: usize, key: &review::GroupKey, records: &[Written], marks: &[Mark]) {
     let model = records.iter().find_map(|w| w.model.clone());
+    let resource = records.iter().find_map(|w| w.resource.clone());
     let f = review::one_line;
     println!(
         "\n[{n}/{of}] {} · run {} · {}{} · {} record{}",
         key.0.as_deref().map(f).unwrap_or_else(|| "(no dump cited)".into()),
         f(&key.1),
-        model.as_deref().map(f).unwrap_or_else(|| "model unknown".into()),
-        review::backend_of(model.as_deref()).map(|b| format!(" ({b})")).unwrap_or_default(),
+        model.as_deref().map(|m| f(&review::shown_model(m))).unwrap_or_else(|| "model unknown".into()),
+        review::backend_of_resource(resource.as_deref()).map(|b| format!(" ({})", review::place_of_backend(b))).unwrap_or_default(),
         records.len(),
         if records.len() == 1 { "" } else { "s" }
     );

@@ -658,7 +658,10 @@ pub fn queue(entry: &Entry, env: &str, received: Option<&[Value]>, states: &BTre
         "automatic": if s.on { "on" } else { "off" },
         "since": {"at": s.since_at, "after_dump": format!("DM-{}", s.since_dump)},
         "backend": s.backend,
-        "model": s.model,
+        // LM4 R3 (L17i F5): the model by its own name (a setting an earlier
+        // build stored as `local:<name>` reads as `<name>`), and where it runs.
+        "resource": if s.backend == "local" { "local_inference" } else { "claude_code" },
+        "model": s.model.as_deref().map(|m| m.strip_prefix("local:").unwrap_or(m)),
         "include_sessions": s.include_sessions,
         "scrub_local": s.scrub_local,
         "changed_at": s.changed_at,

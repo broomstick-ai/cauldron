@@ -59,7 +59,7 @@
 //! only be made once. So the cleanup is a separate pass, and this table is what
 //! stops it being a discovery.
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// The proto version this mirror was written against (`protocol.rs::PROTO`).
 ///
@@ -72,11 +72,10 @@ pub const PROTO: u16 = 1;
 //  client → daemon
 // ────────────────────────────────────────────────────────────────────────────
 
-/// `{"type":"auth","secret":"…"}` — required first when the daemon has a
-/// secret configured; acked as a no-op when it does not.
-pub fn auth_frame(secret: &str) -> String {
-    json!({ "type": "auth", "secret": secret }).to_string()
-}
+// **`auth_frame` IS DELETED.** It built `{"type":"auth","secret":"…"}`, the
+// frame that sent the door key to whoever was listening. The threads daemon
+// now refuses it, and both links answer the welcome's challenge with a proof
+// instead (`shapewire::door::respond`); nothing called this builder.
 
 // **`subscribe_firehose_frame` IS DELETED (R2.S9).** It built
 // `{"type":"subscribe","threads":null}`, and R2.S4 retired the firehose on the
@@ -902,6 +901,9 @@ enum TaggedEvent {
         tools: Vec<String>,
         #[serde(default)]
         permission_mode: Option<String>,
+        /// Where the session ran (LM4): `local_inference` for local inference.
+        #[serde(default)]
+        resource: Option<String>,
     },
     ToolUse {
         #[serde(default)]
@@ -1373,8 +1375,14 @@ impl TaggedEvent {
                 cwd,
                 tools,
                 permission_mode,
+                resource,
             } => ThreadEvent::SystemInit {
-                model,
+                // A session on local inference is held by the daemon's
+                // internal id inside this face (LM4), decoded wherever shown.
+                model: match resource.as_deref() {
+                    Some("local_inference") => model.map(|m| if m.to_ascii_lowercase().starts_with("local:") { m } else { format!("local:{m}") }),
+                    _ => model,
+                },
                 cwd,
                 tools,
                 permission_mode,
@@ -1621,15 +1629,6 @@ impl TaggedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_auth_frame_is_what_the_daemon_reads() {
-        // The firehose half of this test went with `subscribe_firehose_frame`
-        // (R2.S4 retired the firehose; R2.S9 deleted the builder).
-        let v: Value = serde_json::from_str(&auth_frame("s3cr3t")).unwrap();
-        assert_eq!(v["type"], "auth");
-        assert_eq!(v["secret"], "s3cr3t");
-    }
 
     #[test]
     fn welcome_carries_the_three_things_reconnect_turns_on() {

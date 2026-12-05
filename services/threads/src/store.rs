@@ -122,6 +122,21 @@ const MIGRATIONS: &[&str] = &[
     // for what the column means and `Store::backfill_last_user_input_at` for how
     // rows already on disk get theirs.
     "ALTER TABLE threads ADD COLUMN last_user_input_at TEXT",
+    // LOCAL INFERENCE: the Claude account a thread returns to after a local
+    // model (`Store::set_claude_account`), and the lane a running turn was
+    // spawned in (`Store::set_running_turn_lane`). Both NULLABLE and unread by
+    // older daemons, so a rollback reads the same rows it always did.
+    "ALTER TABLE threads ADD COLUMN claude_account TEXT",
+    "ALTER TABLE running_turns ADD COLUMN lane_json TEXT",
+    // the Claude MODEL a thread left for a local one, beside the account
+    // above, so `threads local-threads --to-claude` can put both back before a
+    // rollback. NULLABLE, unread by older daemons.
+    "ALTER TABLE threads ADD COLUMN claude_model TEXT",
+    // the model a waiting prompt's turn ran on (`Store::set_retry_lane`,
+    // `set_parked_lane`), so a retry keeps its lane. NULLABLE; older daemons
+    // neither read nor write it (their upserts leave it alone).
+    "ALTER TABLE retries ADD COLUMN lane_model TEXT",
+    "ALTER TABLE parked_turns ADD COLUMN lane_model TEXT",
 ];
 
 /// Columns REMOVED from a table that may still carry them on disk. Applied
@@ -6823,6 +6838,46 @@ impl Store {
             .map_err(Error::from)
     }
 
+    /// **THE LANE OF A WAITING PROMPT**: the model the turn that
+    /// wrote `thread_id`'s retry row ran on. Survives every re-arm
+    /// (`upsert_retry` never touches it).
+    pub fn set_retry_lane(&self, thread_id: &str, lane_model: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE retries SET lane_model = ?2 WHERE thread_id = ?1",
+            params![thread_id, lane_model],
+        )?;
+        Ok(())
+    }
+
+    /// The model recorded by [`Self::set_retry_lane`], if any.
+    pub fn retry_lane(&self, thread_id: &str) -> Result<Option<String>> {
+        let conn = self.read()?;
+        let v: Option<Option<String>> = conn
+            .query_row("SELECT lane_model FROM retries WHERE thread_id = ?1", params![thread_id], |r| r.get(0))
+            .ok();
+        Ok(v.flatten().filter(|m| !m.trim().is_empty()))
+    }
+
+    /// As [`Self::set_retry_lane`], for the parked prompt.
+    pub fn set_parked_lane(&self, thread_id: &str, lane_model: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE parked_turns SET lane_model = ?2 WHERE thread_id = ?1",
+            params![thread_id, lane_model],
+        )?;
+        Ok(())
+    }
+
+    /// As [`Self::retry_lane`], for the parked prompt.
+    pub fn parked_lane(&self, thread_id: &str) -> Result<Option<String>> {
+        let conn = self.read()?;
+        let v: Option<Option<String>> = conn
+            .query_row("SELECT lane_model FROM parked_turns WHERE thread_id = ?1", params![thread_id], |r| r.get(0))
+            .ok();
+        Ok(v.flatten().filter(|m| !m.trim().is_empty()))
+    }
+
     pub fn clear_parked_turn(&self, thread_id: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -6830,6 +6885,120 @@ impl Store {
             params![thread_id],
         )?;
         Ok(())
+    }
+
+    // ── the Claude account a local thread returns to (local inference) ───
+
+    /// **THE ROLLBACK CHECK**: every thread whose stored model
+    /// is a local model, as `(id, model, account, claude_account)`. A daemon
+    /// without local support reads such a thread as a Claude thread sitting on
+    /// an account that is not in its pool; read-only.
+    /// **HAS A LOCAL THREAD OTHER THAN `except` WORKED IN `cwd`?** (a thread
+    /// on a local model or still on the local account, whose cwd is `cwd`).
+    pub fn other_local_thread_in(&self, cwd: &str, except: &str) -> Result<bool> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare("SELECT model, account FROM threads WHERE cwd = ?1 AND id != ?2")?;
+        let rows = stmt.query_map(rusqlite::params![cwd, except], |r| {
+            Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (model, account) = row?;
+            if crate::local::is_local_model(&model) || account.as_deref() == Some(crate::local::LOCAL_ACCOUNT) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn local_threads(&self) -> Result<Vec<LocalThreadRow>> {
+        let conn = self.read()?;
+        // ONE statement: a store this build has opened always has the columns
+        // (`MIGRATIONS`); a store no such daemon has opened has no local
+        // thread to strand, and says so rather than guessing.
+        let mut stmt = conn
+            .prepare("SELECT id, model, account, claude_account, claude_model FROM threads")
+            .map_err(|e| Error::Config(format!(
+                "{e} — this store has not been opened by a daemon with local support, so no thread in it runs on local inference"
+            )))?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LocalThreadRow {
+                id: r.get::<_, String>(0)?,
+                model: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                account: r.get::<_, Option<String>>(2)?,
+                claude_account: r.get::<_, Option<String>>(3)?.filter(|a| !a.is_empty()),
+                claude_model: r.get::<_, Option<String>>(4)?.filter(|m| !m.trim().is_empty()),
+            })
+        })?;
+        let all: Vec<_> = rows.collect::<std::result::Result<_, _>>().map_err(Error::from)?;
+        Ok(all
+            .into_iter()
+            .filter(|t| {
+                crate::local::is_local_model(&t.model) || t.account.as_deref() == Some(crate::local::LOCAL_ACCOUNT)
+            })
+            .collect())
+    }
+
+    /// Remember the Claude MODEL `thread_id` ran before its model moved to a
+    /// local one. `None` clears it.
+    pub fn set_claude_model(&self, thread_id: &str, model: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE threads SET claude_model = ?2 WHERE id = ?1",
+            params![thread_id, model],
+        )?;
+        Ok(())
+    }
+
+    /// Remember the Claude account `thread_id` sat on before its model moved
+    /// to a local one. `None` clears it.
+    pub fn set_claude_account(&self, thread_id: &str, account: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE threads SET claude_account = ?2 WHERE id = ?1",
+            params![thread_id, account],
+        )?;
+        Ok(())
+    }
+
+    /// The Claude account `thread_id` returns to when its model is a Claude
+    /// model again, if it ever left one for a local model.
+    pub fn claude_account(&self, thread_id: &str) -> Result<Option<String>> {
+        let conn = self.read()?;
+        let v: Option<Option<String>> = conn
+            .query_row(
+                "SELECT claude_account FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(v.flatten().filter(|a| !a.is_empty()))
+    }
+
+    /// Stamp the running turn's lane facts (`lane_json`), keyed by its cookie.
+    pub fn set_running_turn_lane(&self, thread_id: &str, lane_json: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE running_turns SET lane_json = ?2 WHERE thread_id = ?1",
+            params![thread_id, lane_json],
+        )?;
+        Ok(())
+    }
+
+    /// The running turn's lane facts, if they were written for THIS spawn
+    /// (`cookie` must match the JSON's own `cookie`).
+    pub fn running_turn_lane(&self, thread_id: &str, cookie: &str) -> Result<Option<Value>> {
+        let conn = self.read()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT lane_json FROM running_turns WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(raw
+            .flatten()
+            .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+            .filter(|v| v["cookie"].as_str() == Some(cookie)))
     }
 
     // ── conversation history per account (round-7 item 7) ────────────────
@@ -7258,6 +7427,19 @@ mod quiet_reads {
         sweep_read_dirs(b, me);
         assert!(!alive.exists());
     }
+}
+
+
+/// One thread a rollback to a daemon without local support would mistreat
+/// ([`Store::local_threads`]): on a local model, or still on the `local`
+/// account, with the Claude account and model it came from when known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalThreadRow {
+    pub id: String,
+    pub model: String,
+    pub account: Option<String>,
+    pub claude_account: Option<String>,
+    pub claude_model: Option<String>,
 }
 
 /// One row of [`Store::list_index`].

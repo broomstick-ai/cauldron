@@ -1022,6 +1022,13 @@ pub fn locate_transcript_checked(
     let projects = projects_dir_for(config_dir, home);
     let unreadable =
         |p: &Path, e: std::io::Error| Error::Config(format!("transcript store unreadable: {}: {e}", p.display()));
+    // In a config directory the daemon made (an account's, a local
+    // thread's), a `projects` that is a link is not this store's (L13i P1: a
+    // local thread's config directory is turn-writable). The machine-default
+    // `~/.claude` is the user's own and may be laid out as they like.
+    if config_dir.is_some() && std::fs::symlink_metadata(&projects).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(None);
+    }
     let entries = match std::fs::read_dir(&projects) {
         Ok(it) => it,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1037,8 +1044,14 @@ pub fn locate_transcript_checked(
                 continue;
             }
         };
+        // Never through a link (L13i P1): a slug directory or a transcript
+        // that is a link is not this session's (a local thread's store is
+        // turn-writable).
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
         let candidate = entry.path().join(&file);
-        match std::fs::metadata(&candidate) {
+        match std::fs::symlink_metadata(&candidate) {
             Ok(md) if md.is_file() => {}
             Ok(_) => continue,
             Err(e)
@@ -1079,9 +1092,13 @@ pub fn locate_transcript_checked(
 /// that has been advanced further has strictly more lines than the copy it was
 /// forked from.
 pub fn transcript_events(path: &Path) -> Result<usize> {
+    let (dir, name) = transcript_dir(path, false)?;
+    let (f, _) = dir.open_file(&name, crate::local_fs::MAX_FILE).map_err(Error::Config)?;
+    events_of(f, path)
+}
+
+fn events_of(file: std::fs::File, path: &Path) -> Result<usize> {
     use std::io::BufRead;
-    let file = std::fs::File::open(path)
-        .map_err(|e| Error::Config(format!("reading {}: {e}", path.display())))?;
     let mut n = 0usize;
     for line in std::io::BufReader::new(file).lines() {
         let line = line.map_err(|e| Error::Config(format!("reading {}: {e}", path.display())))?;
@@ -1090,6 +1107,44 @@ pub fn transcript_events(path: &Path) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// **WHERE A TRANSCRIPT LIVES, OPENED WITHOUT FOLLOWING A LINK** (L14i
+/// defence in depth): a transcript is `<store>/projects/<slug>/<file>`. The
+/// store directory (a config directory, or `~/.claude`) is the user's or the
+/// daemon's and is resolved as laid out; from `projects/` down every
+/// component is opened from its parent's handle and a link anywhere there is
+/// refused, as the rest of the daemon does in turn-writable places
+/// (`local_fs`). `create` makes missing directories below the store.
+fn transcript_dir(transcript: &Path, create: bool) -> Result<(crate::local_fs::Dir, String)> {
+    let bad = || Error::Config(format!("{} is not a usable transcript path", transcript.display()));
+    let name = transcript.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?.to_string();
+    let slug_dir = transcript.parent().ok_or_else(bad)?;
+    let slug = slug_dir.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?.to_string();
+    let above = slug_dir.parent().ok_or_else(bad)?;
+    // Below the store: `projects` (when that is the layout) and the slug.
+    let (store, mut below): (&Path, Vec<String>) = match above.file_name().and_then(|n| n.to_str()) {
+        Some("projects") => (above.parent().ok_or_else(bad)?, vec!["projects".into(), slug]),
+        _ => (above, vec![slug]),
+    };
+    if create {
+        std::fs::create_dir_all(store).map_err(|e| Error::Config(format!("creating {}: {e}", store.display())))?;
+    }
+    let real = std::fs::canonicalize(store).map_err(|e| Error::Config(format!("{}: {e}", store.display())))?;
+    let mut dir = crate::local_fs::Dir::open(&real).map_err(Error::Config)?;
+    for c in below.drain(..) {
+        dir = dir.sub(&c, create).map_err(Error::Config)?;
+    }
+    Ok((dir, name))
+}
+
+/// Are two opened files the same file?
+fn same_open_file(a: &std::fs::File, b: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
 }
 
 /// **PL-2b — [`locate_transcript`] as a census answer.** A thin wrapper and
@@ -1262,8 +1317,11 @@ fn port_transcript_file_blocking(
     home: &Path,
     session: &str,
 ) -> Result<PortOutcome> {
-    if !source.is_file() {
-        return Ok(PortOutcome::NoSource);
+    // Never through a link, and only a regular file (SA1 E6: a transcript in
+    // a turn-writable store could be a link to anything).
+    match std::fs::symlink_metadata(source) {
+        Ok(m) if m.file_type().is_file() => {}
+        _ => return Ok(PortOutcome::NoSource),
     }
     let dest = match locate_transcript(to, home, session) {
         Some(resident) => resident,
@@ -1333,128 +1391,128 @@ fn port_transcript_file_blocking(
 ///
 /// Returns `(files_copied, bytes_copied)`.
 fn port_sidecar(source: &Path, dest: &Path) -> Result<(usize, u64)> {
-    let (Some(src_parent), Some(dst_parent)) = (source.parent(), dest.parent()) else {
-        return Ok((0, 0));
-    };
-    let src_dir = src_parent.join(stem_of(source));
-    let dst_dir = dst_parent.join(stem_of(dest));
-    if !src_dir.is_dir() || same_file(&src_dir, &dst_dir) {
+    // Handle to handle from the two transcripts' directories; a link anywhere
+    // in the sidecar is never followed (L14i).
+    let (sdir, _) = transcript_dir(source, false)?;
+    let Ok(src) = sdir.sub(&stem_of(source), false) else { return Ok((0, 0)) };
+    let (ddir, _) = transcript_dir(dest, true)?;
+    let dst = ddir.sub(&stem_of(dest), true).map_err(Error::Config)?;
+    let (Ok(a), Ok(b)) = (src.stat(), dst.stat()) else { return Ok((0, 0)) };
+    if a.st_dev == b.st_dev && a.st_ino == b.st_ino {
         return Ok((0, 0));
     }
-    copy_tree_additive(&src_dir, &dst_dir)
+    let mut left = crate::local_fs::MAX_ENTRIES;
+    Ok(copy_tree_additive(&src, &dst, 0, &mut left))
 }
 
-/// Recursive, additive file copy: create missing directories, copy a file when
-/// the destination is absent or shorter. Never removes anything.
-fn copy_tree_additive(src: &Path, dst: &Path) -> Result<(usize, u64)> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| Error::Config(format!("creating {}: {e}", dst.display())))?;
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| Error::Config(format!("reading {}: {e}", src.display())))?;
-    for entry in entries.flatten() {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            let (f, b) = copy_tree_additive(&from, &to)?;
-            files += f;
-            bytes += b;
-        } else if meta.is_file() {
-            let resident = std::fs::metadata(&to).ok().map(|m| m.len());
-            if resident.is_some_and(|len| len >= meta.len()) {
-                continue;
+/// Recursive, additive file copy between two opened directories: create
+/// missing directories, copy a regular file when the destination is absent or
+/// shorter; links and special files are skipped, never followed. Never removes
+/// anything. Bounded in depth and entries.
+fn copy_tree_additive(src: &crate::local_fs::Dir, dst: &crate::local_fs::Dir, depth: usize, left: &mut usize) -> (usize, u64) {
+    use crate::local_fs::Kind;
+    let (mut files, mut bytes) = (0usize, 0u64);
+    if depth > crate::local_fs::MAX_DEPTH {
+        return (0, 0);
+    }
+    for (name, kind) in src.entries() {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        match kind {
+            Kind::Dir => {
+                if let (Ok(s2), Ok(d2)) = (src.sub(&name, false), dst.sub(&name, true)) {
+                    let (f, b) = copy_tree_additive(&s2, &d2, depth + 1, left);
+                    files += f;
+                    bytes += b;
+                }
             }
-            if std::fs::copy(&from, &to).is_ok() {
-                files += 1;
-                bytes += meta.len();
+            Kind::File(len) => {
+                let resident = match dst.lstat(&name) {
+                    Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => Some(st.st_size as u64),
+                    _ => None,
+                };
+                if resident.is_some_and(|have| have >= len) {
+                    continue;
+                }
+                if let Ok((mut f, _)) = src.open_file(&name, crate::local_fs::MAX_FILE) {
+                    if dst.replace_from(&name, &mut f, crate::local_fs::MAX_FILE).is_ok() {
+                        files += 1;
+                        bytes += len;
+                    }
+                }
             }
+            _ => {}
         }
     }
-    Ok((files, bytes))
+    (files, bytes)
 }
 
 /// The port itself: copy, verify, activate. See the section banner for the
-/// crash-safety argument.
+/// crash-safety argument. Both ends are reached through [`transcript_dir`]
+/// and every act is on an opened handle: no link is followed at or below the
+/// stores' `projects/` (L14i), and neither transcript may be a link (SA1 E6).
 fn port_into(source: &Path, dest: &Path) -> Result<PortOutcome> {
-    let source_events = transcript_events(source)?;
+    let err = |e: String| Error::Config(e);
+    for p in [source, dest] {
+        if std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return Err(Error::Config(format!("{} is a link; a transcript is never ported through one", p.display())));
+        }
+    }
+    let (sdir, sname) = transcript_dir(source, false)?;
+    let (sfile, _) = sdir.open_file(&sname, crate::local_fs::MAX_FILE).map_err(err)?;
+    let (ddir, dname) = transcript_dir(dest, true)?;
+    let dfile = ddir.open_file(&dname, crate::local_fs::MAX_FILE).ok().map(|(f, _)| f);
 
     // The same file on both sides (the destination store already IS the source
-    // store) — nothing to do, and copying a file over itself would truncate it.
-    if same_file(source, dest) {
-        return Ok(PortOutcome::Kept {
-            dest: dest.to_path_buf(),
-            dest_events: source_events,
-            source_events,
-        });
+    // store): nothing to do, and copying a file over itself would truncate it.
+    if dfile.as_ref().is_some_and(|d| same_open_file(&sfile, d)) {
+        let n = events_of(sfile, source)?;
+        return Ok(PortOutcome::Kept { dest: dest.to_path_buf(), dest_events: n, source_events: n });
     }
+    let source_events = events_of(sfile, source)?;
 
     // NEWEST WINS. A stale copy left by an earlier port loses; an equal-or-
     // longer one is authoritative and is never clobbered.
-    let resident = dest.is_file().then(|| transcript_events(dest).unwrap_or(0));
+    let resident = dfile.map(|f| events_of(f, dest).unwrap_or(0));
     if let Some(dest_events) = resident {
         if dest_events >= source_events {
-            return Ok(PortOutcome::Kept {
-                dest: dest.to_path_buf(),
-                dest_events,
-                source_events,
-            });
+            return Ok(PortOutcome::Kept { dest: dest.to_path_buf(), dest_events, source_events });
         }
     }
 
-    let dir = dest
-        .parent()
-        .ok_or_else(|| Error::Config(format!("{} has no parent directory", dest.display())))?;
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Error::Config(format!("creating {}: {e}", dir.display())))?;
-
-    // Sweep temps a crashed earlier port left behind. They are inert (not
-    // `.jsonl`, dot-prefixed) but they are litter, and sweeping here rather
-    // than on a timer means the cleanup happens exactly when a port is proven
-    // to be running again.
+    // Sweep temps a crashed earlier port left behind (inert: dot-prefixed,
+    // not `.jsonl`), exactly when a port is proven to be running again.
     let temp_prefix = format!(".{}.jsonl.port-", stem_of(dest));
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(&temp_prefix) {
-                let _ = std::fs::remove_file(entry.path());
-            }
+    for (name, _) in ddir.entries() {
+        if name.starts_with(&temp_prefix) {
+            ddir.remove(&name);
         }
     }
-
-    let temp = dir.join(format!(
+    let temp = format!(
         "{temp_prefix}{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    );
 
-    // 2. copy + fsync.
-    let copy = (|| -> std::io::Result<()> {
-        let mut r = std::io::BufReader::new(std::fs::File::open(source)?);
-        let mut w = std::fs::File::create(&temp)?;
-        std::io::copy(&mut r, &mut w)?;
-        w.sync_all()
+    // 2. copy + fsync, into a NEW file in the destination's opened directory.
+    let copy = (|| -> std::result::Result<(), String> {
+        let (mut r, _) = sdir.open_file(&sname, crate::local_fs::MAX_FILE)?;
+        let mut w = ddir.create_new(&temp)?;
+        std::io::copy(&mut r, &mut w).map_err(|e| e.to_string())?;
+        w.sync_all().map_err(|e| e.to_string())
     })();
     if let Err(e) = copy {
-        let _ = std::fs::remove_file(&temp);
-        return Err(Error::Config(format!(
-            "copying {} to {}: {e}",
-            source.display(),
-            temp.display()
-        )));
+        ddir.remove(&temp);
+        return Err(Error::Config(format!("copying {} to {}: {e}", source.display(), ddir.path().join(&temp).display())));
     }
 
     // 3. VERIFY. The copy must be a consistent snapshot of the source: at least
-    // what the source held before it started, at most what it holds now. In the
-    // quiescent case (nothing writes to a transcript between turns) both bounds
-    // are the same number and this is plain equality.
+    // what the source held before it started, at most what it holds now.
     let verify = (|| -> Result<usize> {
-        let copied = transcript_events(&temp)?;
-        let after = transcript_events(source)?;
+        let copied = events_of(ddir.open_file(&temp, crate::local_fs::MAX_FILE).map_err(err)?.0, dest)?;
+        let after = events_of(sdir.open_file(&sname, crate::local_fs::MAX_FILE).map_err(err)?.0, source)?;
         if copied < source_events || copied > after {
             return Err(Error::Config(format!(
                 "verify failed porting {}: copied {copied} events, source held {source_events} \
@@ -1468,30 +1526,21 @@ fn port_into(source: &Path, dest: &Path) -> Result<PortOutcome> {
     let copied = match verify {
         Ok(n) => n,
         Err(e) => {
-            let _ = std::fs::remove_file(&temp);
+            ddir.remove(&temp);
             return Err(e);
         }
     };
 
-    // 4. ACTIVATE — one atomic rename within one directory.
-    std::fs::rename(&temp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        Error::Config(format!(
-            "activating {} (the source is untouched): {e}",
-            dest.display()
-        ))
+    // 4. ACTIVATE: one atomic rename within the one opened directory (a rename
+    // replaces a link at the name; it never writes through one).
+    ddir.rename(&temp, &dname).map_err(|e| {
+        ddir.remove(&temp);
+        Error::Config(format!("activating {} (the source is untouched): {e}", dest.display()))
     })?;
-
     // 5. fsync the directory so the rename itself is durable.
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
+    ddir.sync();
 
-    Ok(PortOutcome::Ported {
-        dest: dest.to_path_buf(),
-        events: copied,
-        replaced: resident,
-    })
+    Ok(PortOutcome::Ported { dest: dest.to_path_buf(), events: copied, replaced: resident })
 }
 
 /// `<session>` out of `<session>.jsonl` (the temp-file prefix).
@@ -1499,16 +1548,6 @@ fn stem_of(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "transcript".to_string())
-}
-
-/// Are these two paths the same file? Compared by canonical path — enough for
-/// the one case that matters (an account registered twice under two labels
-/// pointing at one config dir).
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -4656,6 +4695,14 @@ pub fn collect_slot_inventory(
                 .or_insert_with(|| Some(e.path().to_string_lossy().to_string()));
         }
     }
+    // **NO ACCOUNT, NO MACHINE-LOGIN READ** (LM4): the machine default is in
+    // the inventory so its identity can be matched against the pool's
+    // accounts. Beside no account and no slot there is nothing to match it
+    // against, and reading it would read the owner's login keychain for
+    // nothing (a zero-account install's face subscribing to `accounts`).
+    if entries.keys().all(|k| k == DEFAULT_ACCOUNT) {
+        entries.remove(DEFAULT_ACCOUNT);
+    }
 
     let skipped: Vec<(String, Option<String>)> = entries
         .iter()
@@ -5937,6 +5984,99 @@ mod flag_recheck_tests {
         assert_eq!(w.reads_of("cc2"), reads, "a disabled slot is not read (CON-28)");
         assert_eq!(w.hits(), 0, "and not asked about");
         assert!(w.row("cc2").and_then(|r| r.dead_since).is_some(), "nothing cleared");
+    }
+}
+
+#[cfg(test)]
+mod port_link_tests {
+    /// **SA1 E6**: a transcript that is a link is never ported, either end.
+    #[test]
+    fn a_linked_transcript_is_never_ported() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "{}\n").unwrap();
+        let src = dir.path().join("src.jsonl");
+        std::os::unix::fs::symlink(&secret, &src).unwrap();
+        let out = super::port_transcript_file_blocking(&src, None, dir.path(), "s1").unwrap();
+        assert!(matches!(out, super::PortOutcome::NoSource));
+        let real = dir.path().join("real.jsonl");
+        std::fs::write(&real, "{}\n").unwrap();
+        assert!(super::port_into(&real, &src).is_err(), "nor written through one");
+        assert!(super::port_into(&src, &real).is_err());
+    }
+
+    /// **L14i (defence in depth): THE PORT NEVER PASSES A LINK AT OR BELOW
+    /// `projects/`.** A slug directory, a sidecar directory, or an entry
+    /// inside the sidecar that is a link to somewhere else: nothing is read
+    /// from or written through it; the port of the real transcript still works.
+    #[test]
+    fn the_transcript_port_never_passes_a_link_below_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("s1.jsonl"), "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "SECRET").unwrap();
+        // 1. the source slug directory is a link: nothing to port.
+        let a = root.join("a");
+        std::fs::create_dir_all(a.join("projects")).unwrap();
+        std::os::unix::fs::symlink(&outside, a.join("projects/slug")).unwrap();
+        let b = root.join("b");
+        std::fs::create_dir_all(b.join("projects/slug")).unwrap();
+        assert!(super::port_into(&a.join("projects/slug/s1.jsonl"), &b.join("projects/slug/s1.jsonl")).is_err(), "read through a linked slug dir");
+        assert!(!b.join("projects/slug/s1.jsonl").exists());
+        // 2. the destination slug directory is a link: nothing written there.
+        let c = root.join("c");
+        std::fs::create_dir_all(c.join("projects/slug")).unwrap();
+        std::fs::write(c.join("projects/slug/s1.jsonl"), "{\"a\":1}\n").unwrap();
+        let d = root.join("d");
+        std::fs::create_dir_all(d.join("projects")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), d.join("projects/slug")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        assert!(super::port_into(&c.join("projects/slug/s1.jsonl"), &d.join("projects/slug/s1.jsonl")).is_err(), "written through a linked slug dir");
+        assert!(!root.join("elsewhere/s1.jsonl").exists());
+        // 3. a sidecar that is a link, and a link inside a real sidecar: skipped.
+        std::os::unix::fs::symlink(&outside, c.join("projects/slug/s1")).unwrap();
+        let e = root.join("e");
+        std::fs::create_dir_all(e.join("projects/slug")).unwrap();
+        let out = super::port_transcript_file_blocking(&c.join("projects/slug/s1.jsonl"), Some(&e.display().to_string()), &root, "s1").unwrap();
+        assert!(matches!(out, super::PortOutcome::Ported { .. }), "{out:?}");
+        assert!(e.join("projects/slug/s1.jsonl").is_file(), "the real transcript still ports");
+        assert!(!e.join("projects/slug/s1/secret.txt").exists(), "a linked sidecar was copied through");
+        std::fs::remove_file(c.join("projects/slug/s1")).unwrap();
+        std::fs::create_dir_all(c.join("projects/slug/s1/subagents")).unwrap();
+        std::fs::write(c.join("projects/slug/s1/subagents/x.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), c.join("projects/slug/s1/subagents/leak.jsonl")).unwrap();
+        std::os::unix::fs::symlink(&outside, c.join("projects/slug/s1/deep")).unwrap();
+        let (files, _) = super::port_sidecar(&c.join("projects/slug/s1.jsonl"), &e.join("projects/slug/s1.jsonl")).unwrap();
+        assert_eq!(files, 1, "only the real sidecar file is copied");
+        assert!(e.join("projects/slug/s1/subagents/x.jsonl").is_file());
+        assert!(!e.join("projects/slug/s1/subagents/leak.jsonl").exists() && !e.join("projects/slug/s1/deep").exists());
+    }
+
+    /// **L13i P1**: a transcript store whose `projects`, slug directory or
+    /// transcript is a link holds no transcript for the daemon.
+    #[test]
+    fn a_linked_projects_slug_or_transcript_is_not_located() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("slug")).unwrap();
+        std::fs::write(outside.join("slug/s1.jsonl"), "{}\n").unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::os::unix::fs::symlink(&outside, cfg.join("projects")).unwrap();
+        let c = cfg.display().to_string();
+        assert_eq!(super::locate_transcript(Some(&c), dir.path(), "s1"), None, "through a linked projects");
+        let cfg2 = dir.path().join("cfg2");
+        std::fs::create_dir_all(cfg2.join("projects")).unwrap();
+        std::os::unix::fs::symlink(outside.join("slug"), cfg2.join("projects/slug")).unwrap();
+        let c2 = cfg2.display().to_string();
+        assert_eq!(super::locate_transcript(Some(&c2), dir.path(), "s1"), None, "through a linked slug");
+        let cfg3 = dir.path().join("cfg3");
+        std::fs::create_dir_all(cfg3.join("projects/slug")).unwrap();
+        std::os::unix::fs::symlink(outside.join("slug/s1.jsonl"), cfg3.join("projects/slug/s1.jsonl")).unwrap();
+        let c3 = cfg3.display().to_string();
+        assert_eq!(super::locate_transcript(Some(&c3), dir.path(), "s1"), None, "a linked transcript");
     }
 }
 

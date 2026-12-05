@@ -107,7 +107,7 @@ impl Daemon {
         let port = free_port();
         let cfg = write_config(scratch, data_dir, port);
         let log = scratch.join(format!("daemon-{port}.log"));
-        let child = Command::new(env!("CARGO_BIN_EXE_threads"))
+        let child = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
             .arg("--config")
             .arg(&cfg)
             .env_remove("THREADS_CHASSIS_PORT")

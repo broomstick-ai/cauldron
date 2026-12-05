@@ -489,6 +489,8 @@ if ! grep -q '^MUTATING' "${STUB_LOG}"; then ok "still no mutating launchctl cal
 # The resume marker (beside the env's data dir since REL-4.S5c M2) and env.toml.
 MARK() { echo "$1/.cauldron/data/.install-threads-pending.prod"; }
 ENVT() { echo "$1/.cauldron/data/prod/env.toml"; }
+# pinned_in <home> <service>: the version of [services.<service>] in that home's prod env.toml.
+pinned_in() { /usr/bin/awk -v want="[services.$2]" '/^\[/{sec=$0; next} sec==want && /^version = /{s=$0; sub(/^version = "/,"",s); sub(/".*$/,"",s); print s; exit}' "$(ENVT "$1")"; }
 # line_no <ERE>: the first line of OUT matching it, or 0.
 line_no() { local n; n="$(grep -nE -- "$1" <<<"${OUT}" | head -n 1 | cut -d: -f1)"; echo "${n:-0}"; }
 # prefix_of <before> <after>: <after> starts with every byte of <before>.
@@ -632,6 +634,19 @@ case "$*" in
         /bin/cp /bin/ls "${b}/${l}/cauldron-mcp"
         printf '{\n  "service": "mcp",\n  "label": "%s",\n  "bin": "cauldron-mcp"\n}\n' "${l}" >"${b}/${l}/build.json"
         printf '[\n  {\n    "service": "mcp",\n    "label": "%s",\n    "bin": "cauldron-mcp"\n  }\n]\n' "${l}" ;;
+    "build inference --json --env-copy"|"build ripples --json --env-copy")
+        # As `build mcp --env-copy`: a NEW `<label>+<env>` named by the commit.
+        svc="$2"; b="${root}/data/shared/builds/${svc}"; base="$(git -C "${root}" rev-parse --short=12 HEAD)-release"; /bin/mkdir -p "${b}"
+        k=1; l="${base}+${e}"
+        until /bin/mkdir "${b}/${l}" 2>/dev/null; do
+            k=$((k+1)); l="${base}+${e}.${k}"; [[ ${k} -lt 100 ]] || exit 70
+        done
+        /bin/cp /bin/ls "${b}/${l}/cauldron-${svc}"
+        printf '[\n  {\n    "service": "%s",\n    "label": "%s",\n    "bin": "cauldron-%s"\n  }\n]\n' "${svc}" "${l}" "${svc}" ;;
+    "pin inference "*|"pin ripples "*)
+        # A re-pin rewrites the version in place, as the real one does.
+        f="${root}/data/${e}/env.toml"; svc="$2"
+        /usr/bin/awk -v v="$3" -v want="[services.${svc}]" '/^\[/{sec=$0} sec==want && /^version = /{print "version = \"" v "\""; next} {print}' "${f}" >"${f}.stub" && /bin/mv -f "${f}.stub" "${f}" ;;
     "pin threads "*" --addr auto")
         printf '\n[services.threads]\nversion = "%s"\n' "$3" >>"${root}/data/${e}/env.toml" ;;
     "pin threads "*)
@@ -721,7 +736,7 @@ if grep -qF '"label": "feedc0de1234-release+prod"' "${OWN14}/build.json" && [[ -
 if grep -q "^signer --sign-only ${T}/home14/.cauldron/data/prod/.threads-image.[0-9]*/threads$" "${SIGN_LOG}"; then ok "signed in the environment's own data dir"; else bad "signed elsewhere" "$(cat "${SIGN_LOG}")"; fi
 if [[ -z "$(find "${T}/home14/.cauldron" -name '.threads-image.*' -o -name '.threads.signing.*' | head -n 1)" ]]; then ok "no staging copy left behind"; else bad "staging left" "$(find "${T}/home14/.cauldron")"; fi
 if has "services: threads pinned at feedc0de1234-release+prod"; then ok "done line names the pin"; else bad "done line" "${OUT}"; fi
-if has "local:    local inference (the inference and ripples services) is installed OFF: nothing pinned, nothing started." \
+if has "local inference: installed OFF (the inference and ripples services): nothing pinned, nothing started." \
    && has "To use it: ${T}/home14/.cauldron/bin/cauldron --env prod build inference   (and ripples; from this checkout (cargo))" \
    && ! grep -qE ' (build|pin|start) (inference|ripples)' "${CLOG}"; then ok "14a: inference and ripples neither built, pinned nor started; the closing lines say how"; else bad "14a: local inference lines wrong" "$(cat "${CLOG}")${OUT}"; fi
 if helpers_at "${T}/home14" "from the checkout" && has "placed the account helpers (add-account, claude-accounts, claude-login-browser)"; then ok "14a: the account helpers installed from the checkout at share/cauldron/scripts/threads/, 755, directories 755"; else bad "14a: helpers not installed" "$(ls -laR "${T}/home14/.cauldron/share" 2>&1)"; fi
@@ -1269,6 +1284,15 @@ H31te="${T}/home31te"; mkdir -p "${H31te}/.cauldron/data/prod"; cp "${T}/env31t.
 STUB_THREADS_REPIN_DURING=1 RUN_HOME="${H31te}" srun "" --from "${T}/bin14" --replace-running
 if [[ ${RC} -eq 0 ]] && has "threads was re-pinned in" && has "while this run built it; that pin is left as it is" && ! grep -q 'pin threads' "${CLOG}" && grep -qx 'version = "otherwriter-threads+prod"' "$(ENVT "${H31te}")"; then ok "31te: a re-pin made during the build stands; no pin by this run"; else bad "31te (rc ${RC})" "$(cat "${CLOG}")$(cat "$(ENVT "${H31te}")")${OUT}"; fi
 sealed_ok "case 31te"
+# 31i: from a checkout, an inference pin at another build is rebuilt from it
+# and re-pinned under --replace-running (as mcp is); ripples, not pinned, is not.
+H31i="${T}/home31i"; mkdir -p "${H31i}/.cauldron/data/prod"
+printf '[supervisor]\nauto_restart = true\n\n[services.threads]\nversion = "%s+prod"\naddr = "127.0.0.1:3753"\n\n[services.mcp]\nversion = "%s+prod"\n\n[services.inference]\nversion = "infold-release"\n' "${TL}" "${TL}" >"$(ENVT "${H31i}")"
+: >"${CLOG}"; : >"${EXEC_LOG}"
+RUN_HOME="${H31i}" srun "" --from "${T}/bin14" --replace-running
+want31i="$(printf '%s\n' '--env prod versions install-workspace-probe' '--env prod build inference --json --env-copy' "--env prod pin inference ${TL}+prod" '--env prod install --replace-running' '--env prod mcp grants')"
+if [[ ${RC} -eq 0 && "$(cat "${CLOG}")" == "${want31i}" ]] && [[ "$(pinned_in "${H31i}" inference)" == "${TL}+prod" ]] && has "services: inference re-pinned at ${TL}+prod (it was infold-release)"; then ok "31i: a pinned inference is rebuilt from this checkout and re-pinned; threads and mcp (current) and ripples (not pinned) untouched"; else bad "31i (rc ${RC})" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 31i"
 
 printf '\n== 32. an upgrade names a grant that names its cauldron only by name, in its closing lines (SEALED)\n'
 # The env of case 31 (upgraded, current pin). The stub's `mcp grants` says on
@@ -1306,10 +1330,10 @@ cat >"${T}/pb/cauldron.head" <<STUBPB
 # and commit), and is not a logged call.
 [[ "\$*" == --version ]] && { printf 'cauldron %s (%s)\n' "@@VERSION@@" "@@COMMIT12@@"; exit 0; }
 case "\$*" in
-    *" build threads --json --env-copy --artifact "*|*" build mcp --json --env-copy --artifact "*)
+    *" build threads --json --env-copy --artifact "*|*" build mcp --json --env-copy --artifact "*|*" build inference --json --env-copy --artifact "*|*" build ripples --json --env-copy --artifact "*)
         printf '%s\n' "\$*" >>"\${CLOG:?}"
         root="\${HOME}/.cauldron"; e="\$2"; svc="\$4"; img="\${@: -1}"
-        [[ "\${svc}" == threads ]] && bin=threads || bin=cauldron-mcp
+        [[ "\${svc}" == threads ]] && bin=threads || bin="cauldron-\${svc}"
         c="\$(/usr/bin/sed -n 's/^STAMP://p' "\${img}")"; [[ -n "\${c}" ]] || { echo "stub: image states no commit" >&2; exit 1; }
         b="\${root}/data/shared/builds/\${svc}"; base="\${c:0:12}-release"; /bin/mkdir -p "\${b}"
         k=1; l="\${base}+\${e}"
@@ -1406,7 +1430,7 @@ if grep -qE '^install: \$ .*/bin/cauldron --env prod build threads --json --env-
    && grep -qE '^install: \$ .*/bin/cauldron --env prod build mcp --json --env-copy --artifact .*/libexec/cauldron-mcp$' <<<"${OUT}"; then ok "33: the plan installs threads and mcp from the bundle with --artifact"; else bad "33: no --artifact lines" "${OUT}"; fi
 if has "signatures libexec/cauldron-inference, libexec/cauldron-ripples: arm64, ad-hoc signed, verified (local inference: laid down, not pinned, not started)" \
    && ! grep -qE ' (build|pin|start) (inference|ripples)' <<<"$(grep '^install: \$' <<<"${OUT}")" \
-   && has "local:    local inference (the inference and ripples services) is installed OFF: nothing pinned, nothing started." \
+   && has "local inference: installed OFF (the inference and ripples services): nothing pinned, nothing started." \
    && has "To use it: ${T}/home33/.cauldron/bin/cauldron --env prod build inference   (and ripples; from the bundle's image (no cargo))"; then ok "33: inference and ripples verified, never built, pinned or started; the plan says how to turn them on"; else bad "33: local inference lines wrong" "${OUT}"; fi
 if ! grep -qE 'cargo build|build-threads\.sh' <<<"${OUT}" && has "would place the bundle at ${T}/home33/.cauldron/share/cauldron/releases/${PBV}-${PBC1:0:12}"; then ok "33: no cargo build and no re-sign in the plan; names where the bundle goes"; else bad "33: plan wrong" "${OUT}"; fi
 if [[ -z "$(find "${T}/home33" -mindepth 1 -print -quit)" ]]; then ok "33: dry run wrote nothing under HOME"; else bad "33: dry run wrote" "$(find "${T}/home33")"; fi
@@ -1419,7 +1443,7 @@ want34="$(printf '%s\n' '--env prod env create prod --auto-restart' "--env prod 
 if [[ ${RC} -eq 0 && "$(cat "${CLOG}")" == "${want34}" ]]; then ok "34: rc 0; env create, threads and mcp from the bundle (--artifact), pinned, then install"; else bad "34: rc ${RC}, cauldron calls wrong" "$(cat "${CLOG}")${OUT}"; fi
 if [[ -f "${R1}/libexec/cauldron-inference" && -f "${R1}/libexec/cauldron-ripples" && -f "${T}/home34/.cauldron/share/cauldron/services/inference.toml" && -f "${T}/home34/.cauldron/share/cauldron/services/ripples.toml" ]] \
    && ! grep -qE 'services\.(inference|ripples)' "$(ENVT "${T}/home34")" && [[ ! -e "${T}/home34/.cauldron/data/shared/builds/inference" && ! -e "${T}/home34/.cauldron/data/shared/builds/ripples" ]] \
-   && has "local:    local inference (the inference and ripples services) is installed OFF"; then ok "34: inference and ripples laid down with the bundle and their declarations; not built, not pinned"; else bad "34: local inference layout or pins wrong" "$(find "${T}/home34/.cauldron" 2>&1)$(cat "$(ENVT "${T}/home34")")"; fi
+   && has "local inference: installed OFF (the inference and ripples services)"; then ok "34: inference and ripples laid down with the bundle and their declarations; not built, not pinned"; else bad "34: local inference layout or pins wrong" "$(find "${T}/home34/.cauldron" 2>&1)$(cat "$(ENVT "${T}/home34")")"; fi
 if [[ -f "${R1}/bin/cauldron" && -f "${R1}/libexec/threads" && -f "${T}/home34/.cauldron/share/cauldron/services/threads.toml" && -f "${T}/home34/.cauldron/share/cauldron/mcp/agents.toml" ]]; then ok "34: the bundle at share/cauldron/releases/<version>-<commit>, its declarations at share/cauldron/{services,mcp}"; else bad "34: layout wrong" "$(find "${T}/home34/.cauldron/share" 2>&1)"; fi
 T34="${T}/home34/.cauldron/data/shared/builds/threads/${L1}+prod/threads"
 if EXEC_LOG=/dev/null "${SEAL}/codesign" --verify --strict "${T34}" 2>/dev/null && grep -qx '\[services.threads\]' "$(ENVT "${T}/home34")" && grep -qx '\[services.mcp\]' "$(ENVT "${T}/home34")"; then ok "34: the threads version is the bundle's signed image; threads and mcp pinned"; else bad "34: version or pins wrong" "$(cat "$(ENVT "${T}/home34")" 2>&1)"; fi
@@ -1472,6 +1496,34 @@ RUN_HOME="${H35d}" srun "" --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
 R2d="$(REL2 "${H35d}" "${PBC2:0:12}")"
 if [[ ${RC} -eq 0 ]] && ! grep -qE 'build threads|pin threads' "${CLOG}" && has "THE threads DAEMON IS STILL THE OLD BUILD: it is pinned at ${L1}+prod" && has "build threads --env-copy --artifact ${R2d}/libexec/threads" && has "pin threads <the label that build printed>" && has "threads:  the threads daemon is still the old build (${L1}+prod)"; then ok "35d: no flag: threads left at the old bundle's build, and said, with the two commands"; else bad "35d: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
 sealed_ok "case 35d"
+# 35e: an inference service the user turned on (pinned in env.toml, as
+# `cauldron build inference` + `pin inference` leave it) moves on an upgrade
+# with --replace-running, the same way threads and mcp do: a 0.1.18 inference
+# cannot lease a model to a 0.1.20 threads daemon. ripples, not pinned, is
+# not touched.
+H35e="${T}/home35e"; mkdir -p "${H35e}/.cauldron/data/prod" "${H35e}/.cauldron/share/cauldron/releases"
+# The release its pins name is kept, as the install that made them keeps it
+# (as in 35d: an installed build this installer can name, so not a downgrade).
+/bin/cp -Rp "$(REL "${T}/home34" "${PBC1:0:12}")" "${H35e}/.cauldron/share/cauldron/releases/"
+{ cat "${T}/env35.before"; printf '\n[services.inference]\nversion = "%s"\n' "${L1}"; } >"$(ENVT "${H35e}")"
+cp "$(ENVT "${H35e}")" "${T}/env35e.before"
+: >"${CLOG}"; : >"${EXEC_LOG}"
+RUN_HOME="${H35e}" srun "" --prebuilt "${T}/pb/two/${PBN2}.tar.gz" --replace-running
+R2e="$(REL2 "${H35e}" "${PBC2:0:12}")"
+want35e="$(printf '%s\n' "--env prod build threads --json --env-copy --artifact ${R2e}/libexec/threads" "--env prod pin threads ${L2}+prod" "--env prod build mcp --json --env-copy --artifact ${R2e}/libexec/cauldron-mcp" "--env prod pin mcp ${L2}+prod" "--env prod build inference --json --env-copy --artifact ${R2e}/libexec/cauldron-inference" "--env prod pin inference ${L2}+prod" '--env prod install --replace-running' '--env prod mcp grants')"
+if [[ ${RC} -eq 0 && "$(cat "${CLOG}")" == "${want35e}" ]] && has "inference is pinned at ${L1}, which is NOT this bundle's build"; then ok "35e: a pinned inference is installed from the new bundle and re-pinned, after threads and mcp; ripples (not pinned) untouched"; else bad "35e: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+if [[ "$(pinned_in "${H35e}" inference)" == "${L2}+prod" ]] && /usr/bin/diff <(grep -v '^version = ' "${T}/env35e.before") <(grep -v '^version = ' "$(ENVT "${H35e}")") >/dev/null; then ok "35e: env.toml: inference at the new build, every other line kept"; else bad "35e: env.toml" "$(cat "$(ENVT "${H35e}")")"; fi
+if has "services: inference re-pinned at ${L2}+prod (it was ${L1})" && ! has "is installed OFF" && ! has "STILL THE OLD BUILD"; then ok "35e: done names the inference re-pin, and does not say local inference is off"; else bad "35e: done lines" "${OUT}"; fi
+sealed_ok "case 35e"
+# 35f: without --replace-running the inference pin is left, and said, with the
+# two commands that move it.
+H35f="${T}/home35f"; mkdir -p "${H35f}/.cauldron/data/prod" "${H35f}/.cauldron/share/cauldron/releases"; cp "${T}/env35e.before" "$(ENVT "${H35f}")"
+/bin/cp -Rp "$(REL "${T}/home34" "${PBC1:0:12}")" "${H35f}/.cauldron/share/cauldron/releases/"
+: >"${CLOG}"; : >"${EXEC_LOG}"
+RUN_HOME="${H35f}" srun "" --prebuilt "${T}/pb/two/${PBN2}.tar.gz"
+R2f="$(REL2 "${H35f}" "${PBC2:0:12}")"
+if [[ ${RC} -eq 0 ]] && ! grep -qE 'build inference|pin inference' "${CLOG}" && [[ "$(pinned_in "${H35f}" inference)" == "${L1}" ]] && has "THE inference SERVICE IS STILL THE OLD BUILD: it is pinned at ${L1}" && has "build inference --env-copy --artifact ${R2f}/libexec/cauldron-inference" && has "pin inference <the label that build printed>" && has "inference: the inference service is still the old build (${L1})"; then ok "35f: no flag: inference left at its build, and said in 4d and at the end, with the two commands"; else bad "35f: rc ${RC}" "$(cat "${CLOG}")${OUT}"; fi
+sealed_ok "case 35f"
 
 pb_refused() {  # <tag> <home> <expected text>
     if [[ ${RC} -eq 2 ]] && has "$3" && has "Nothing was installed, written or loaded." && [[ ! -s "${CLOG}" ]] && [[ ! -e "$2/.cauldron" ]] && no_stage "$2"; then

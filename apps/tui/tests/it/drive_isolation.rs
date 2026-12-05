@@ -88,6 +88,8 @@ const NOT_ENDPOINT: &[(&str, &str)] = &[
     ("TUI_LOGIN_EXCHANGE_SECS", "the login's wait for the code exchange, in seconds; points at nothing"),
     ("TUI_LOGIN_CODE_SECS", "the login's wait for a pasted code, in seconds; points at nothing"),
     ("THREADS_SECRET", "a credential, not an address"),
+    ("TUI_THREADS_SECRET_FILE", "the path of the threads daemon's door key (a credential), set by `main` from the environment; not an address"),
+    ("THREADS_SECRET_FILE", "the path of the threads daemon's door key (a credential); not an address"),
     // REL-1.S1c re-justified (REL-1.S1b-I F-A): it names WHICH environment
     // under the root — `data/<name>/` — so once CAULDRON_HOME (ENDPOINT) is a
     // scratch root every name it can pick is a scratch dir; and for the chat
@@ -116,6 +118,7 @@ const NOT_ENDPOINT: &[(&str, &str)] = &[
     ("TUI_MIC_PLAY", "local playback command"),
     ("TUI_LOCAL_MODELS", "a list of local model ids the new-thread box offers, not an address"),
     ("RETRANSCRIBE_MODEL", "local model name"),
+    ("TUI_LOCAL_MODELS", "the model ids the thread sheet offers; names no address — the daemon decides where they run"),
     ("TUI_POOL_ACCOUNTS_TOOL", "`tui pool` only; no drive script runs the pool verb"),
     ("CLAUDE_ACCOUNTS_HOME", "set on the `tui pool` helper child (the threads store), never read by the face; no drive script runs the pool verb"),
     ("CLAUDE_CONFIG_DIR", "`tui pool` only; account config dir"),

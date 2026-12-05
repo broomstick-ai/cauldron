@@ -32,6 +32,16 @@ use threads::shape::{
 use threads::{build_manager, ThreadManager};
 use shapewire::cell::Cells;
 
+/// The door key PROVED against a welcome's challenge (`shapewire::door`): the
+/// `auth` frame a current client sends. Never carries the key.
+fn door_auth(welcome: &Value, key: &str) -> Value {
+    shapewire::door::respond(welcome, Some(key))
+        .expect("a v2 challenge")
+        .expect("auth is required")
+        .auth_frame(json!({}))
+}
+
+
 // ─────────────────────────────────────────────────────────────────────────────
 // fixture
 // ─────────────────────────────────────────────────────────────────────────────
@@ -454,7 +464,8 @@ async fn an_unauthenticated_connection_is_refused_and_pushed_nothing() {
 
     // And the gate really opens, so the refusals above were the gate and not a
     // broken fixture.
-    c.send(json!({"type":"auth","secret":"shibboleth"})).await;
+    let proof = door_auth(&c.welcome, "shibboleth");
+    c.send(proof).await;
     let ack = c.next().await.expect("an auth_ack");
     assert_eq!(ack["ok"], json!(true), "{ack}");
     let r = c.request("r2", "threads/list", json!({})).await;
@@ -1307,7 +1318,8 @@ async fn the_handshake_gates_the_grant() {
 
     // A WRONG secret is issued nothing either.
     let mut bad = Client::connect(addr).await;
-    bad.send(json!({"type":"auth","secret":"wrong"})).await;
+    let wrong = door_auth(&bad.welcome, "wrong");
+    bad.send(wrong).await;
     let ack = bad.next().await.expect("an auth_ack");
     assert_eq!(ack["ok"], json!(false));
     assert!(
@@ -1316,7 +1328,8 @@ async fn the_handshake_gates_the_grant() {
     );
 
     // The right one is.
-    c.send(json!({"type":"auth","secret":"shibboleth"})).await;
+    let proof = door_auth(&c.welcome, "shibboleth");
+    c.send(proof.clone()).await;
     let ack = c.next().await.expect("an auth_ack");
     assert_eq!(ack["ok"], json!(true));
     let token = ack["bearer"].as_str().expect("the grant").to_string();
@@ -1324,7 +1337,7 @@ async fn the_handshake_gates_the_grant() {
 
     // **IDEMPOTENT PER CONNECTION.** A second `auth` frame must not orphan the
     // first token by handing out a second.
-    c.send(json!({"type":"auth","secret":"shibboleth"})).await;
+    c.send(proof).await;
     let again = c.next().await.expect("an auth_ack");
     assert_eq!(
         again["bearer"].as_str(),

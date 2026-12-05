@@ -987,6 +987,7 @@ fn every_event_variant() -> Vec<ThreadEvent> {
             slash_commands: vec![],
             api_key_source: None,
             agents: v.clone(),
+            resource: None,
         },
         E::Compacted {
             trigger: "t".into(),

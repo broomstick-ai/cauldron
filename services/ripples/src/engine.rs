@@ -483,7 +483,9 @@ pub fn execute_with(ctx: &Ctx, p: &Prepared, opts: &Opts<'_>) -> Value {
     let j = |event: &str, extra: Value| ctx.journal.write(run, &ask.cauldron, &ask.dump, event, extra);
     let first = ask.model.clone().unwrap_or_else(|| FIRST_MODEL.to_string());
     let backend = ctx.inference.name_for(&first);
-    let mut started = json!({"model": first, "package": format!("{}@{}", package::PACKAGE, package::VERSION), "backend": backend});
+    // LM4 R3 F5: every line the journal keeps says the model by its own
+    // name and where it ran; the routing id stays in memory.
+    let mut started = json!({"model": crate::local::name_of(&first), "resource": crate::local::resource_of(&first), "package": format!("{}@{}", package::PACKAGE, package::VERSION), "backend": backend});
     if let Some(n) = ask.force_budget {
         started["force_budget"] = json!(n);
     }
@@ -541,7 +543,8 @@ pub fn execute_with(ctx: &Ctx, p: &Prepared, opts: &Opts<'_>) -> Value {
         v["usage"] = json!(usage);
         v["input_total"] = json!(usage.input_total());
         v["calls"] = json!(calls);
-        v["models"] = json!(models);
+        v["models"] = json!(models.iter().map(|m| crate::local::name_of(m)).collect::<Vec<_>>());
+        v["resource"] = json!(crate::local::resource_of(&first));
         v["backend"] = json!(backend);
         if let Some(path) = keep_answer(ctx, opts, run, &kept) {
             v["debug_file"] = json!(path);
@@ -774,7 +777,7 @@ pub fn execute_with(ctx: &Ctx, p: &Prepared, opts: &Opts<'_>) -> Value {
             if let Some(v) = over_caps(ctx, p, lines, calls_cap, tokens_cap, &budget_note, this_est) {
                 return Err(v);
             }
-            Ok(json!({"n": calls + 1, "call_id": call_id, "model": model, "estimated_input_tokens": this_est, "cauldron_id": p.identity}))
+            Ok(json!({"n": calls + 1, "call_id": call_id, "model": crate::local::name_of(&model), "resource": crate::local::resource_of(&model), "estimated_input_tokens": this_est, "cauldron_id": p.identity}))
         });
         match begun {
             Ok(Ok(())) => {}
@@ -817,7 +820,7 @@ pub fn execute_with(ctx: &Ctx, p: &Prepared, opts: &Opts<'_>) -> Value {
         let busy_now = matches!(answer, Err(Failure::Busy(_)));
         let held = (busy_now || matches!(answer, Err(Failure::Parked { .. }))) && call_usage.input_total() == 0 && call_usage.output_tokens == 0;
         let charged = if held || matches!(answer, Err(Failure::Unsupported(_)) | Err(Failure::Unavailable(_))) { call_usage.input_total() } else { call_usage.input_total().max(this_est) };
-        let mut called = json!({"n": calls, "call_id": call_id, "model": model, "answered_by": answered_by, "usage": call_usage, "input_total": call_usage.input_total(), "charged": charged});
+        let mut called = json!({"n": calls, "call_id": call_id, "model": crate::local::name_of(&model), "resource": crate::local::resource_of(&model), "answered_by": crate::local::name_of(&answered_by), "usage": call_usage, "input_total": call_usage.input_total(), "charged": charged});
         if let Err(f) = &answer {
             called["failure"] = json!(f.code());
         }
@@ -1175,7 +1178,8 @@ fn with_revs(mut args: Value, revs: &Option<Value>) -> Value {
 fn put_args(p: &Prepared, step: &str, model: &str, records: Value) -> Value {
     json!({
         "cauldron": p.ask.cauldron, "dump": p.ask.dump, "run": p.run, "step": step,
-        "package": package::PACKAGE, "version": package::VERSION, "model": model, "records": records,
+        "package": package::PACKAGE, "version": package::VERSION, "model": crate::local::name_of(model),
+        "resource": crate::local::resource_of(model), "records": records,
     })
 }
 

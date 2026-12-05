@@ -338,6 +338,18 @@ run()  {
 # Claude Code process, which is not always a terminal's.
 # The closing line for an mcp pin left on an old build (step 4c).
 # The closing line for a threads pin left on an old build (step 4b, #31).
+old_local_note() {
+    local svc
+    for svc in ${LOCAL_SVCS}; do
+        [[ "$(local_flag "${svc}" OLD)" == 1 && "$(local_flag "${svc}" REPIN)" != 1 ]] || continue
+        say ""
+        if [[ "${svc}" == inference ]]; then
+            say "${svc}: the ${svc} service is still the old build ($(local_pin "${svc}")); this release's threads daemon cannot lease a model from it, so local threads fail until it is moved (step 4d's two commands, or this install again with --replace-running)."
+        else
+            say "${svc}: the ${svc} service is still the old build ($(local_pin "${svc}")); step 4d's two commands move it (or this install again with --replace-running)."
+        fi
+    done
+}
 old_threads_note() {
     [[ ${THREADS_OLD_LEFT:-0} -eq 1 ]] || return 0
     say ""
@@ -373,8 +385,14 @@ name_only_note() {
 local_inference_note() {
     local c="${ROOT}/bin/cauldron" from="from this checkout (cargo)"
     [[ -z "${PREBUILT}" ]] || from="from the bundle's image (no cargo)"
+    if [[ -n "$(local_pin inference)$(local_pin ripples)" ]]; then
+        say ""
+        say "local inference: turned on in '${ENV_NAME}' (step 4d above says each service's build);"
+        say "            ${c} inference status --env ${ENV_NAME} says what is still missing (llama-server, a model)."
+        return 0
+    fi
     say ""
-    say "local:    local inference (the inference and ripples services) is installed OFF: nothing pinned, nothing started."
+    say "local inference: installed OFF (the inference and ripples services): nothing pinned, nothing started."
     say "          To use it: ${c} --env ${ENV_NAME} build inference   (and ripples; ${from})"
     say "            then ${c} --env ${ENV_NAME} pin inference <the version it printed>, and start inference;"
     say "            then ${c} inference status --env ${ENV_NAME}, which says what is still missing (llama-server, a model)."
@@ -720,6 +738,39 @@ THREADS_HEAD=""
 THREADS_STATE=""
 THREADS_REPIN=0
 if [[ -e "${MANIFEST}" && ${NEED_THREADS} -eq 0 ]] && threads_pinned; then THREADS_PIN="$(pinned_version threads)"; fi
+# EXISTING local-inference pins (step 4d): an `inference` or `ripples`
+# service the user turned on (`cauldron build inference`, then `pin
+# inference`). An install never pins them first, but an upgrade moves a pin
+# that is there the same way it moves threads and mcp: a threads daemon of
+# this release leases its model from the inference service, which an older
+# inference service cannot do. Per service (bash 3.2: no associative arrays),
+# LOCAL_PIN_<svc> is the version found, LOCAL_REPIN_<svc>=1 when 4d re-pins
+# it, LOCAL_OLD_<svc>=1 when it is left at another build, LOCAL_PINNED_<svc>
+# what 4d pinned.
+LOCAL_SVCS="inference ripples"
+NEED_LOCAL=0
+for _s in ${LOCAL_SVCS}; do
+    eval "LOCAL_PIN_${_s}=''; LOCAL_REPIN_${_s}=0; LOCAL_OLD_${_s}=0; LOCAL_PINNED_${_s}=''"
+    if [[ -e "${MANIFEST}" ]]; then eval "LOCAL_PIN_${_s}=\"\$(pinned_version ${_s})\""; fi
+done
+unset _s
+local_pin() { eval "printf '%s' \"\${LOCAL_PIN_$1}\""; }
+local_flag() { eval "printf '%s' \"\${LOCAL_$2_$1}\""; }
+# plan_local <head> <what>: step 2c's plan for each pinned local service.
+plan_local() {
+    local svc pin state
+    for svc in ${LOCAL_SVCS}; do
+        pin="$(local_pin "${svc}")"
+        [[ -n "${pin}" ]] || continue
+        if [[ -n "$1" ]]; then state="$(pin_state "${pin}" "$1")"; else state=unknown; fi
+        if plan_repin "${svc}" "${state}" "${pin}" "${1:-?}" "$2"; then
+            eval "LOCAL_REPIN_${svc}=1"
+            NEED_LOCAL=1
+        elif [[ "${state}" != current ]]; then
+            eval "LOCAL_OLD_${svc}=1"
+        fi
+    done
+}
 # pin_state <pinned version> <commit, 12 characters>: `current` when the
 # version's label starts with that commit (`<commit>-<profile>+<env>`) and is
 # not a `-dirty` build, else `old`.
@@ -1480,6 +1531,7 @@ if [[ -n "${PREBUILT}" ]]; then
             THREADS_REPIN=1
         fi
     fi
+    plan_local "${PB_COMMIT:0:12}" "this bundle"
 fi
 
 if [[ -z "${PREBUILT}" ]]; then
@@ -1530,7 +1582,16 @@ if [[ -n "${THREADS_PIN}" ]]; then
         NEED_THREADS=1
     fi
 fi
-if [[ ${NEED_THREADS} -eq 0 && ${NEED_MCP} -eq 0 ]]; then
+if [[ -n "$(local_pin inference)$(local_pin ripples)" ]]; then
+    LOCAL_HEAD=""
+    if command -v git >/dev/null 2>&1; then
+        resolve_base_tree
+        build_tree inference
+        LOCAL_HEAD="$(git -C "${TREE}" rev-parse --short=12 HEAD 2>/dev/null || true)"
+    fi
+    plan_local "${LOCAL_HEAD:0:12}" "this checkout"
+fi
+if [[ ${NEED_THREADS} -eq 0 && ${NEED_MCP} -eq 0 && ${NEED_LOCAL} -eq 0 ]]; then
     say "steps 4b and 4c will build nothing for '${ENV_NAME}' (threads is not built here, and mcp is already pinned), so the tree is not checked"
 else
     command -v git >/dev/null 2>&1 \
@@ -1540,6 +1601,9 @@ else
     CHECKED=" $(cd -P "${REPO}" && pwd -P) "
     if [[ ${NEED_THREADS} -eq 1 ]]; then check_build_tree threads 4b; fi
     if [[ ${NEED_MCP} -eq 1 ]]; then check_build_tree mcp 4c; fi
+    for _s in ${LOCAL_SVCS}; do
+        if [[ "$(local_flag "${_s}" REPIN)" == 1 ]]; then check_build_tree "${_s}" 4d; fi
+    done
 fi
 fi
 
@@ -1887,6 +1951,63 @@ if [[ ${CREATED_ENV} -eq 1 || ${RESUME_THREADS} -eq 1 ]]; then
     run rm -f "${THREADS_PENDING}"
 fi
 
+# ── 4d. local inference services already turned on ──────────────────────────
+# Only a service the user pinned: an install never pins inference or ripples
+# itself (local_inference_note). Built and re-pinned as 4c does mcp; the
+# supervisor moves the running service; the script stops nothing.
+if [[ -n "$(local_pin inference)$(local_pin ripples)" ]]; then
+step "4d. local inference services already turned on in '${ENV_NAME}'"
+for svc in ${LOCAL_SVCS}; do
+    pin="$(local_pin "${svc}")"
+    [[ -n "${pin}" ]] || continue
+    if [[ "$(local_flag "${svc}" REPIN)" != 1 ]]; then
+        if [[ "$(local_flag "${svc}" OLD)" == 1 ]]; then
+            say "  THE ${svc} SERVICE IS STILL THE OLD BUILD: it is pinned at ${pin}, left exactly as it is."
+            if [[ "${svc}" == inference ]]; then
+                say "  This release's threads daemon leases its model from the inference service, which that build cannot do, so local threads fail until it is moved:"
+            fi
+            if [[ -n "${PREBUILT}" ]]; then
+                say "    ${CAULDRON} --env ${ENV_NAME} build ${svc} --env-copy --artifact ${PB_LIBEXEC}/cauldron-${svc}"
+            else
+                say "    ${CAULDRON} --env ${ENV_NAME} build ${svc} --env-copy"
+            fi
+            say "    then: ${CAULDRON} --env ${ENV_NAME} pin ${svc} <the label that build printed>"
+            say "  (or run this install again with --replace-running, which does both)"
+        else
+            say "${svc} is pinned at ${pin}; left as it is"
+        fi
+        continue
+    fi
+    say "${svc} is pinned in ${MANIFEST} at ${pin}, not this install's build: re-pinning it (upgrade,"
+    say "  --replace-running). \`cauldron pin\` writes the new pin, and the supervisor moves the running"
+    say "  ${svc} service to it; every other pin and setting in env.toml is left exactly as it is"
+    LB=(build "${svc}" --json --env-copy)
+    if [[ -n "${PREBUILT}" ]]; then LB+=(--artifact "${PB_LIBEXEC}/cauldron-${svc}"); fi
+    printf 'install: $'; printf ' %q' "${CAULDRON}" --env "${ENV_NAME}" "${LB[@]}"; printf '\n'
+    if [[ ${DRY} -eq 1 ]]; then
+        label="<label>+${ENV_NAME}"
+    else
+        build_json="$("${CAULDRON}" --env "${ENV_NAME}" "${LB[@]}")"
+        labels="$(grep -oE '"label"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"${build_json}" | sed -E 's/.*"([^"]*)"$/\1/')"
+        [[ -n "${labels}" && "$(wc -l <<<"${labels}" | tr -d ' ')" == 1 ]] \
+            || die "\`cauldron build ${svc} --json --env-copy\` did not name exactly one version label; it printed: ${build_json}"
+        [[ "${labels}" =~ ^[^+/]+\+${ENV_NAME}(\.[0-9]+)?$ ]] \
+            || die "\`cauldron build ${svc} --env-copy\` returned version '${labels}', which is not a copy of its own for '${ENV_NAME}' (<label>+${ENV_NAME}); nothing was pinned."
+        label="${labels}"
+        CLAIMED="${ROOT}/data/shared/builds/${svc}/${label}"
+        say "built ${svc} as this environment's own version ${label}"
+    fi
+    if [[ ${DRY} -eq 0 && "$(pinned_version "${svc}")" != "${pin}" ]]; then
+        say "${svc} was re-pinned in ${MANIFEST} while this run built it; that pin is left as it is, and the version this run built is removed"
+        rm -rf "${CLAIMED}"; CLAIMED=""
+    else
+        run "${CAULDRON}" --env "${ENV_NAME}" pin "${svc}" "${label}"
+        CLAIMED=""
+        eval "LOCAL_PINNED_${svc}=\"\${label}\""
+    fi
+done
+fi
+
 # ── 5. supervisor ───────────────────────────────────────────────────────────
 # place_declarations (prebuilt only): the bundle's shipped service and MCP
 # tool declarations at ${ROOT}/share/cauldron/{services,mcp}, which the
@@ -1990,6 +2111,7 @@ if [[ ${DRY} -eq 1 ]]; then
     fi
     old_threads_note
     old_mcp_note
+    old_local_note
     local_inference_note
     bridge_note
     if [[ -n "${VERSION_LINE}" ]]; then say ""; say "version:  ${VERSION_LINE}"; fi
@@ -2017,9 +2139,16 @@ elif [[ -n "${MCP_PINNED}" ]]; then
     say "services: mcp pinned at ${MCP_PINNED}; every cauldron is closed to it until you run, in a terminal:"
     say "            ${ROOT}/bin/cauldron mcp grant <cauldron> --env ${ENV_NAME} --project <dir>"
 fi
+for svc in ${LOCAL_SVCS}; do
+    if [[ -n "$(local_flag "${svc}" PINNED)" ]]; then
+        say "services: ${svc} re-pinned at $(local_flag "${svc}" PINNED) (it was $(local_pin "${svc}")); the supervisor runs that build."
+        say "            to go back: ${INSTALLED_BIN} --env ${ENV_NAME} rollback ${svc}"
+    fi
+done
 say "more:     cauldron build <service>   then   cauldron pin <service> <label>"
 old_threads_note
 old_mcp_note
+old_local_note
 name_only_note
 # `cauldron` is only a bare command once ${ROOT}/bin is on PATH; install
 # never edits a shell startup file, so it says exactly how (REL-4.S5 D1).

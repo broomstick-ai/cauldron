@@ -241,6 +241,9 @@ fn in3_status_says_what_is_missing_and_how_to_get_it() {
     assert!(m[1].contains("No usable llama-server") && m[1].contains("brew install llama.cpp") && m[1].contains("build 6000 or later"), "{m:?}");
     assert!(m[2].contains("No model is registered") && m[2].contains("models pull qwen") && m[2].contains("models add"), "{m:?}");
     assert!(err.contains("missing: No usable llama-server"), "{err}");
+    // The `claude` CLI local threads run: none on this PATH, so it is listed.
+    assert!(m.iter().any(|x| x.contains("No `claude` CLI for local threads") && x.contains("No Claude account or login is needed")), "{m:?}");
+    assert_eq!(v["claude_cli"]["found"], false, "{v}");
 
     let bin = s.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -248,8 +251,16 @@ fn in3_status_says_what_is_missing_and_how_to_get_it() {
     std::fs::write(&fake, "#!/bin/sh\necho 'version: 0.9.0 (build 5000, abc)'\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A stand-in `claude` that answers `--version` (and is never asked
+    // anything else here).
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\n[ \"$1\" = --version ] && echo '9.9.9 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let (v, _) = status(&path);
+    assert_eq!(v["claude_cli"]["found"], true, "{v}");
+    assert!(v["claude_cli"]["version"].as_str().unwrap().starts_with("9.9.9 (Claude Code) at "), "{v}");
+    assert!(!v["missing"].to_string().contains("`claude` CLI"), "{v}");
     let all = v["missing"].to_string();
     assert!(all.contains("build 5000; build 6000 or later is needed") && all.contains("brew upgrade llama.cpp"), "{all}");
 

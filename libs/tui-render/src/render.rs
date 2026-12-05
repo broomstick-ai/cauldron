@@ -263,13 +263,11 @@ fn rename_modal_height(
         .map(|f| f.buf.layout(rename_modal_inner(w)).len())
         .unwrap_or(1)
         .max(1);
-    // top rule + the name + bottom rule
-    (typed + 2).clamp(
-        MIN_RENAME_MODAL_ROWS,
-        RENAME_MODAL_MAX_ROWS
-            .min(room.saturating_sub(1))
-            .max(MIN_RENAME_MODAL_ROWS),
-    )
+    // A new thread's rows (runs on, model) sit under the name (LM4).
+    let extra = sheet.as_ref().map(|s| s.rows.len()).unwrap_or(0);
+    // top rule + the name + its rows + bottom rule
+    let most = (RENAME_MODAL_MAX_ROWS + extra).min(room.saturating_sub(1)).max(MIN_RENAME_MODAL_ROWS);
+    (typed + 2 + extra).clamp((MIN_RENAME_MODAL_ROWS + extra).min(most), most)
 }
 
 /// The width the name is laid out against inside the modal's rules.
@@ -712,7 +710,8 @@ fn rename_modal_band(
     ));
     let inner = rename_modal_inner(w);
     let pad = " ".repeat(GUTTER + 1);
-    let body_rows = rows.saturating_sub(2);
+    let box_rows: Vec<&crate::model::SheetRow> = sheet.as_ref().map(|s| s.rows.iter().collect()).unwrap_or_default();
+    let body_rows = rows.saturating_sub(2).saturating_sub(box_rows.len()).max(1);
     match sheet.as_ref().and_then(|s| s.field.as_ref()) {
         // A modal with no field is a shell bug, not a state. An honest sentence
         // beats a panic inside a render, and beats an empty box that looks
@@ -748,6 +747,15 @@ fn rename_modal_band(
                 });
             }
         }
+    }
+    // **A NEW THREAD'S TWO ROWS** (LM4): `runs on …` and `model …`, each
+    // with what changes it.
+    for r in &box_rows {
+        let mut segs = vec![Seg::new(pad.clone(), palette::base()), Seg::new(r.stem.clone(), palette::ink())];
+        if let Some(h) = r.hint.as_deref() {
+            segs.push(Seg::new(format!("   {h}"), palette::muted()));
+        }
+        out.push(line_from(segs, w));
     }
     // The closing rule earns its row for the composer band's reason: without
     // it the name sits directly on the footer's key hints and the two read as
@@ -1997,6 +2005,11 @@ fn band_row(
             ),
         ),
     ];
+    // A local thread says so on its band row too: rank 0, leftmost in
+    // the right-aligned tail, so every other column stays aligned.
+    if crate::model::is_local_model(&r.model) {
+        tail.insert(0, (0, Seg::new(" local inference", palette::amber())));
+    }
     let tail_w = drop_tail_to_floor(&mut tail, w);
 
     let label_style = if selected {
@@ -2493,6 +2506,11 @@ fn thread_row(
             ),
         ),
     ];
+    // **A LOCAL THREAD SAYS SO ON ITS ROW, AT EVERY WIDTH**: rank 0,
+    // never dropped, first in the tail.
+    if crate::model::is_local_model(&r.model) {
+        tail.insert(0, (0, Seg::new(" local inference", palette::amber())));
+    }
     let tail_w = drop_tail_to_floor(&mut tail, w);
 
     // TWO COLUMNS EITHER WAY: cursor then pin. A pinned row is marked where it
@@ -2744,10 +2762,13 @@ fn block_height(held: &[Block], i: usize, vs: &ViewState, now: DateTime<Utc>, w:
     let mut hsh = std::collections::hash_map::DefaultHasher::new();
     block_key(&held[i], &mut hsh);
     match i.checked_sub(1).map(|p| &held[p]) {
-        Some(Block::Message { sender, .. }) => (1u8, *sender == Sender::User).hash(&mut hsh),
+        // The previous reply's turn model decides whether this one opens a
+        // new header, so it is part of the key.
+        Some(Block::Message { sender, model, .. }) => (1u8, *sender == Sender::User, model).hash(&mut hsh),
         Some(_) => 2u8.hash(&mut hsh),
         None => 3u8.hash(&mut hsh),
     }
+    crate::model::speaker_of(vs.header.model.as_deref()).hash(&mut hsh);
     w.hash(&mut hsh);
     vs.tz_offset_minutes.hash(&mut hsh);
     let key = hsh.finish();
@@ -2773,9 +2794,10 @@ fn block_height(held: &[Block], i: usize, vs: &ViewState, now: DateTime<Utc>, w:
 fn block_key(b: &Block, hsh: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     match b {
-        Block::Message { id, sender, text, note, meta, expandable, open, .. } => {
+        Block::Message { id, sender, text, note, meta, expandable, open, model, .. } => {
             0u8.hash(hsh);
             (*sender == Sender::User).hash(hsh);
+            model.hash(hsh);
             text.hash(hsh);
             note.hash(hsh);
             meta.hash(hsh);
@@ -3256,6 +3278,7 @@ fn lay_out(blocks: &[Block], vs: &ViewState, now: DateTime<Utc>, w: usize) -> La
 /// THREAD-LOAD-LATENCY F3: the transcript lays out only the blocks the
 /// viewport can reach, not all 4,000, on every paint.
 fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Utc>, w: usize) -> Laid {
+    let speaker = crate::model::speaker_of(vs.header.model.as_deref());
     let tz = vs.tz_offset_minutes;
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut texts: Vec<Option<RowText>> = Vec::new();
@@ -3264,6 +3287,16 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
     let narrow = w <= geom::NARROW_WIDTH as usize;
     let mut last_sender: Option<Sender> = match start.checked_sub(1).and_then(|p| blocks.get(p)) {
         Some(Block::Message { sender, .. }) => Some(*sender),
+        _ => None,
+    };
+    // each reply is named by ITS turn's model, and a change of
+    // speaker between two adjacent replies starts a new header.
+    let speaker_for = |m: &Option<String>| match m {
+        Some(m) => crate::model::speaker_of(Some(m)),
+        None => speaker.clone(),
+    };
+    let mut last_speaker: Option<String> = match start.checked_sub(1).and_then(|p| blocks.get(p)) {
+        Some(Block::Message { sender: Sender::Assistant, model, .. }) => Some(speaker_for(model)),
         _ => None,
     };
     let laid_above = start > 0;
@@ -3279,8 +3312,10 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
                 text,
                 note,
                 meta,
+                model,
                 ..
             } => {
+                let this_speaker = speaker_for(model);
                 // Consecutive same-sender ASSISTANT messages group under one
                 // header.
                 //
@@ -3293,7 +3328,10 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
                 // box is the MESSAGE ID and an id is per message. Grouping two
                 // of his messages would print one id over two of them, which is
                 // worse than printing none.
-                let heads = *sender == Sender::User || last_sender != Some(*sender) || note.is_some();
+                let heads = *sender == Sender::User
+                    || last_sender != Some(*sender)
+                    || note.is_some()
+                    || last_speaker.as_deref() != Some(this_speaker.as_str());
                 if heads {
                     if !out.is_empty() || laid_above {
                         out.push(blank_row(w));
@@ -3301,7 +3339,7 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
                     }
                     out.push(match sender {
                         Sender::Assistant => {
-                            run_header(*ts, tz, now, narrow, note.as_deref(), w)
+                            run_header(&this_speaker, *ts, tz, now, narrow, note.as_deref(), w)
                         }
                         Sender::User => paper_head(
                             &id.message_id,
@@ -3321,6 +3359,7 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
                     texts.push(None);
                 }
                 last_sender = Some(*sender);
+                last_speaker = (*sender == Sender::Assistant).then(|| this_speaker.clone());
                 // **THE PROSE STYLE AND THE CODE STYLE ARE ONE DECISION, PER
                 // SENDER.** An inline-code chip has to be distinguishable from
                 // the background it sits on, and the two lanes do not share
@@ -3372,6 +3411,7 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
                 ..
             } => {
                 last_sender = None;
+                last_speaker = None;
                 blob(
                     unit,
                     *glyph,
@@ -3387,6 +3427,7 @@ fn lay_out_from(blocks: &[Block], start: usize, vs: &ViewState, now: DateTime<Ut
             }
             Block::Rule { text } => {
                 last_sender = None;
+                last_speaker = None;
                 let label = if text.is_empty() {
                     String::new()
                 } else {
@@ -3578,6 +3619,9 @@ fn blob(
 /// thing that says a run has started, which is why it survives at 60 columns
 /// with the word `claude` on it and nothing else.
 fn run_header(
+    // `claude`, or the local model a local thread runs on (
+    // `crate::model::speaker_of`).
+    speaker: &str,
     ts: Option<DateTime<Utc>>,
     tz: i32,
     now: DateTime<Utc>,
@@ -3589,13 +3633,13 @@ fn run_header(
     w: usize,
 ) -> Line<'static> {
     let mut label = if narrow {
-        "claude".to_string()
+        speaker.to_string()
     } else {
         match ts {
-            Some(ts) => format!("claude · {} · {}", clock(ts, tz), geom::fmt_age(now - ts)),
+            Some(ts) => format!("{speaker} · {} · {}", clock(ts, tz), geom::fmt_age(now - ts)),
             // A timestamp we were not given is not one we may guess at, and
             // the arrival time is the specific guess that looks right.
-            None => "claude · ? · ?".to_string(),
+            None => format!("{speaker} · ? · ?"),
         }
     };
     if let Some(n) = note {
@@ -6036,6 +6080,7 @@ mod tests {
                     text: format!("question {i}"),
                     note: None,
                     meta: Vec::new(),
+                    model: None,
                     key: None,
                     expandable: false,
                     open: false,
@@ -6063,6 +6108,7 @@ mod tests {
                     },
                     note: (i % 11 == 2).then(|| "writing".to_string()),
                     meta: Vec::new(),
+                    model: None,
                     key: None,
                     expandable: i % 13 == 0,
                     open: false,
@@ -6274,6 +6320,7 @@ mod tests {
             text: "one two three".into(),
             note: None,
             meta: Vec::new(),
+            model: None,
             key: None,
             expandable: false,
             open: false,

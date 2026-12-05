@@ -533,6 +533,13 @@ struct Child {
     /// the park and launches it: a new build is the operator's fix, and the
     /// park warning tells him to pin one. The same build stays parked.
     parked_on: Option<Option<String>>,
+    /// **WHY A LAUNCH OF `parked_on` WAS REFUSED** (`local_guard`): set when
+    /// the park is the downgrade guard refusing a `threads` build older than
+    /// local threads and the door key — not a failure, not counted, never
+    /// retried. Served on `STATUS` (`parked_by = "downgrade"`, `refused`).
+    /// Cleared with the park: a pin to another build, or a launch the
+    /// override (`allow-downgrade.threads` naming that build) lets through.
+    refused: Option<String>,
     /// Was this child re-attached from the registry rather than forked by this
     /// incarnation? Carried so the status answer can say so: a re-attached
     /// child's pid is one the daemon read, not one it was handed, and the
@@ -580,6 +587,7 @@ impl Child {
             start_failures: 0,
             parked: false,
             parked_on: None,
+            refused: None,
             reattached,
             launches: 0,
             launched_at: None,
@@ -699,6 +707,20 @@ struct Daemon {
     /// (R5.S2b): the host locks per server, so one stuck tool cannot stall
     /// another connection's `MCP_TOOLS` or `MCP_CALL`.
     tools: Arc<mcp_host::ToolHost>,
+    /// **THE SEAM KEY** (`data/<env>/supervisor.secret`, 0600, minted at every
+    /// start): the first word of every command that changes something —
+    /// `STOP`, `RESTART`, `MCP_CALL`, `MCP_SLEEP`. The reading words
+    /// (`STATUS`, `MCP_TOOLS`, `MCP_STATUS`, `HELLO`, `WARNINGS`) need none.
+    key: String,
+}
+
+/// The refusal of a command that did not carry the seam key.
+fn unkeyed(c: &mut Conn<'_>, verb: &str) -> Result<()> {
+    c.line(&format!(
+        "ERR unauthorized: `{verb}` needs this supervisor's key (data/<env>/{}) as its first word",
+        env::door_keys::SUPERVISOR_FILE
+    ))?;
+    Ok(())
 }
 
 /// The operator's asks, as a closed set. `OR-182`'s *"AUI only needs to send a
@@ -806,8 +828,10 @@ impl Daemon {
                     "parked_by": match (ch.parked, &ch.parked_on) {
                         (false, _) => serde_json::Value::Null,
                         (true, None) => "stop".into(),
+                        (true, Some(_)) if ch.refused.is_some() => "downgrade".into(),
                         (true, Some(_)) => "failures".into(),
                     },
+                    "refused": ch.refused.clone().filter(|_| ch.parked),
                     "parked_on": ch.parked_on.clone().flatten(),
                     "deferred": deferral_of(name).map(|d| serde_json::json!({
                         "repin_to": d.repin_to, "running": d.running, "since": d.since,
@@ -828,10 +852,20 @@ impl Daemon {
         Ok(())
     }
 
+    /// What follows the key in `rest`, or `None` when `rest` does not start
+    /// with this start's seam key. Constant time.
+    fn keyed<'a>(&self, rest: &'a str) -> Option<&'a str> {
+        let rest = rest.trim_start();
+        let (k, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        env::door_keys::same(k, &self.key).then_some(after)
+    }
+
     fn v_restart(&self, c: &mut Conn<'_>, rest: &str) -> Result<()> {
+        let Some(rest) = self.keyed(rest) else { return unkeyed(c, "RESTART") };
         self.queue(c, Ask::Restart(rest.trim().to_string()), rest.trim())
     }
     fn v_stop(&self, c: &mut Conn<'_>, rest: &str) -> Result<()> {
+        let Some(rest) = self.keyed(rest) else { return unkeyed(c, "STOP") };
         self.queue(c, Ask::Stop(rest.trim().to_string()), rest.trim())
     }
 
@@ -1024,6 +1058,10 @@ fn run(env: &Environment, _held: Hold, once: bool) -> Result<i32> {
     let children: Arc<Mutex<BTreeMap<String, Child>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let asks: Arc<Mutex<Vec<Ask>>> = Arc::new(Mutex::new(Vec::new()));
     let tools = Arc::new(mcp::load_host(env));
+    // The seam key, minted before the seam row is written, so no client can
+    // find this daemon before the key it must present exists.
+    let key_path = env::door_keys::supervisor_key_path(env);
+    let key = env::door_keys::mint(&key_path).with_context(|| format!("minting the supervisor key {}", key_path.display()))?;
     let d = Arc::new(Daemon {
         se,
         addr,
@@ -1031,6 +1069,7 @@ fn run(env: &Environment, _held: Hold, once: bool) -> Result<i32> {
         children: children.clone(),
         asks: asks.clone(),
         tools,
+        key,
     });
     // THE INCARNATION, STAMPED ON EVERY SUPERVISION THIS PROCESS RECORDS, and
     // set before anything can be recorded. It is what makes the ledger survive
@@ -1212,6 +1251,11 @@ fn supervise(env: &Environment, d: &Daemon, policy: &Policy, once: bool) -> Resu
             match ask {
                 Ask::Restart(name) => {
                     warn_at!("restart of `{name}` requested on the supervisor seam");
+                    // `local_guard`: refused before any drain is asked for.
+                    if let Err(e) = downgrade_check(env, &m, &name) {
+                        error_at!("restarting `{name}`: {e:#}");
+                        continue;
+                    }
                     // R9.C7d: a LIVE service that can drain is asked to, and
                     // `tend` restarts it once its running turns end. Anything
                     // else — down, not ours to signal, no door — restarts now.
@@ -1267,6 +1311,7 @@ fn supervise(env: &Environment, d: &Daemon, policy: &Policy, once: bool) -> Resu
                             ch.parked = true;
                             // A STOP-park: not revived by a pin (R9.C2).
                             ch.parked_on = None;
+                            ch.refused = None;
                             ch.pid = None;
                         }
                     }
@@ -1460,6 +1505,7 @@ fn tend(
         entry.misses = 0;
         entry.parked = false;
         entry.parked_on = None;
+        entry.refused = None;
         // ── PROVEN, AND ONLY THEN GOOD (R9.C3, gap C-3). Up is measured from
         // the row's own `started_at`, which every launch path writes — so a
         // re-pin restart and a re-attached child are measured the same way as
@@ -1545,6 +1591,28 @@ fn tend(
                 // round trip and the supervisor seam must not wait on it.
                 let running = entry.label.clone();
                 drop(kids);
+                // ── `local_guard`: A RE-PIN ONTO A `threads` BUILD THE LAUNCH
+                // WOULD REFUSE IS NOT STARTED: the running build is NOT stopped,
+                // the refusal is said once and served as this re-pin's wait
+                // (`kind = refused`). Re-checked only when the override changes
+                // what it allows, so the census is not run every pass.
+                if name == "threads" {
+                    let still = deferral_of(&name).is_some_and(|d| d.kind == "refused" && d.repin_to == want)
+                        && crate::local_guard::allowed_label(env).as_deref() != Some(want.as_str());
+                    if still {
+                        return Ok(());
+                    }
+                    if let Err(e) = downgrade_check(env, m, &name) {
+                        deferral_hold(&name, &running, &want, "refused", &format!("{e:#}").lines().next().unwrap_or("").to_string());
+                        quiet_say_once(&name, format!("refused {want}"), || {
+                            error_at!(
+                                "`{name}` is running version {running} and `{}` now pins {want}; NOT restarting it: {e:#}",
+                                env.name
+                            );
+                        });
+                        return Ok(());
+                    }
+                }
                 let gate = read_gate(env, seam);
                 // R9.C7f: this pin's own drain terms, when it carries any.
                 let drain = gate
@@ -1741,6 +1809,7 @@ fn tend(
                 );
                 entry.parked = false;
                 entry.parked_on = None;
+                entry.refused = None;
                 entry.start_failures = 0;
                 entry.unproven = false;
                 entry.launches = 0;
@@ -1749,6 +1818,28 @@ fn tend(
                 // grace is not waited out again.
                 entry.misses = policy.down_after.saturating_sub(1);
                 why = supervisions::Why::REPIN;
+            }
+        }
+    }
+    // ── `local_guard`: A DOWNGRADE PARK IS REVIVED BY THE OVERRIDE NAMING ITS
+    // BUILD (`cauldron start|restart threads --allow-downgrade`, or the file
+    // written by hand). Read every pass: a stat and a short read, no census.
+    if entry.parked && entry.refused.is_some() {
+        if let Some(Some(on)) = entry.parked_on.clone() {
+            if crate::local_guard::allowed_label(env).as_deref() == Some(on.as_str()) {
+                warn_at!(
+                    "`{name}` was PARKED in `{}` because its launch onto {on} was refused, and {} now allows \
+                     that build; launching it now",
+                    env.name,
+                    crate::local_guard::allow_path(env).display()
+                );
+                entry.parked = false;
+                entry.parked_on = None;
+                entry.refused = None;
+                entry.launches = 0;
+                entry.not_before = None;
+                entry.misses = policy.down_after.saturating_sub(1);
+                why = supervisions::Why::REQUESTED;
             }
         }
     }
@@ -1763,6 +1854,11 @@ fn tend(
         // said a pin to a different build would bring it back, which is false
         // for a STOP-park (R9.C2: a pin never revives one).
         let waiting = match &entry.parked_on {
+            Some(on) if entry.refused.is_some() => format!(
+                "its launch onto {} was REFUSED and is NOT being retried: {}",
+                on.as_deref().unwrap_or("?"),
+                entry.refused.as_deref().unwrap_or("")
+            ),
             None => format!(
                 "it was STOPPED by request and is NOT being restarted. It is waiting for \
                  `cauldron restart {name}`, and only that: a pin, to any build, does not revive a \
@@ -1951,6 +2047,7 @@ fn tend(
         },
         Err(e) => Err(e.context(format!("resolving version `{pin}` for service `{name}`"))),
     };
+    let refused_label = launchable.as_ref().ok().map(|l| l.label.clone());
     let launched = launchable.and_then(|l| {
         crate::launch_for_daemon(env, &l, why).map(|r| (l.source, r))
     });
@@ -1972,6 +2069,25 @@ fn tend(
             // count clears when the service is seen up `stable_after_secs`.
             e.came_up();
             e.reattached = false;
+            Ok(())
+        }
+        // ── `local_guard`: A REFUSED DOWNGRADE IS NOT A FAILED START. Counting
+        // it would roll back or retry a launch that is refused every time; so
+        // the service PARKS on that build at once, the reason is logged and
+        // served on `STATUS`, and nothing is retried until a pin to another
+        // build or the override naming this one.
+        Err(e) if crate::local_guard::is_refusal(&e) => {
+            let _env_toml = park_lock(env, &name);
+            let mut kids = d.children.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let ent = kids.get_mut(&name).expect("inserted above");
+            ent.parked = true;
+            ent.parked_on = Some(refused_label.clone());
+            ent.refused = Some(format!("{e:#}"));
+            ent.misses = 0;
+            error_at!(
+                "PARKED `{name}` in `{}`: {e:#}\nThe build that would run is not launched and nothing is retried.",
+                env.name
+            );
             Ok(())
         }
         Err(e) => {
@@ -2008,7 +2124,18 @@ fn exhausted(
     let pin = pin.to_string();
     // ── AUTO-ROLLBACK ──────────────────────────────────────────
     if policy.auto_rollback {
-        if let Some(prev) = m.rollback_target(&name, &pin) {
+        // A rollback of `threads` onto a build without local support is made
+        // only when it strands no local thread (`local_guard`); otherwise the
+        // service is parked below, and the log has said what to run.
+        let target = m.rollback_target(&name, &pin);
+        let refused_local = match &target {
+            Some(prev) if name == "threads" => {
+                let label = resolve_label(env, &name, &pin).unwrap_or_else(|_| pin.clone());
+                !crate::local_guard::auto_rollback_ok(env, &label, prev)
+            }
+            _ => false,
+        };
+        if let Some(prev) = target.filter(|_| !refused_local) {
             // THE RE-PIN IS WRITTEN TO env.toml, so the rollback
             // survives this daemon and the operator reads what
             // happened in the file he already reads — rather than
@@ -2112,7 +2239,7 @@ fn exhausted(
             ent.start_failures = 0;
             ent.rollback_owed = None;
             return Ok(());
-        } else {
+        } else if !refused_local {
             error_at!(
                 "`{name}` has no good version in `{}` to roll back to that is not the \
                  one already pinned. A version becomes good by staying up \
@@ -2143,6 +2270,18 @@ fn exhausted(
     Ok(())
 }
 
+/// **Would the launch of `name`'s pin be refused by the downgrade guard?**
+/// (`local_guard`, `threads` only.) Asked BEFORE a restart stops what is
+/// running; the launch itself asks again, so this is never the only check.
+fn downgrade_check(env: &Environment, m: &Manifest, name: &str) -> Result<()> {
+    if name != "threads" {
+        return Ok(());
+    }
+    let l = crate::resolve_launch(env, m, name)?;
+    let bin = env.build_dir(name, &l.label).join(&l.decl.build()?.bin);
+    crate::local_guard::check(env, crate::local_guard::Act::Launch, &l.label, &bin).map(|_| ())
+}
+
 /// Stop it if it is up, then launch it on whatever the pin now says.
 /// Stop it if it is up, then launch it on whatever the pin now says.
 ///
@@ -2156,6 +2295,9 @@ fn restart_now(
     name: &str,
     why: &str,
 ) -> Result<()> {
+    // `local_guard`: a launch that will be refused is refused BEFORE the stop,
+    // so the build that is running stays up.
+    downgrade_check(env, m, name)?;
     // R9.C7b2: whatever this restart is for, a re-pin it was waiting on is over.
     deferral_clear(name);
     // THE STOP IS UNDER THE RUNNING VERSION'S DECLARATION AND THE LAUNCH IS
@@ -2203,6 +2345,7 @@ fn restart_now(
         e.came_up();
         e.parked = false;
         e.parked_on = None;
+        e.refused = None;
         e.reattached = false;
     }
     Ok(())

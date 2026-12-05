@@ -1516,6 +1516,10 @@ impl Handles<PoolRoster> for ThreadManager {
     /// `pool.names().len()`.
     fn hydrate(&self, _: PoolRoster) -> Hydration<RosterRow> {
         let pool = self.pool();
+        // LOCAL INFERENCE IS NOT AN ACCOUNT (LM4): this roster holds the
+        // Claude Code pool's accounts and nothing else. Where a thread runs
+        // is its own `settings.resource`; local inference's state is on
+        // `/health.local_inference`.
         if pool.entries.is_empty() {
             return Hydration::Empty {
                 reason: "pool.json has no entries and the registry names no login directories",

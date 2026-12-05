@@ -110,7 +110,7 @@ fn l1_a_local_run_is_held_to_the_same_package_and_journals_what_ran() {
     let out = engine::run(&ctx, &ask_local(&id));
     assert_eq!(out["outcome"], "processed", "{out}");
     assert_eq!(out["backend"], "local");
-    assert_eq!(out["models"], json!(["local:qwen"]));
+    assert_eq!(out["models"], json!(["qwen"]));
     assert_eq!(out["usage"]["input_tokens"], 2100);
     assert_eq!(out["usage"]["output_tokens"], 340);
     assert_eq!(out["usage"]["cost_usd"], 0.0);
@@ -120,7 +120,7 @@ fn l1_a_local_run_is_held_to_the_same_package_and_journals_what_ran() {
     for r in got["records"].as_array().unwrap() {
         assert_eq!(r["unreviewed"], json!(true));
         assert!(r["meta"]["cites"].as_array().unwrap().contains(&json!({"kind": "dump", "id": id})));
-        assert_eq!(r["meta"]["ripple"]["model"], "local:qwen");
+        assert_eq!((r["meta"]["ripple"]["model"].clone(), r["meta"]["ripple"]["resource"].clone()), (json!("qwen"), json!("local_inference")));
     }
     assert_eq!(s.dump_state(&id)["state"], "processed");
     assert!(calls(&script).is_empty(), "the default backend was not called");
@@ -140,11 +140,11 @@ fn l1_a_local_run_is_held_to_the_same_package_and_journals_what_ran() {
     let events: Vec<&str> = j.iter().map(|l| l["event"].as_str().unwrap()).collect();
     assert_eq!(events, ["started", "read", "call", "sent", "local", "scrubbed", "called", "done"]);
     assert_eq!(j[0]["backend"], "local");
-    assert_eq!(j[0]["model"], "local:qwen");
+    assert_eq!((j[0]["model"].clone(), j[0]["resource"].clone()), (json!("qwen"), json!("local_inference")));
     let l = &j[4];
-    assert_eq!((l["model"].clone(), l["sha256"].clone(), l["prompt_tokens"].clone(), l["completion_tokens"].clone(), l["tokens_per_second"].clone()), (json!("local:qwen"), json!(SHA), json!(2100), json!(340), json!(60.7)));
+    assert_eq!((l["model"].clone(), l["sha256"].clone(), l["prompt_tokens"].clone(), l["completion_tokens"].clone(), l["tokens_per_second"].clone()), (json!("qwen"), json!(SHA), json!(2100), json!(340), json!(60.7)));
     assert_eq!(l["cost_usd"], 0.0);
-    assert_eq!(j[6]["answered_by"], "local:qwen");
+    assert_eq!(j[6]["answered_by"], "qwen");
     assert_eq!(j[7]["backend"], "local");
     assert!(!std::fs::read_to_string(s.ripples_dir().join("runs.jsonl")).unwrap().contains("rebases"), "no dump text in the journal");
 }
@@ -162,7 +162,7 @@ fn l2_the_retry_of_a_local_run_stays_local() {
     let out = engine::run(&ctx, &ask_local(&id));
     assert_eq!(out["outcome"], "failed", "{out}");
     assert_eq!(out["code"], "answer_refused");
-    assert_eq!(out["models"], json!(["local:qwen", "local:qwen"]));
+    assert_eq!(out["models"], json!(["qwen", "qwen"]));
     let c = fake.completes();
     assert_eq!(c.len(), 2);
     assert_eq!(c[1]["model"], "qwen", "the retry is local");
@@ -233,7 +233,8 @@ fn l5_the_model_a_local_run_means_and_settling_a_left_call() {
     reg.save(&s.data()).unwrap();
     assert_eq!(cauldron_ripples::seam::local_model(&e, None).unwrap(), "local:qwen");
     assert_eq!(cauldron_ripples::seam::local_model(&e, Some("gpt".into())).unwrap(), "local:gpt");
-    assert_eq!(cauldron_ripples::seam::local_model(&e, Some("local:gpt".into())).unwrap(), "local:gpt");
+    // LM4 R3: the fused spelling is refused at the request path.
+    assert_eq!(cauldron_ripples::seam::local_model(&e, Some("local:gpt".into())).unwrap_err()["code"], "usage");
     assert_eq!(cauldron_ripples::seam::local_model(&e, Some("Bad Name".into())).unwrap_err()["code"], "usage");
     reg.add(model("gpt")).unwrap();
     reg.save(&s.data()).unwrap();
@@ -288,7 +289,7 @@ fn l6_a_local_run_through_the_service() {
     };
     assert_eq!(out["outcome"], "processed", "{out}\n{}", svc.log());
     assert_eq!(out["backend"], "local");
-    assert_eq!(out["models"], json!(["local:qwen"]));
+    assert_eq!(out["models"], json!(["qwen"]));
     assert!(calls(&script).is_empty());
     assert_eq!(fake.completes().len(), 1);
 }
@@ -373,4 +374,43 @@ fn l8_a_lost_answer_is_cancelled_not_called_unavailable() {
     assert!(j.iter().any(|l| l["event"] == "cancel" && l["backend"] == "local" && l["confirmed"] == true), "{j:?}");
     let called = j.iter().find(|l| l["event"] == "called").unwrap();
     assert!(called["charged"].as_u64().unwrap() > 0, "a call given up after it was sent is charged: {called}");
+}
+
+/// **L17i F5: A RIPPLE ON LOCAL INFERENCE SHOWS `{resource, model}`, NEVER
+/// THE FUSED `local:qwen`.** After a real local run, `local:qwen` showed
+/// in the run's progress lines (the journal), its JSON
+/// (`models`), `ripples status`, `ripples review` and the records themselves
+/// (`meta.ripple.model`). Each now says the model by its own name and where
+/// it ran: the outcome, every journal line, the records' `meta.ripple`
+/// (`model: qwen`, `resource: local_inference`) and the review queue. And the
+/// service's request path takes the model by its own name only: a request
+/// naming `local:qwen` is refused, saying what to send.
+#[test]
+fn l_r3_f5_a_local_run_shows_resource_and_model_and_never_the_fused_spelling() {
+    let s = Scratch::new("lr3f5");
+    let door = Door::start(&s);
+    let id = door.dump("the cache should hash the whole tree; rebases make it stale");
+    let fake = FakeInference::start(&s, vec![ok(ideas(2))]);
+    let (ctx, _script) = local_engine(&s, &door, Some(&fake), Caps::default());
+    let out = engine::run(&ctx, &ask_local(&id));
+    assert_eq!(out["outcome"], "processed", "{out}");
+    assert!(!out.to_string().contains("local:"), "the run's outcome: {out}");
+    assert_eq!(out["models"], json!(["qwen"]));
+    assert_eq!(out["resource"], "local_inference");
+    let journal = std::fs::read_to_string(s.ripples_dir().join("runs.jsonl")).unwrap();
+    assert!(!journal.contains("local:"), "the journal:\n{journal}");
+    let j = s.journal();
+    assert_eq!((j[0]["model"].clone(), j[0]["resource"].clone()), (json!("qwen"), json!("local_inference")));
+    let records: Vec<String> = out["records"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    let got = soup_door::reads::get(&s.target(), &records, &Default::default()).unwrap();
+    for r in got["records"].as_array().unwrap() {
+        assert_eq!((r["meta"]["ripple"]["model"].clone(), r["meta"]["ripple"]["resource"].clone()), (json!("qwen"), json!("local_inference")), "{r}");
+    }
+    assert!(!got.to_string().contains("local:"), "{got}");
+    let q = soup_door::review::queue(&s.target(), &Default::default()).unwrap();
+    assert!(!q.to_string().contains("local:"), "the review queue: {q}");
+    // The request path: the model by its own name only.
+    let e = cauldron_ripples::seam::local_model(&s.env(), Some("local:qwen".into())).unwrap_err();
+    assert!(e.to_string().contains("not a model name") && e.to_string().contains("local_inference"), "{e}");
+    assert_eq!(cauldron_ripples::seam::local_model(&s.env(), Some("qwen".into())).unwrap(), "local:qwen", "the internal routing id, never written out");
 }

@@ -326,7 +326,22 @@ impl Pool {
     /// of a resource than exists). Refused rather than clamped — silently
     /// storing 1.0 for a hand-written 1.5 would tell him his edit landed when
     /// it did not.
-    fn validated(self) -> Result<Self> {
+    fn validated(mut self) -> Result<Self> {
+        // THE LOCAL ACCOUNT IS NOT A POOL MEMBER (`crate::local`). An entry
+        // taking its name would make `local` placeable for a Claude model — the
+        // one thing the local gate exists to make impossible. It is DROPPED
+        // with a loud line, never a refused boot (CON-27: a bad
+        // setting must not become a dead daemon): the rest of the pool stands.
+        let before = self.entries.len();
+        self.entries.retain(|e| e.name != crate::local::LOCAL_ACCOUNT);
+        if self.entries.len() != before {
+            tracing::error!(
+                "pool.json names {:?}, a name this daemon reserves (local inference runs on this Mac \
+                 and is not an account); that entry is IGNORED — rename it. The rest of the pool is \
+                 loaded.",
+                crate::local::LOCAL_ACCOUNT
+            );
+        }
         let mut seen: Vec<&str> = Vec::with_capacity(self.entries.len());
         for e in &self.entries {
             if e.name.is_empty() {
@@ -371,6 +386,19 @@ impl Pool {
             entries: registry
                 .accounts
                 .iter()
+                // The local-inference account's name is never derived into the
+                // pool either (see `validated`).
+                .filter(|(name, _)| {
+                    let local = name.as_str() == crate::local::LOCAL_ACCOUNT;
+                    if local {
+                        tracing::error!(
+                            "config.toml [accounts] names {:?}, a name this daemon reserves (local inference \
+                             runs on this Mac and is not an account); that row is IGNORED — rename it",
+                            crate::local::LOCAL_ACCOUNT
+                        );
+                    }
+                    !local
+                })
                 .filter_map(|(name, acct)| {
                     PoolEntry::claude_account(name, acct.config_dir.as_deref().unwrap_or(""))
                 })

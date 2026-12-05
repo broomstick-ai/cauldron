@@ -1156,7 +1156,7 @@ async fn running_turns_are_not_a_reason_to_wait_and_the_spawn_window_is() {
     let outcome = gate.attempt().await.expect("a restart is pending");
     assert_eq!(
         outcome,
-        WindowOutcome::Busy(Blockers { turns: 1, spawning: 1, requests: 0 }),
+        WindowOutcome::Busy(Blockers { turns: 1, spawning: 1, requests: 0, local: 0 }),
         "a restart must never fire on top of a child that is not on disk yet"
     );
     assert!(!hit.load(Ordering::SeqCst), "nothing was exec'd inside the spawn window");
@@ -1313,7 +1313,7 @@ async fn admission_is_closed_across_the_whole_window_so_no_turn_can_slip_in() {
     assert!(!gate.admitting(), "after firing, admission stays closed — the process is gone");
     assert_eq!(
         gate.peek(),
-        Blockers { turns: 0, spawning: 0, requests: 0 },
+        Blockers { turns: 0, spawning: 0, requests: 0, local: 0 },
         "the refused attempt never became a live execution"
     );
 
@@ -1346,14 +1346,14 @@ async fn the_window_refuses_while_any_permit_is_outstanding_and_shuts_admission_
     let serving = gate.enter_request();
     assert_eq!(
         gate.with_quiet_window(|| panic!("the window must not open while a request is served")),
-        WindowOutcome::Busy(Blockers { turns: 0, spawning: 0, requests: 1 })
+        WindowOutcome::Busy(Blockers { turns: 0, spawning: 0, requests: 1, local: 0 })
     );
     drop(serving);
 
     let spawning = gate.enter_spawn();
     assert_eq!(
         gate.with_quiet_window(|| panic!("the window must not open inside a spawn window")),
-        WindowOutcome::Busy(Blockers { turns: 0, spawning: 1, requests: 0 })
+        WindowOutcome::Busy(Blockers { turns: 0, spawning: 1, requests: 0, local: 0 })
     );
     assert!(gate.admitting(), "a refused window changes nothing");
     drop(spawning);
@@ -1395,7 +1395,7 @@ async fn an_in_flight_request_defers_the_restart_and_finishing_it_releases_it() 
     let serving = gate.enter_request();
     assert_eq!(
         gate.attempt().await,
-        Some(WindowOutcome::Busy(Blockers { turns: 0, spawning: 0, requests: 1 }))
+        Some(WindowOutcome::Busy(Blockers { turns: 0, spawning: 0, requests: 1, local: 0 }))
     );
     assert!(!hit.load(Ordering::SeqCst));
 
@@ -1568,7 +1568,7 @@ async fn a_request_that_breaks_a_held_window_reopens_the_daemon() {
     gate.set_exec_hook(recording_hook(hit.clone()));
     assert_eq!(
         gate.fire_held(),
-        Some(WindowOutcome::Busy(Blockers { turns: 0, spawning: 0, requests: 1 }))
+        Some(WindowOutcome::Busy(Blockers { turns: 0, spawning: 0, requests: 1, local: 0 }))
     );
     assert!(!hit.load(Ordering::SeqCst), "nothing was exec'd on top of a live request");
     assert!(gate.admitting(), "and the daemon went straight back to serving");

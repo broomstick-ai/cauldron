@@ -880,7 +880,11 @@ fn requested_restarts_and_stops_leave_no_zombie_under_the_holder_past_3_polls() 
     }
     for (name, cur) in [("svc-r", r), ("svc-h", h)] {
         let stops = sb.acts(name, "stop");
-        assert_eq!(sb.ask_holder(&format!("STOP {name}")), "OK queued");
+        // A STOP without the holder's seam key is refused and stops nothing;
+        // with it (`data/<env>/supervisor.secret`), it is queued.
+        assert!(sb.ask_holder(&format!("STOP {name}")).starts_with("ERR unauthorized"));
+        let key = std::fs::read_to_string(sb.root.join("data").join(&sb.env).join("supervisor.secret")).unwrap();
+        assert_eq!(sb.ask_holder(&format!("STOP {} {name}", key.trim())), "OK queued");
         wait_for(&format!("{name} stopped on request"), BUDGET, || {
             (sb.acts(name, "stop") > stops && !alive_not_zombie(cur)).then_some(())
         });

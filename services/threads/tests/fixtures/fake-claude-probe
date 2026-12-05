@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Probe fake `claude`. Never a real CLI and never a network call beyond the
+# loopback fake llama-server (via fake-claude-local). Logs every invocation as
+# one line to the file named by `log=<path>` in the prompt.
+#   rl1=<marker>   : first Claude invocation (no base URL) emits a SESSION 429 then exits
+#   lfail=1        : a local invocation (base URL set) emits init, sleeps, then an API 500 error
+set -u
+# The daemon asks `--version` before a local turn (the CLI must be installed).
+if [[ "${1:-}" == "--version" ]]; then echo "9.9.9 (fake)"; exit 0; fi
+PROMPT="$(cat)"
+LOG="$(printf '%s' "$PROMPT" | sed -n 's/.*log=\([^ ]*\).*/\1/p')"
+RL1="$(printf '%s' "$PROMPT" | sed -n 's/.*rl1=\([^ ]*\).*/\1/p')"
+SLEEP="$(printf '%s' "$PROMPT" | sed -n 's/.*sleep=\([0-9.]*\).*/\1/p')"
+MODEL="" ; MODE="" ; prev=""
+for a in "$@"; do
+  [[ "$prev" == "--model" ]] && MODEL="$a"
+  [[ "$prev" == "--session-id" ]] && MODE="fresh"
+  [[ "$prev" == "--resume" ]] && MODE="resume"
+  prev="$a"
+done
+if [[ -n "$LOG" ]]; then
+  printf 'model=%s cfg=%s base=%s auth=%s apikey=%s mode=%s prompt=%s\n' "$MODEL" "${CLAUDE_CONFIG_DIR:-UNSET}" \
+    "${ANTHROPIC_BASE_URL:-}" "${ANTHROPIC_AUTH_TOKEN:+set}" "${ANTHROPIC_API_KEY:+set}" "$MODE" \
+    "$(printf '%s' "$PROMPT" | head -c 40 | tr ' \n' '__')" >> "$LOG"
+fi
+if [[ -n "$RL1" && -z "${ANTHROPIC_BASE_URL:-}" && ! -f "$RL1" ]]; then
+  : > "$RL1"
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"cwd\":\"/tmp\",\"model\":\"$MODEL\",\"tools\":[],\"mcp_servers\":[],\"permissionMode\":\"bypassPermissions\",\"slash_commands\":[],\"apiKeySource\":\"none\",\"agents\":[]}"
+  [[ -n "$SLEEP" ]] && sleep "$SLEEP"
+  WHEN="$(date -v+2H '+%l:%M%p')"; WHEN="${WHEN# }"
+  printf '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"You have hit your session limit resets %s (America/Chicago)"}],"usage":{}},"error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429}\n' "$WHEN"
+  exit 0
+fi
+if [[ "$PROMPT" == *"lfail=1"* && -n "${ANTHROPIC_BASE_URL:-}" ]]; then
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"cwd\":\"/tmp\",\"model\":\"$MODEL\",\"tools\":[],\"mcp_servers\":[],\"permissionMode\":\"bypassPermissions\",\"slash_commands\":[],\"apiKeySource\":\"none\",\"agents\":[]}"
+  [[ -n "$SLEEP" ]] && sleep "$SLEEP"
+  echo "API Error: 500 Internal Server Error" >&2
+  exit 1
+fi
+printf '%s' "$PROMPT" | exec "$(dirname "$0")/fake-claude-local" "$@"

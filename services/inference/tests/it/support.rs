@@ -243,8 +243,16 @@ impl Service {
         serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"))
     }
 
+    /// The lease key (`lease.secret`), which the lease verbs answer.
+    pub fn lease_key(s: &Scratch) -> String {
+        std::fs::read_to_string(s.dir().join("lease.secret")).unwrap().trim().to_string()
+    }
+
+    /// One verb with the key it answers: the lease key for `LEASE`, `RENEW`,
+    /// `RELEASE` and `WITHDRAW`, the door key for every other.
     pub fn verb(&self, s: &Scratch, verb: &str, args: Value) -> Value {
-        self.say(&format!("{verb} {} {args}", Service::key(s)))
+        let key = if matches!(verb, "LEASE" | "RENEW" | "RELEASE" | "WITHDRAW") { Service::lease_key(s) } else { Service::key(s) };
+        self.say(&format!("{verb} {key} {args}"))
     }
 
     pub fn status(&self, s: &Scratch) -> Value {

@@ -94,7 +94,7 @@ impl Daemon {
     async fn boot(scratch: &Path, data_dir: &Path) -> Daemon {
         let port = free_port();
         let cfg = write_config(scratch, data_dir, port);
-        let child = Command::new(env!("CARGO_BIN_EXE_threads"))
+        let child = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
             .arg("--config")
             .arg(&cfg)
             // Never the operator's: his port, his cauldron, his claude home.
@@ -240,7 +240,7 @@ async fn a_disable_survives_the_supervisors_launch_stop_launch() {
     // Launched and stopped mid-boot, as the holder's "requested" stop did.
     let port = free_port();
     let cfg = write_config(scratch.path(), &data_dir, port);
-    let mut booting = Command::new(env!("CARGO_BIN_EXE_threads"))
+    let mut booting = Command::new(env!("CARGO_BIN_EXE_threads")).env("THREADS_DOOR_OPEN", "1")
         .arg("--config")
         .arg(&cfg)
         .env_remove("THREADS_CHASSIS_PORT")

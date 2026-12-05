@@ -710,6 +710,7 @@ fn command(env: &Environment, l: &crate::Launchable, args: &[String]) -> Result<
         .env("CAULDRON_HOME", &env.root)
         .env("CAULDRON_DATA_ROOT", &env.data_root)
         .env("CAULDRON_SERVICE_DATA_DIR", &data_dir)
+        .env("CAULDRON_TRUSTED_DIRS", env::decl::trusted_dirs_env(&env.root))
         .env("CAULDRON_VERSION", &l.label)
         .env("CAULDRON_COMMIT", &l.rec.commit)
         .env("CAULDRON_DIRTY", if l.rec.dirty { "1" } else { "0" })

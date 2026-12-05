@@ -215,3 +215,28 @@ impl App {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    /// **NO LOCAL CARD TO ACT ON**: the daemon's `local` (local inference,
+    /// not an account) is never a card, so it is never selected and the
+    /// account keys never reach it; they still ask on a Claude card.
+    #[test]
+    fn the_account_keys_reach_accounts_only() {
+        let mut app = App::new("ws://127.0.0.1:1", Utc::now());
+        app.accounts.rows.insert("local".into(), json!({"registered": true}));
+        app.accounts.rows.insert("acct".into(), json!({}));
+        assert!(app.board().cards.iter().all(|c| c.label != "local"), "local is a card");
+        app.selected = Some("acct".into());
+        app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(
+            matches!(&app.prompt, Prompt::Confirm(Action::Disable(l)) if l == "acct"),
+            "d no longer asks on a Claude card"
+        );
+    }
+
+}

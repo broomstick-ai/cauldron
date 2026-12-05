@@ -476,6 +476,8 @@ pub fn pool_label(id: &str) -> String {
     match id {
         CLAUDE_CODE => "Claude Code".into(),
         "codex" => "Codex".into(),
+        // The stored word for the resource (LM4); said as what it is.
+        "local" => "local inference (this Mac)".into(),
         other => other.to_string(),
     }
 }
@@ -1006,7 +1008,8 @@ impl App {
         if d.inherits.is_some() && !is_tri(b) && d.ty != Ty::LiveLogin && !b.key.ends_with(".template") && v == self.sinherited(b).val {
             return self.sclear(b);
         }
-        self.settings.set(d, &b.ctx, v).map_err(|e| format!("NOT saved: {e:#}"))
+        self.settings.set(d, &b.ctx, v).map_err(|e| format!("NOT saved: {e:#}"))?;
+        Ok(())
     }
 
     /// Clear a value here: it inherits again.
@@ -1019,7 +1022,8 @@ impl App {
             self.save_layout();
             return Ok(());
         }
-        self.settings.clear(b.def(), &b.ctx).map_err(|e| format!("NOT saved: {e:#}"))
+        self.settings.clear(b.def(), &b.ctx).map_err(|e| format!("NOT saved: {e:#}"))?;
+        Ok(())
     }
 
     fn val(&self, key: &'static str, ctx: Ctx) -> Val {
@@ -2521,9 +2525,10 @@ impl App {
                         }
                     }
                 }
-                // The models registered for local inference with the threads
-                // daemon, by their own names; never a `local` entry.
-                if self.val("local.enabled", Ctx::default()).as_bool() && only("local") {
+                // Local inference's models only under local inference, by
+                // their own names: never in one list beside Claude Code's,
+                // `auto` included; never a `local` entry.
+                if self.val("local.enabled", Ctx::default()).as_bool() && pool.as_deref() == Some("local") {
                     for x in crate::cauldron::threads::local_models_for(&self.env) {
                         if !m.contains(&x.name) {
                             m.push(x.name);

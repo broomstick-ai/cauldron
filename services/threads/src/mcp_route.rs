@@ -76,6 +76,17 @@ pub fn supervisor_addr() -> Option<SocketAddr> {
     table["seams"][SUPERVISOR_SERVICE]["addr"].as_str()?.parse().ok()
 }
 
+/// **The supervisor's seam key** (`<data root>/supervisor.secret`, beside the
+/// seam table): the first word of an `MCP_CALL`. `None` when there is none
+/// to read (no supervisor, or one older than the key).
+pub fn supervisor_key() -> Option<String> {
+    let seams = std::env::var_os("CAULDRON_SEAMS").filter(|v| !v.is_empty())?;
+    let p = std::path::Path::new(&seams).parent()?.join("supervisor.secret");
+    let t = std::fs::read_to_string(p).ok()?;
+    let t = t.trim();
+    (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_string())
+}
+
 /// One request line, one JSON answer line.
 fn ask(addr: SocketAddr, line: &str, timeout: Duration) -> std::io::Result<Value> {
     let mut s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
@@ -139,9 +150,23 @@ pub async fn call(caller: &Claims, name: &str, arguments: Value) -> Result<Value
         return Err(Refusal::new(codes::UNKNOWN_METHOD, format!("{name}; the surface is tools/list")));
     };
     let req = json!({"tool": name, "arguments": arguments, "thread_id": caller.thread_id, "run_id": caller.run_id});
-    let line = format!("MCP_CALL {req}");
+    let key = supervisor_key();
+    let line = match &key {
+        Some(k) => format!("MCP_CALL {k} {req}"),
+        None => format!("MCP_CALL {req}"),
+    };
+    let plain = format!("MCP_CALL {req}");
     let tool = name.to_string();
-    let answer = tokio::task::spawn_blocking(move || ask(addr, &line, CALL_TIMEOUT))
+    let answer = tokio::task::spawn_blocking(move || {
+        let a = ask(addr, &line, CALL_TIMEOUT)?;
+        // A supervisor older than the seam key reads the key as the start of
+        // the JSON and refuses it as malformed, having run nothing: ask again
+        // without it.
+        if key.is_some() && a["refused"]["code"] == "malformed" {
+            return ask(addr, &plain, CALL_TIMEOUT);
+        }
+        Ok(a)
+    })
         .await
         .map_err(|e| Refusal::new(codes::ERROR, format!("forwarding `{tool}` to the supervisor panicked: {e}")))?
         .map_err(|e| {
